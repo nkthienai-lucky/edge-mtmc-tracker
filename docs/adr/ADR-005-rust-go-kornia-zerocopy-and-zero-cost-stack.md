@@ -1,7 +1,7 @@
 # ADR-005: Kiến trúc Polyglot (`Rust kornia-rs` + `Go MediaMTX` + `Python Eval`) & Triển khai `\$0/tháng`
 
 - **Trạng thái:** Accepted (`2026-12-07`)
-- **Phạm vi:** Tối ưu Edge Hot Path (`edge-rs`), Media Plane (`MediaMTX`), WSL2 Runtime & Cloud `\$0/tháng`
+- **Phạm vi:** Tối ưu Edge Hot Path (`edge-rs`), Media Plane (`MediaMTX`/`go2rtc`), WSL2 Runtime & Cloud `\$0/tháng` (Chi tiết đối chiếu tại [11 — Final Tech Stack Matrix](../11-FINAL-TECH-STACK-DECISION-MATRIX.md))
 
 ---
 
@@ -13,23 +13,23 @@ Qua quá trình nghiên cứu nâng cao cho bài toán triển khai Smart City t
    - Máy đã cài sẵn `rustc 1.100.0`, `cargo 1.100.0`, `go 1.26.8`, `ffmpeg 8.0.1` (`cuda`/`vulkan`), `cloudflared`, và `docker`.
    - Tuy nhiên `docker info` chỉ có runtime `runc` (chưa có `nvidia` container runtime) và WSL không có `libssl-dev` / `sudo`.
    - `CUDA IPC` giữa nhiều process (`iceoryx2` + `cudaIpcOpenMemHandle`) hoạt động tối ưu trên Linux bare-metal / Jetson nhưng bị giới hạn trên kernel WDDM của WSL2.
-3. **Yêu cầu vận hành `\$0/tháng`:** Cần giữ hệ thống chạy bền bỉ không vượt trần miễn phí của `HiveMQ Cloud`, `Upstash Redis`, `Cloudflare D1/R2/Workers/Pages`, `Grafana Cloud` và `Modal`.
+3. **Yêu cầu vận hành `\$0/tháng`:** Cần giữ hệ thống chạy bền bỉ không vượt trần miễn phí của `EMQX Cloud Serverless` (thay `HiveMQ Cloud Free` ngừng `31/12/2026`), `NATS`, `Upstash Redis`, `Cloudflare Workers/D1/R2`, `Grafana Cloud` và `Modal`.
 
 ---
 
 ## 2. Quyết định (Decision)
 
 1. **Áp dụng kiến trúc Polyglot tách theo vai trò:**
-   - **Go (`MediaMTX`):** Làm VMS Media Plane thu/phát/lưu RTSP/WebRTC/HLS.
-   - **Python (`PyTorch`, `kornia`, `Ultralytics`, `TrackEval`):** Làm nền tảng nghiên cứu thuật toán `M1–M4`, train/fine-tune, export `ONNX/TensorRT`, và chấm `HOTA/IDF1`.
-   - **Rust (`kornia-rs`, `kornia-tensorrt` / `ort`, `rumqttc` với `rustls`):** Làm Edge Hot Path Zero-Copy ở pha tối ưu (`M5+`), chạy **Intra-Process GPU Zero-Copy** (`NVDEC → kornia-rs CUDA → TRT FP16/INT8 → GPU-resident Lazy Re-ID crop`).
+   - **Go (`MediaMTX` + `go2rtc`):** Làm VMS Media Plane thu/phát/lưu RTSP/WebRTC/HLS và MSE-over-WebSocket qua Cloudflare Tunnel.
+   - **Python (`PyTorch`, `CV-CUDA`, `kornia v0.9.x`, `OpenCV` CPU, `supervision`/`trackers`, `TrackEval`):** Làm nền tảng nghiên cứu thuật toán `M1–M4`, train/fine-tune, export `ONNX/TensorRT`, và chấm `HOTA/IDF1`.
+   - **Rust (`pykeio/ort` v2 TRT/CUDA EP, `kornia-rs` pinned `v0.2.x`, `axum`, `usearch`, `rumqttc`/`async-nats` với `rustls`):** Làm Edge Hot Path Zero-Copy & High-Concurrency Central API ở pha tối ưu (`M5+`), tránh `kornia-tensorrt`/`usls` ở production.
    - **Inter-Process Zero-Copy (`iceoryx2` / `Zenoh` + `CUDA IPC` + `DLPack`):** Thiết kế sẵn chuẩn giao diện ở Tier 2 để kích hoạt khi chạy trên Linux bare-metal / NVIDIA Jetson.
 2. **Chạy GPU Edge Worker Native trên WSL2; chỉ dùng Docker cho CPU Infra:**  
    Vì Docker trên WSL2 hiện chỉ có `runc` (không passthrough được GPU `RTX 5060`), các process cần GPU (`NVDEC`, `TensorRT`, `PyTorch`) chạy **native trên WSL2** thông qua `uv` hoặc binary Rust; các dịch vụ CPU (`MediaMTX`, `Redis`, `Mosquitto`, `Prometheus`, `Central Server`) chạy qua Docker Compose hoặc native đều được.
 3. **Cấm `native-tls` / `openssl-sys` trong mọi crate Rust:**  
    Do WSL thiếu `libssl-dev` và `sudo`, mọi crate mạng/MQTT/HTTP trong Rust (`rumqttc`, `reqwest`, `sqlx`) bắt buộc bật feature `rustls` (tương tự kỷ luật đã kiểm chứng ở `edge-llm-gateway`).
 4. **Chiến lược `\$0/tháng` kèm Quota Guard:**  
-   Kết hợp `RTX 5060` + `cloudflared` (Edge) với `HiveMQ Cloud Free` + `Cloudflare Workers/Pages/D1/R2/Vectorize` + `Upstash Redis` + `Grafana Cloud` + `Modal`. Tuyệt đối không ghi log từng frame vào D1/R2 — chỉ đẩy sự kiện `tracklet.closed`, `alert.CONFIRMED` và tối đa 1 ảnh bằng chứng crop khi xác nhận vi phạm.
+   Kết hợp `RTX 5060` + `cloudflared` + `Qdrant/USearch` (Edge/Local) với `EMQX Cloud Serverless Free` (`Spend Limit = 0`) / `NATS` + `Cloudflare Workers (Static Assets)/D1/R2/Vectorize/Realtime TURN` + `Upstash Redis` + `Grafana Cloud` + `Modal`. Tuyệt đối không ghi log từng frame vào D1/R2 — chỉ đẩy sự kiện `tracklet.closed`, `alert.CONFIRMED` và tối đa 1 ảnh bằng chứng crop + `.rrd` replay khi xác nhận vi phạm.
 
 ---
 

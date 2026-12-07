@@ -1,8 +1,8 @@
 # 10 — Kiến trúc Polyglot (Rust / Go / Python), GPU Zero-Copy (`kornia-rs`) & Triển khai `\$0/tháng`
 
-> **Tài liệu liên quan:** [02 — Architecture](./02-ARCHITECTURE.md) · [05 — Edge Optimization](./05-EDGE-OPTIMIZATION-AND-DEPLOYMENT.md) · [ADR-004](./adr/ADR-004-vms-backbone-vs-standalone-cv-repos.md) · [ADR-005](./adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md)
+> **Tài liệu liên quan:** [02 — Architecture](./02-ARCHITECTURE.md) · [05 — Edge Optimization](./05-EDGE-OPTIMIZATION-AND-DEPLOYMENT.md) · [11 — Final Tech Stack Matrix](./11-FINAL-TECH-STACK-DECISION-MATRIX.md) · [ADR-004](./adr/ADR-004-vms-backbone-vs-standalone-cv-repos.md) · [ADR-005](./adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md)
 
-Tài liệu này thiết kế kiến trúc **hiệu năng cực đại & chi phí vận hành `\$0/tháng`**: kết hợp **Go (`MediaMTX`)** cho tầng VMS/Media Plane, **Rust (`kornia-rs` + `kornia-tensorrt` / `ort` + `C-BIoU`/`NSA Kalman`)** cho luồng nóng suy luận GPU Zero-Copy không GIL, **Python (`kornia` + `Ultralytics` + `TrackEval`)** cho nghiên cứu/train/export, và **Cloud Free Tier (`Cloudflare + HiveMQ + Upstash + Grafana + Modal`)** để triển khai thực tế với `\$0/tháng`.
+Tài liệu này thiết kế kiến trúc **hiệu năng cực đại & chi phí vận hành `\$0/tháng`**: kết hợp **Go (`MediaMTX` / `go2rtc`)** cho tầng VMS/Media Plane, **Rust (`pykeio/ort` v2 hoặc native `TensorRT 10.8+` + `kornia-rs` ghim chặt version + `C-BIoU`/`NSA Kalman`)** cho luồng nóng suy luận GPU Zero-Copy không GIL, **Python (`CV-CUDA` / `kornia v0.9.x` + `Ultralytics`/`RT-DETR` + `TrackEval`)** cho nghiên cứu/train/export, và **Cloud Free Tier (`Cloudflare Workers Static Assets + EMQX Serverless / NATS + Upstash + Qdrant + Rerun.io + Grafana + Modal`)** để triển khai thực tế với `\$0/tháng`.
 
 ---
 
@@ -12,10 +12,10 @@ Không viết toàn bộ hệ thống bằng một ngôn ngữ duy nhất. Mỗi
 
 | Ngôn ngữ / Stack | Vai trò trong hệ thống | Thư viện / Công cụ cốt lõi | Lý do kỹ thuật |
 |---|---|---|---|
-| **Go** | **Media Plane & Lightweight Relay** | `MediaMTX` (RTSP/WebRTC/HLS server), Go sidecar (nếu cần) | Footprint idle ~`10 MB` RAM, goroutine xử lý hàng chục luồng RTSP/WebRTC đồng thời cực ổn định |
-| **Rust** | **Edge Hot Path (Zero-Copy GPU + SCT + MQTT)** | `kornia-rs` (`kornia-io`, `kornia-tensor`, `kornia-tensorrt`), `ort`, `cudarc`, `rumqttc` (`rustls`) | **Không có Python GIL, không GC pause**, an toàn bộ nhớ khi thao tác pointer GPU, binary nhỏ gọn cho Edge |
-| **Python** | **Research, Training, Export & Benchmark** | `PyTorch`, `kornia` (GPU batch augmentation/geom), `Ultralytics`, `TrackEval`, `FastAPI` (prototype) | Hệ sinh thái training, fine-tune `YOLO11`, export `ONNX/TensorRT`, và chấm `TrackEval` nhanh nhất |
-| **TypeScript** *(Tùy chọn `\$0` Cloud)* | **Cloud Control Plane & Alert API** | Cloudflare Workers + D1 + R2 + Vectorize + Pages | Đã chứng minh CPU `< 5 ms`, cold start `0 ms`, `\$0/tháng` trên hệ sinh thái Cloudflare |
+| **Go** | **Media Plane & Lightweight Relay** | `MediaMTX` (RTSP/WebRTC/HLS), `go2rtc` (MSE-over-WS qua Tunnel) | Footprint idle ~`10–50 MB` RAM, xử lý hàng chục luồng RTSP/WebRTC/MSE đồng thời cực ổn định |
+| **Rust** | **Edge Hot Path & High-Throughput API** | `pykeio/ort` v2 (TRT/CUDA EP), `kornia-rs` (`v0.2.x` pinned R&D), `rumqttc`/`async-nats` (`rustls`), `axum`, `usearch` | **Không có Python GIL, không GC pause**, tail latency P99 cực thấp; *(tránh `kornia-tensorrt`/`usls` ở prod do churn cao)* |
+| **Python** | **Research, GPU Pre/Post, Training & Eval** | `PyTorch`, `CV-CUDA` (VarShape GPU crop), `kornia v0.9.x`, `OpenCV` (CPU/calib), `supervision`/`trackers`, `TrackEval`, `FastAPI` | Hệ sinh thái training, fine-tune, export `ONNX/TensorRT`, và chấm `TrackEval` nhanh nhất |
+| **TypeScript** *(Tùy chọn `\$0` Cloud)* | **Cloud Control Plane & Alert UI** | **Cloudflare Workers (Static Assets)** + D1 + R2 + Vectorize | Đã chứng minh CPU `< 5 ms`, cold start `0 ms`, `\$0/tháng` *(thay CF Pages đã vào maintenance mode)* |
 
 ---
 
@@ -55,7 +55,7 @@ flowchart TB
     end
 
     subgraph T3["Tier 3: Edge-to-Cloud Zero-Video"]
-        MQTT["HiveMQ Cloud / Redis Streams (~2-5 KB/s/cam)"]
+        MQTT["NATS JetStream / Valkey / EMQX Serverless (~2-5 KB/s/cam)"]
         PUB --> MQTT
     end
 ```
@@ -65,7 +65,7 @@ flowchart TB
 1. **Tier 1 — Intra-Process GPU Zero-Copy (Lõi mặc định, chạy được ngay trên `RTX 5060 WSL2`):**
    - **Decode (`NVDEC`):** FFmpeg `cuda` hwaccel (đã xác nhận hỗ trợ trên máy: `ffmpeg -hwaccels` có `cuda`) hoặc GStreamer `nvv4l2decoder` xuất thẳng frame dạng `NV12` trong VRAM (`CUdeviceptr`).
    - **Fused GPU Preprocessing (`kornia-rs` CUDA / `cudarc` / `CV-CUDA`):** Thực hiện 4 phép toán (`NV12 → RGB`, `Resize/Letterbox`, `HWC → CHW`, `/ 255.0` → `float16`) trong **1 CUDA kernel gộp duy nhất** thay vì 4 kernel rời, giảm tối đa băng thông đọc/ghi VRAM.
-   - **Zero-Copy Tensor Handoff (`DLPack` / Device Pointer):** Giao tensor đầu ra trực tiếp bằng địa chỉ VRAM cho `kornia-tensorrt` (hoặc `ort` CUDA EP với `IoBinding`) qua **async CUDA Stream**, đồng bộ đúng 1 lần khi lấy mảng kết quả bounding box nhỏ (`< 1 KB`) về CPU cho `C-BIoU + NSA Kalman`.
+   - **Zero-Copy Tensor Handoff (`DLPack` / Device Pointer):** Giao tensor đầu ra trực tiếp bằng địa chỉ VRAM cho **`pykeio/ort` v2 (`IoBinding` + TRT/CUDA EP)** hoặc **native `TensorRT 10.8+`** qua **async CUDA Stream**, đồng bộ đúng 1 lần khi lấy mảng kết quả bounding box nhỏ (`< 1 KB`) về CPU cho `C-BIoU + NSA Kalman`. *(Không phụ thuộc `kornia-tensorrt` ~6 sao ở production.)*
    - **GPU-Resident Lazy Re-ID Crop:** Frame RGB trên VRAM được giữ lại qua hết chu kỳ frame; chỉ khi `Lazy Quality Gate` trả về `PASS`, kernel GPU mới crop + resize trực tiếp từ VRAM đó sang tensor input của TensorRT Re-ID.
 2. **Tier 2 — Inter-Process GPU Zero-Copy (`iceoryx2` / `Zenoh` + `CUDA IPC`):**
    - Khi chạy nhiều AI service khác nhau trên cùng 1 máy chủ Linux/Jetson (ví dụ Service 1 chạy MTMC, Service 2 chạy đọc biển số LPR hoặc kiểm tra mũ bảo hộ PPE), Service giải mã đặt khung hình vào VRAM và chỉ truyền **handle `cudaIpcMemHandle_t` (`64 bytes`) + CUDA Event + metadata `DLPack` (`kDLCUDA`)** qua kênh shared memory **`iceoryx2`** (cùng host siêu tốc, lock-free) hoặc **`Eclipse Zenoh`** (tự chuyển sang mạng nếu consumer nằm ở máy khác).
@@ -78,35 +78,34 @@ flowchart TB
 
 ## 3. Kiến trúc Triển khai `\$0/tháng` (Verified Free-Tier Stack 2026)
 
-Để chạy hệ thống hoàn chỉnh có **Public Dashboard, Auth, DB lưu lịch sử vi phạm, Tìm kiếm Re-ID vector, Alert Realtime & Observability** mà tổng chi phí cloud bằng **`\$0/tháng`**, kết hợp **Compute nặng tại Edge cục bộ (`RTX 5060`)** với **Control Plane & Storage trên Cloud Free Tier**:
+Để chạy hệ thống hoàn chỉnh có **Public Dashboard, Auth, DB lưu lịch sử vi phạm, Tìm kiếm Re-ID vector, Alert Realtime, Replay 3D/2D & Observability** mà tổng chi phí cloud bằng **`\$0/tháng`**, kết hợp **Compute nặng tại Edge cục bộ (`RTX 5060`)** với **Control Plane & Storage trên Cloud Free Tier** *(đã loại bỏ `HiveMQ Cloud Free` do ngừng hoạt động ngày `31/12/2026`)*:
 
 ```mermaid
 flowchart LR
     subgraph LOCAL["Local Edge / Home Lab ($0 - RTX 5060 + i7-10700)"]
-        CAM["RTSP / Video Datasets"] --> MTX["MediaMTX (Go VMS)"]
-        MTX --> EDGE["Rust / Python Zero-Copy Edge Worker (TRT FP16)"]
-        EDGE -->|"Local Web UI / Debug"| CFD["cloudflared Tunnel (Free)"]
+        CAM["RTSP / Video Datasets"] --> MTX["MediaMTX + go2rtc (MSE/WS)"]
+        MTX --> EDGE["Edge GPU Worker (CV-CUDA/Kornia + ORT/TRT FP16)"]
+        EDGE --> QDR["Qdrant / USearch (Local Gallery)"]
+        EDGE -->|"Live Web UI / MSE-WS"| CFD["cloudflared Tunnel + Realtime TURN (1TB/mo free)"]
     end
 
     subgraph CLOUD["$0/month Cloud Control Plane & Observability"]
-        HIVE["HiveMQ Cloud Free (MQTT TLS - 100 conns, 10GB/mo)"]
-        CF_W["Cloudflare Workers + Central MTMC/Rules ($0)"]
+        EMQX["EMQX Cloud Serverless Free (Spend Limit=0) / NATS"]
+        CF_W["Cloudflare Workers (API + Static Assets UI, $0)"]
         D1["Cloudflare D1 (5GB, 100k writes/day)"]
-        R2["Cloudflare R2 (10GB, $0 egress - Evidence Crops)"]
-        VEC["Cloudflare Vectorize (Global Re-ID Gallery)"]
-        PAGES["Cloudflare Pages (2D Map & Alert UI)"]
-        GRAF["Grafana Cloud Free (Metrics + Logs)"]
+        R2["Cloudflare R2 (10GB, $0 egress - Crops + Rerun .rrd)"]
+        VEC["Cloudflare Vectorize (Long-term Global Re-ID)"]
+        GRAF["Grafana Cloud Free (10k metrics / 50GB logs)"]
         MOD["Modal.com ($30/mo Free Credit - Fine-tune YOLO/ReID)"]
     end
 
-    EDGE -->|"MQTT TLS (~3 KB/s/cam)"| HIVE
-    HIVE -->|"Webhook / Bridge"| CF_W
-    EDGE -->|"Upload chi 1 anh bang chung khi CONFIRMED"| R2
+    EDGE -->|"MQTT TLS / NATS (~3 KB/s/cam)"| EMQX
+    EMQX -->|"Webhook / Bridge"| CF_W
+    EDGE -->|"Upload 1 crop + .rrd replay khi CONFIRMED"| R2
     CF_W --> D1
     CF_W --> VEC
-    CF_W --> PAGES
-    CFD -.->|"Expose live WebRTC preview (optional)"| PAGES
-    EDGE -->|"OTLP Metrics (10s batch)"| GRAF
+    CFD -.->|"Expose MSE-WS / WebRTC preview"| CF_W
+    EDGE -->|"OTLP Metrics (15s batch)"| GRAF
     MOD -.->|"Export .onnx weights"| EDGE
 ```
 
@@ -114,16 +113,16 @@ flowchart LR
 
 | Thành phần | Dịch vụ dùng | Hạn mức Free Tier | Cách giữ mức dùng thực tế dưới 10% trần (`Quota Guard`) |
 |---|---|---|---|
-| **Edge Compute & Storage Video** | Máy local (`RTX 5060` + `MediaMTX`) | Phần cứng sẵn có (`\$0`) | Chạy `YOLO11 + TensorRT FP16 + NVDEC` native trên WSL2; `MediaMTX` lưu vòng lặp video cục bộ |
-| **Secure Tunnel** | `cloudflared` (đã cài tại `~/.local/bin/cloudflared`) | Miễn phí không giới hạn tunnel | Chỉ mở tunnel cho WebRTC/preview khi Operator bật chế độ xem live |
-| **MQTT Broker** | **HiveMQ Cloud Free** | 100 thiết bị, `10 GB`/tháng traffic | Chỉ gửi JSON + vector `float16` khi có chuyển động (`MOD Gate`) và keyframe qua `Lazy Gate` (`< 500 MB/tháng` cho 4 cam) |
-| **Hot State / Cache** | **Upstash Redis Free** | `500k` commands/tháng | Chỉ cache active Global ID hoặc bridge state; không ghi từng frame |
-| **Serverless API & UI** | **Cloudflare Workers + Pages** | `100k` req/ngày, Pages bandwidth vô hạn | Frontend `2D Tactical Map` tĩnh trên Pages; Worker chỉ xử lý truy vấn & webhook alert |
+| **Edge Compute & Storage Video** | Máy local (`RTX 5060` + `MediaMTX` / `go2rtc`) | Phần cứng sẵn có (`\$0`) | Chạy `ORT/TRT FP16 + NVDEC` native trên WSL2; `MediaMTX` lưu vòng lặp video cục bộ |
+| **Secure Tunnel & Live Media** | `cloudflared` + **Cloudflare Realtime TURN** / `go2rtc` MSE | Tunnel vô hạn; **TURN `1,000 GB/tháng`** miễn phí | Tunnel không proxy UDP WebRTC thô → dùng `go2rtc` MSE-over-WebSocket hoặc ghép `Realtime TURN` |
+| **MQTT / Edge-Cloud Bus** | **EMQX Cloud Serverless Free** *(thay HiveMQ)* hoặc **`NATS` Leaf Nodes** | EMQX: `1M` session-min/mo, `1 GB/mo`, **`Spend Limit = 0`**; NATS self-host: vô hạn | Chỉ gửi JSON + vector `float16` khi có chuyển động (`MOD Gate`) & `Lazy Gate` (`< 500 MB/tháng` cho 4 cam) |
+| **Hot State / Vector Gallery** | **Upstash Redis Free** + **Qdrant** local (`Docker`) / **USearch** | Upstash: `500k` cmds/tháng; Qdrant local: vô hạn | Không dùng Qdrant Cloud free làm DB chính nếu ngại chính sách xóa sau 4 tuần không hoạt động |
+| **Serverless API & UI** | **Cloudflare Workers (Static Assets)** | `100k` req/ngày, Static bandwidth vô hạn | Frontend `2D Map + Rerun Web Viewer` tĩnh trên Workers Static Assets (thay CF Pages) |
 | **SQL Database** | **Cloudflare D1** | `5 GB`, `5M` reads/ngày, `100k` writes/ngày | **Cấm ghi từng frame vào D1!** Chỉ ghi khi `tracklet.closed` hoặc `alert.CONFIRMED` (`< 2,000` writes/ngày) |
-| **Vector Search** | **Cloudflare Vectorize** | Free tier index | Lưu embedding của các Global Track cần truy vết dài hạn; active sliding window giữ trên RAM |
-| **Evidence Snapshot** | **Cloudflare R2** | `10 GB`, **`\$0` egress** | Chỉ upload 1 ảnh crop `WebP/JPEG` (~30 KB) khi sự kiện đạt trạng thái `CONFIRMED` (`< 100 MB/tháng`) |
+| **Vector Search** | **Cloudflare Vectorize** | Free tier index | Lưu embedding của các Global Track cần truy vết dài hạn; active sliding window giữ ở Qdrant/USearch local |
+| **Evidence & Debug Replay** | **Cloudflare R2** + **`Rerun.io` (`.rrd`)** | `10 GB`, **`\$0` egress** | Chỉ upload 1 ảnh crop (~30 KB) & file `.rrd` replay ngắn khi sự kiện `CONFIRMED` (`< 100 MB/tháng`) |
 | **Observability** | **Grafana Cloud Free** | `10k` metric series, `50 GB` logs | Gửi batch metrics mỗi `15s` và áp dụng `Rate-Limited Error Log` (`1` log/`10s`/lỗi) |
-| **GPU Burst Training** | **Modal.com Starter** | `\$30/tháng` credit miễn phí | Chỉ bật GPU L4/A10G khi fine-tune YOLO/Re-ID trên dataset lớn, tự scale về `0` khi xong |
+| **GPU Burst Training** | **Modal.com Starter** | `\$30/tháng` credit miễn phí | Chỉ bật GPU L4/A10G khi fine-tune YOLO/RT-DETR/Re-ID, tự scale về `0` khi xong |
 
 ---
 
@@ -134,9 +133,9 @@ Không nên viết ngay toàn bộ bằng Rust TensorRT ở tuần đầu vì r�
 1. **Giai đoạn A (`M1 → M4` — Python + `kornia` GPU + TensorRT + `TrackEval`):**
    - Dùng Python để chứng minh toán học `C-BIoU`, `NSA Kalman`, `Lazy Quality Re-ID`, `Spatio-Temporal Graph`, hoàn thiện bảng Ablation `B0 → E5` trên `TrackEval`, và tối ưu engine TensorRT `FP16`/`INT8` trên `RTX 5060`.
    - Tại Python đã có thể dùng `kornia` / PyTorch CUDA tensor + `torchvision`/`DALI` / `NVDEC` để giữ tensor trên GPU trước khi viết Rust.
-2. **Giai đoạn B (`M5+` — `edge-rs` Rust Hot Path với `kornia-rs` + `kornia-tensorrt`/`ort` + `rumqttc`):**
-   - Giữ nguyên Central Server & Eval bằng Python/Workers, viết lại **Edge Node Hot Path** thành 1 binary Rust duy nhất (`crates/edge-rs`):
-     - `NVDEC` / `kornia-io` → `kornia-rs` CUDA kernel → `kornia-tensorrt` / `ort` → Rust native `C-BIoU + NSA Kalman + Lazy Quality Gate` → `rumqttc` (`rustls`).
+2. **Giai đoạn B (`M5+` — `edge-rs` Rust Hot Path với `pykeio/ort` v2 / TRT 10.8+ + `kornia-rs` pinned + `rumqttc`/`async-nats`):**
+   - Giữ nguyên Central Server (`FastAPI` hoặc `Axum` + `Qdrant`/`USearch`) & Eval bằng Python, viết lại **Edge Node Hot Path** thành 1 binary Rust duy nhất (`crates/edge-rs`):
+     - `GStreamer nvcodec`/`NVDEC` → `kornia-rs` (`v0.2.x` pinned) / `CV-CUDA` → **`pykeio/ort` v2 (`TRT EP`)** / native TRT → Rust native `C-BIoU + NSA Kalman + Lazy Quality Gate` → `rumqttc` / `async-nats` (`rustls`).
    - Dùng chính bộ unit test & Golden Test Vectors từ Python để kiểm chứng đầu ra tracking của Rust khớp 100% với bản Python nhưng **FPS tăng mạnh, không GC pause, và RAM giảm sâu**.
 
 ### Khung Benchmark đối chiếu (`Python CPU vs Python GPU vs Rust Zero-Copy`)

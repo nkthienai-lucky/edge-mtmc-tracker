@@ -66,3 +66,28 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 - **What happened:** Máy cục bộ có `rustc 1.100.0` và `cargo 1.100.0` tại `~/.cargo/bin`, nhưng thiếu `libssl-dev` và `sudo` trên WSL2 (đã từng ghi nhận ở hệ sinh thái `edge-llm-gateway`).
 - **Why:** Các crate mạng/MQTT/HTTP mặc định kéo `openssl-sys` sẽ lỗi biên dịch ở bước liên kết header C của OpenSSL.
 - **Next time:** Mọi dependency mạng trong `edge-rs` (`rumqttc`, `reqwest`, `tokio-tungstenite`, `sqlx`) bắt buộc bật feature `rustls` và tắt `default-features` nếu có `native-tls`. (Xem [ADR-005](docs/adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md).)
+
+
+## 2026-12-07 WARNING: `HiveMQ Cloud Free` ngừng hoạt động `31/12/2026` và `Redis 8` dùng `AGPLv3`
+
+- **What happened:** Khảo sát thực tế các dịch vụ messaging cuối 2026 xác nhận **HiveMQ Cloud Free** (Serverless) đóng cửa vĩnh viễn vào `31/12/2026`, còn **Redis 8** đã chuyển sang cấp phép `RSALv2/SSPLv1/AGPLv3`.
+- **Why:** Nếu xây hạ tầng Edge-Cloud trên HiveMQ Cloud Free sẽ gãy kết nối ngay cuối 2026; dùng Redis 8 có rủi ro ràng buộc AGPLv3 nếu đóng gói thương mại.
+- **Next time:** Dùng **`EMQX Cloud Serverless Free`** (`Spend Limit = 0`, 1M session-min/tháng) cho MQTT Cloud miễn phí, **`NATS` (Apache-2.0, JetStream + Leaf Nodes)** cho Edge-Cloud event bus tự chủ, và **`Valkey` (BSD-3)** thay cho Redis 8 ở hạ tầng cục bộ. (Xem [11 — Final Tech Stack Matrix](docs/11-FINAL-TECH-STACK-DECISION-MATRIX.md).)
+
+## 2026-12-07 WARNING: Ranh giới bản quyền `AGPL-3.0` (`Ultralytics`, `BoxMOT`) và bẫy checkpoint thương mại
+
+- **What happened:** `ultralytics` (YOLO11/YOLO26) và `mikel-brostrom/boxmot` đều mang giấy phép **`AGPL-3.0`** (yêu cầu mua Enterprise License nếu chạy SaaS/Edge đóng nguồn). Ngoài ra, `D-FINE` pretrained `Objects365` kế thừa điều khoản phi thương mại của tập dữ liệu, và `RF-DETR[plus]` dùng `PML 1.0`.
+- **Why:** Cài trực tiếp các thư viện AGPL-3.0 hoặc checkpoint hạn chế thương mại vào pipeline sản phẩm sẽ tạo rào cản pháp lý khi thương mại hóa.
+- **Next time:** Dùng **`roboflow/supervision` (MIT) + `roboflow/trackers` (Apache-2.0)** + lõi tự cài đặt `C-BIoU/NSA` thay cho `BoxMOT`; tách Detector qua **`BaseDetector` ONNX/TensorRT** để dùng `YOLO11/YOLO26` cho R&D benchmark và chuyển sang **`RT-DETR` / `DEIMv2-Nano (HGNetv2)` / `YOLOX` (Apache-2.0)** trong 1 dòng config khi triển khai thương mại. (Xem [11 — Final Tech Stack Matrix](docs/11-FINAL-TECH-STACK-DECISION-MATRIX.md).)
+
+## 2026-12-07 WARNING: Rủi ro API churn (`kornia-rs`, `kornia-tensorrt`, `usls`), `DeepStream 7.1` trên `sm_120` & `torchreid`/`fastreid` lỗi thời
+
+- **What happened:** Khảo sát thực tế GitHub 2025–2026 cho thấy: (1) `kornia-tensorrt` (`~6` sao) và `usls` (`~500` sao) còn quá non/ít người bảo trì; `kornia-rs` (`v0.2.0`) từng yank bản `0.1.15` do breaking change; (2) `DeepStream 7.1` không hỗ trợ `RTX 5060 sm_120` (bắt buộc `8.0`); (3) `torchreid` và `fastreid` đã ngưng bảo trì nên cài thẳng vào container runtime rất dễ vỡ dependency.
+- **Why:** Chọn công nghệ pre-1.0 hoặc framework nghiên cứu cũ vào production hot path gây tốn công sửa FFI/dependency thay vì cải thiện tracking.
+- **Next time:** Dùng **`OpenCV`** cho CPU (calib/homography/HUD), **`CV-CUDA` / `Kornia v0.9.x`** cho GPU tensor & VarShape Re-ID crop, **`ONNX Runtime` (`pykeio/ort` v2) / native `TensorRT 10.8+`** cho inference, và xuất Re-ID (`OSNet-AIN` / `ResNet-IBN` / `CLIP-ReID` visual) ra **standalone TRT FP16 `.engine`** (không import `torchreid`/`fastreid` lúc chạy). Ghim chặt `Cargo.lock` nếu dùng `kornia-rs` ở pha `M5+`.
+
+## 2026-12-07 WARNING: `Cloudflare Tunnel` chặn UDP WebRTC & `Qdrant Cloud Free` tự xóa sau 4 tuần idle
+
+- **What happened:** Cloudflare Tunnel miễn phí không proxy được lưu lượng UDP WebRTC thô từ `MediaMTX`; đồng thời `Qdrant Cloud Free` ngủ sau 1 tuần và xóa vĩnh viễn dữ liệu sau 4 tuần không hoạt động.
+- **Why:** Đường truyền Tunnel chạy trên HTTP/TCP và gói miễn phí của Qdrant Cloud dọn cluster nhàn rỗi.
+- **Next time:** Dùng **`go2rtc` (MSE over WebSocket)** hoặc ghép `MediaMTX` với **`Cloudflare Realtime TURN` (`1,000 GB/tháng` free)** khi stream live qua Tunnel; chạy **`Qdrant` self-host Docker local** (hoặc **`USearch`** embedded) làm Re-ID gallery chính thay vì phụ thuộc cluster cloud miễn phí có TTL xóa.
