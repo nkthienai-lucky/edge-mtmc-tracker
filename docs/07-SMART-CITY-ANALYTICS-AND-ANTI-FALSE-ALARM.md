@@ -62,10 +62,23 @@ stateDiagram-v2
 ### 3.5. Đọc biển số bằng bỏ phiếu theo thời gian (*LPR Temporal Voting* — Mở rộng Track A)
 - Với luồng xe ở cự ly gần (cổng vào/ra, hầm xe), thay vì tin vào kết quả OCR của 1 frame đơn lẻ (dễ nhầm `8` thành `B`, `5` thành `S` do nhòe), hệ thống thu thập chuỗi ký tự OCR trên `5–15` keyframe sắc nét nhất của cùng một `local_id` / `global_id`, sau đó lấy **Weighted Majority Vote theo từng vị trí ký tự** (trọng số = detection conf × OCR conf).
 
+### 3.6. Tier-2 Semantic Decision Verifier (`gemini-decision-1` — Optional `M5`)
+- **Nguyên tắc vị trí:** **Tuyệt đối không** đặt vào vòng lặp Detection/Tracking `15–30 FPS` tại Edge. Chỉ gọi bất đồng bộ ở tầng Central sau khi Rule Engine cục bộ đã ra ứng viên `CONFIRMED` hoặc gặp ca MTMC mấp mé (chỉ vài chục request/ngày).
+- **Vì sao chọn `gemini-decision-1` (Google Decisions API) thay vì `Jev`:**
+  - `gemini-decision-1` hỗ trợ **native multimodal** (ảnh/video/audio trong 1 lần prefill, `0` output tokens), trả về xác suất hiệu chuẩn (`0.01–0.99`) cho tới 1.000 câu hỏi `yes/no` (`noul`), `choice`, `rubric` trong 1 request, có **Free Tier (`\$0`)** (Paid Tier `\$0.10 / 1M` input tokens), và nối thẳng được qua hạ tầng `edge-llm-gateway`. Ngược lại, `Jev` tối ưu cho JSON/text và là dịch vụ trả phí độc quyền.
+- **Hai điểm tích hợp tại Central:**
+  1. **Alert Semantic Verifier:** Gửi 1 ảnh crop (hoặc clip `2–3s`) hỏi đồng thời 4 câu trong 1 request: `is_real_violation` (`noul`), `is_authorized_or_emergency` (`noul` — xe cứu thương, bảo vệ, công nhân bảo trì), `is_weather_or_shadow_artifact` (`noul` — bóng cây, lóa đèn pha, mưa), và `severity` (`choice`: `false_alarm | low | medium | high`).
+  2. **Ambiguous MTMC Tie-Breaker:** Chỉ kích hoạt khi `Qdrant` trả về điểm cosine nằm trong vùng mơ hồ (`0.62–0.72`); ghép 2 ảnh crop hỏi `same_entity` (`noul`) theo chi tiết phụ kiện/trang phục.
+- **Ba chốt an toàn bắt buộc:**
+  1. **`ENABLE_DECISION_VERIFIER=false` khi chạy Benchmark (`M1–M4`):** Tắt hoàn toàn trong đánh giá `TrackEval` để chứng minh năng lực thuần của thuật toán Tracking.
+  2. **Fail-Open Timeout (`1,200 ms`):** Nếu API chậm/lỗi/hết quota, tự động fallback về quyết định của State Machine cục bộ (không bao giờ làm rớt cảnh báo an ninh thật).
+  3. **`PRIVACY_MODE=strict` Guard:** Free Tier của `gemini-decision-1` có điều khoản *Used to improve our products: Yes*. Do đó Free Tier **chỉ được phép dùng cho dataset public/demo**; camera thực tế có người/biển số nhạy cảm bắt buộc chạy trên Paid Tier (*Used to improve: No*) hoặc tắt hoàn toàn Cloud Verifier.
+
 ---
 
 ## 4. Nguyên tắc Privacy-by-Design
 
 1. **Không nhận diện danh tính sinh trắc học:** Hệ thống dùng `Global ID` ẩn danh (`G105`) và vector ngoại hình quần áo/phương tiện tạm thời, **không chạy nhận diện khuôn mặt** và không lưu thông tin định danh cá nhân.
-2. **TTL cho Vector Đặc trưng:** Embedding trong bộ nhớ FAISS tự động hết hạn sau TTL cấu hình (ví dụ `2–24 giờ`), không lưu trữ vĩnh viễn đặc trưng hình ảnh không cần thiết.
+2. **TTL cho Vector Đặc trưng:** Embedding trong bộ nhớ FAISS/Qdrant tự động hết hạn sau TTL cấu hình (ví dụ `2–24 giờ`), không lưu trữ vĩnh viễn đặc trưng hình ảnh không cần thiết.
 3. **Che mờ tùy chọn trên UI:** Giao diện WebSocket truyền tọa độ trừu tượng lên **2D Tactical Map**; nếu hiển thị crop video cảnh báo cho Operator, có thể bật tùy chọn làm mờ vùng khuôn mặt trước khi lưu ảnh bằng chứng.
+4. **Phân tách Privacy theo môi trường cho Cloud Decision API:** Áp dụng chặt cờ `PRIVACY_MODE=strict` (mục 3.6) để không bao giờ đẩy ảnh camera riêng tư lên endpoint Free Tier có điều khoản dùng dữ liệu huấn luyện.

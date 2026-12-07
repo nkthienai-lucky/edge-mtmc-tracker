@@ -91,3 +91,10 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 - **What happened:** Cloudflare Tunnel miễn phí không proxy được lưu lượng UDP WebRTC thô từ `MediaMTX`; đồng thời `Qdrant Cloud Free` ngủ sau 1 tuần và xóa vĩnh viễn dữ liệu sau 4 tuần không hoạt động.
 - **Why:** Đường truyền Tunnel chạy trên HTTP/TCP và gói miễn phí của Qdrant Cloud dọn cluster nhàn rỗi.
 - **Next time:** Dùng **`go2rtc` (MSE over WebSocket)** hoặc ghép `MediaMTX` với **`Cloudflare Realtime TURN` (`1,000 GB/tháng` free)** khi stream live qua Tunnel; chạy **`Qdrant` self-host Docker local** (hoặc **`USearch`** embedded) làm Re-ID gallery chính thay vì phụ thuộc cluster cloud miễn phí có TTL xóa.
+
+
+## 2026-12-07 WARNING: `gemini-decision-1` Free Tier dùng dữ liệu cải thiện sản phẩm & không đặt vào hot path `15–30 FPS`
+
+- **What happened:** Tra cứu đặc tả chính thức của Google `gemini-decision-1` (ra mắt 11/11/2026) cho thấy model hỗ trợ multimodal (`0` output tokens, xác suất hiệu chuẩn) với Free Tier `\$0`, nhưng mục *Used to improve our products* trên Free Tier là **`Yes`** (chỉ Paid Tier `\$0.10/1M` input tokens mới là `No`).
+- **Why:** Đẩy hình ảnh camera thực tế có người/biển số lên Free Tier vi phạm yêu cầu bảo mật; ngoài ra gọi cloud API (`100–500 ms`) ở luồng `15–30 FPS` sẽ phá vỡ real-time.
+- **Next time:** Chỉ dùng `gemini-decision-1` làm **Tier-2 Semantic Verifier (`M5` optional)** sau Rule Engine cục bộ (vài chục ca/ngày, fail-open `1,200 ms`, tắt khi chấm `TrackEval`), và bắt buộc kẹp cờ `PRIVACY_MODE=strict` (chỉ cho phép Free Tier trên dataset public/demo). (Xem [07 — Smart City Analytics](docs/07-SMART-CITY-ANALYTICS-AND-ANTI-FALSE-ALARM.md#36-tier-2-semantic-decision-verifier-gemini-decision-1--optional-m5).)

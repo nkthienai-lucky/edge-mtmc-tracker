@@ -127,6 +127,7 @@ flowchart LR
 | **Vector Gallery** | **`Qdrant`** *(Filter-aware HNSW cho Spatio-Temporal)* + **`USearch`** *(Embedded SIMD cho sliding window)* | `qdrant/qdrant` (~35.8k), `unum-cloud/usearch` (~4.4k) | Apache-2.0 | Tốt hơn **`FAISS`** (~42.1k) cho dữ liệu MTMC thêm/xóa liên tục + lọc theo `cam_id/timestamp`; giữ FAISS cho batch eval offline |
 | **Central API** | **`FastAPI`** (`M1–M4`) → **`Axum` (Rust)** hoặc **`Gin` (Go)** (`M5`) | `fastapi` (~105k), `axum` (~28.2k), `gin` (~89.7k) | MIT / Apache-2.0 | Tránh `Fiber` (Go) vì `fasthttp` kén middleware WebSocket/HTTP2 chuẩn |
 | **Live UI & Debug** | **React + MapLibre/Leaflet + Canvas** trên **CF Workers (Static Assets)** + **`Rerun.io`** (`.rrd` replay trên R2) | `rerun-io/rerun` (~11.9k) | MIT / Apache-2.0 | Nâng cấp từ CF Pages (maintenance mode) và giải quyết debug trực quan đa camera + bản đồ 3D/BEV |
+| **Tier-2 Decision Verifier (`M5` Optional)** | **`gemini-decision-1`** (Google Decisions API, có thể nối qua `edge-llm-gateway`) | `googleapis/python-genai` / REST `v1beta/decisions` | Google Gemini API (Free `\$0` / Paid `\$0.10`/1M tok) | **Chọn thay `Jev` (TypeSafe AI):** native multimodal (ảnh/video, `0` output tokens, calibrated probs), có Free Tier; `Jev` thiên text/JSON và trả phí |
 
 ---
 
@@ -137,3 +138,4 @@ flowchart LR
 3. **`Qdrant Cloud Free` xóa cluster sau 4 tuần không hoạt động** (ngủ sau 1 tuần): Hoặc self-host Qdrant bằng Docker local, hoặc gắn Cloudflare Cron ping nhẹ định kỳ.
 4. **Ranh giới bản quyền `AGPL-3.0` (`Ultralytics`, `BoxMOT`, `Redis 8`):** Giữ `BaseDetector` trừu tượng qua ONNX/TensorRT để chuyển đổi sang `RT-DETR` / `DEIMv2-Nano` / `YOLOX` trong 1 dòng config khi thương mại hóa; dùng `roboflow/trackers` + `Valkey` thay `BoxMOT` / `Redis 8`.
 5. **Bẫy phần cứng `RTX 5060 sm_120`:** Bắt buộc CUDA `12.8+`, `cuDNN 9`, `TensorRT 10.8+`, `DeepStream 8.0` (bỏ qua 7.1), và chạy GPU Edge native trên WSL2 vì Docker hiện chỉ có `runc`.
+6. **Chính sách dữ liệu `gemini-decision-1` Free Tier:** Bản miễn phí ghi nhận *Used to improve our products: Yes*. Chỉ bật cho dataset public/demo; camera riêng tư buộc phải tắt hoặc dùng Paid Tier (`PRIVACY_MODE=strict`), và tuyệt đối không gọi Decision API trong vòng lặp `15–30 FPS`.
