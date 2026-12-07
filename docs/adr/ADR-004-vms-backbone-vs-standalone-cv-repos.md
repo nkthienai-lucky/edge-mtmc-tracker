@@ -65,7 +65,7 @@ flowchart LR
    - **`open-vocab-video-analytics`**: Multimodal VLM + Open-Vocabulary Grounding & Video Mask Tracking (`SAM2` / `SigLIP`).
    Lý do: pipeline dữ liệu, mô hình nền tảng và tập benchmark của 3 bài toán này **khác nhau về bản chất** (không nên ép chung một hệ thống xử lý).
 3. **Thống nhất Chuẩn trước, tách SDK sau (*Rule of Two/Three*):**  
-   - **Ngay từ Project 1 (`edge-mtmc-tracker`):** Áp dụng chuẩn chung của workspace ([CONVENTIONS.md](https://github.com/nkthienai-lucky/AI-Engineer-CV/blob/main/CONVENTIONS.md)) về mã lỗi `CV_<SUBSYSTEM>_<NNN>`, JSON Log có `scrub_secrets()`, `LESSONS.md`, `STATUS.md`, và cấu trúc module sạch (`tracking/`, `edge/detectors/`).
+   - **Ngay từ Project 1 (`edge-mtmc-tracker`):** Áp dụng chuẩn chung của workspace ([CONVENTIONS.md](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md)) về mã lỗi `CV_<SUBSYSTEM>_<NNN>`, JSON Log có `scrub_secrets()`, `LESSONS.md`, `STATUS.md`, và cấu trúc module sạch (`tracking/`, `edge/detectors/`).
    - **Sau khi hoàn thành Project 2 (`smart-traffic-vn`):** Chỉ rút những phần thực sự lặp lại y hệt (ví dụ `BaseDetector` ONNX/TensorRT, `C-BIoU` + `NSA Kalman`, `cv_logging` rate-limiter) thành một thư viện **Python (`uv`/`pip`)** nhẹ **`cv-edge-sdk`** (có thể bọc thêm `PyO3` Rust hot-path nếu cần) — tuyệt đối không tách thành nền tảng nặng.
 
 ---

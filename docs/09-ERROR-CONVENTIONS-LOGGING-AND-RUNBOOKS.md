@@ -1,6 +1,6 @@
 # 09 — Error Conventions, Structured Logging & Operational Runbooks
 
-> **Tài liệu liên quan:** [06 — Data Contracts & API](./06-DATA-CONTRACTS-AND-API-SPEC.md) · [08 — Evaluation & Testing](./08-EVALUATION-TESTING-AND-ROADMAP.md) · [LESSONS.md](../LESSONS.md) · [Workspace CONVENTIONS.md](https://github.com/nkthienai-lucky/AI-Engineer-CV/blob/main/CONVENTIONS.md)
+> **Tài liệu liên quan:** [06 — Data Contracts & API](./06-DATA-CONTRACTS-AND-API-SPEC.md) · [08 — Evaluation & Testing](./08-EVALUATION-TESTING-AND-ROADMAP.md) · [LESSONS.md](../LESSONS.md) · [Workspace CONVENTIONS.md](https://github.com/nkthienai-lucky/AI-Engineer-CV-Roadmap/blob/main/CONVENTIONS.md)
 
 Tài liệu này quy định **chuẩn mã lỗi thống nhất**, **định dạng log JSON bảo mật**, **phát hiện lỗi im lặng của CV/Tracking**, và **7 Runbook xử lý sự cố từng bước** cho toàn hệ thống `edge-mtmc-tracker`.
 
