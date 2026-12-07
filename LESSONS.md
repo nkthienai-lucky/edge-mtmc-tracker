@@ -47,3 +47,22 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 - **What happened:** Kiểm tra môi trường ban đầu cho thấy không tồn tại `/home/ad1/.gitconfig`, khiến `git commit` mặc định thất bại nếu chưa khai báo danh tính cục bộ.
 - **Why:** Cấu hình author được quản lý cục bộ trong từng repo (theo quy ước `ThienKym <nkthien.ai@gmail.com>` đang dùng ở các dự án trước).
 - **Next time:** Khi khởi tạo bất kỳ sub-repo mới nào trong `AI-Engineer-CV`, luôn chạy `git config user.name` và `git config user.email` cục bộ ngay sau `git init -b main`.
+
+
+## 2026-12-07 WARNING: Docker trên WSL2 hiện chỉ có runtime `runc` (chưa có NVIDIA runtime) — chạy GPU Edge Worker native
+
+- **What happened:** Kiểm tra `docker info --format '{{.Runtimes}}'` trên máy phát triển cho thấy Docker chỉ đăng ký `runc` và `io.containerd.runc.v2` (không có `nvidia` runtime), đồng thời môi trường WSL không có quyền `sudo`.
+- **Why:** Nếu chạy `docker run --gpus all` hoặc đặt GPU Edge Container trong `docker-compose.yml` khi thiếu `nvidia-container-toolkit`, container sẽ không truy cập được `RTX 5060` và `NVDEC`.
+- **Next time:** Chạy **GPU Edge Worker** (Python/Rust `NVDEC` + `TensorRT` + `kornia-rs`) **native trên WSL2**; chỉ dùng Docker cho hạ tầng CPU (`MediaMTX`, `Redis`, `Mosquitto`, `Prometheus`, `Central Server`). (Xem [ADR-005](docs/adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md).)
+
+## 2026-12-07 WARNING: `CUDA IPC` liên tiến trình bị giới hạn trên WSL2 WDDM so với Linux bare-metal / Jetson
+
+- **What happened:** Nghiên cứu kiến trúc Zero-Copy GPU đa tiến trình (`iceoryx2` / `Zenoh` + `cudaIpcMemHandle_t` + `DLPack`) cho thấy `CUDA IPC` chia sẻ VRAM giữa các process hoạt động chuẩn trên Linux bare-metal và NVIDIA Jetson, nhưng bị giới hạn trên driver WDDM của WSL2.
+- **Why:** Mô hình ảo hóa GPU của WSL2 qua `libdxcore` không hỗ trợ đầy đủ mọi cơ chế `cudaIpcOpenMemHandle` giữa hai tiến trình tách biệt như nhân Linux thuần.
+- **Next time:** Dùng **Tier 1 (Intra-Process Multi-Stream GPU Zero-Copy)** làm mặc định khi chạy và benchmark trên `RTX 5060 WSL2`; giữ giao diện **Tier 2 (`iceoryx2` + `CUDA IPC` + `DLPack`)** sau cờ cấu hình `ipc_mode` để kích hoạt khi triển khai trên Linux bare-metal / Jetson. (Xem [10 — Zero-Cost Rust/Go/GPU Zero-Copy](docs/10-ZERO-COST-RUST-GO-GPU-ZEROCOPY-ARCHITECTURE.md).)
+
+## 2026-12-07 WARNING: Mọi crate Rust trong CV Edge Node bắt buộc dùng `rustls`, cấm `native-tls` / `openssl-sys`
+
+- **What happened:** Máy cục bộ có `rustc 1.100.0` và `cargo 1.100.0` tại `~/.cargo/bin`, nhưng thiếu `libssl-dev` và `sudo` trên WSL2 (đã từng ghi nhận ở hệ sinh thái `edge-llm-gateway`).
+- **Why:** Các crate mạng/MQTT/HTTP mặc định kéo `openssl-sys` sẽ lỗi biên dịch ở bước liên kết header C của OpenSSL.
+- **Next time:** Mọi dependency mạng trong `edge-rs` (`rumqttc`, `reqwest`, `tokio-tungstenite`, `sqlx`) bắt buộc bật feature `rustls` và tắt `default-features` nếu có `native-tls`. (Xem [ADR-005](docs/adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md).)

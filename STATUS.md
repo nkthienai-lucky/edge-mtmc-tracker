@@ -12,7 +12,7 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 
 | Milestone | Phạm vi chính | Trạng thái | Tiêu chí hoàn thành |
 |---|---|---|---|
-| **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, `LESSONS.md`, bộ docs `01–09` + `ADR-001..004` | **DONE** | Đầy đủ spec toán học, kiến trúc Edge-Cloud, chuẩn mã lỗi/log, runbooks & test plan |
+| **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, `LESSONS.md`, bộ docs `01–10` + `ADR-001..005` | **DONE** | Đầy đủ spec toán học, kiến trúc Edge-Cloud & GPU Zero-Copy, chuẩn mã lỗi/log, runbooks & `$0` deploy |
 | **M1 — Datasets & Baseline Pipeline** | Chuẩn bị `VisDrone-MOT`, `Wildtrack` / `Synthehicle`, tích hợp `YOLO11` + Vanilla `ByteTrack` + `TrackEval` | Pending | Có số đo Baseline `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) |
 | **M2 — Improved SCT Engine** | Cài đặt `C-BIoU`, `NSA Kalman`, Scale/FPS-invariant config, tùy chọn `CMC` & `MOD Motion Gate` | Pending | Vượt Baseline `B0` trên `VisDrone-MOT` / `MOT17` về `IDF1` và giảm `IDSW` |
 | **M3 — Lazy Re-ID & Central MTMC** | `Lazy Quality-Aware Re-ID`, `Spatio-Temporal Graph`, `k-Reciprocal Re-ranking` / HAC, FAISS | Pending | Hoàn thành bảng Ablation `E1–E5` trên bộ MTMC đa camera |
@@ -51,13 +51,21 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 | ONNX / TensorRT `FP16` (Lazy Re-ID) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Mục tiêu chính |
 | TensorRT `INT8` (PTQ Calibrated) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Kiểm tra độ rơi vật thể nhỏ |
 
+### 4. Python CPU vs Python GPU (`kornia`) vs Rust Zero-Copy (`kornia-rs` + TRT)
+
+| Pipeline Variant | Decode → Preprocess | Inference + Tracking | Latency / Frame (ms) | Max Streams (`< 6.5 GiB`) | Peak RAM (MB) |
+|---|---|---|---|---|---|
+| Python `OpenCV CPU` + PyTorch `FP32` | CPU `Mat` + `cudaMemcpy` | PyTorch + Python SCT | *TBD* | *TBD* | *TBD* |
+| Python `NVDEC` + `kornia` GPU + TRT `FP16` | GPU VRAM + DLPack | TRT `FP16` + Python SCT | *TBD* | *TBD* | *TBD* |
+| Rust `edge-rs` (`kornia-rs` + TRT `FP16` Zero-Copy) | GPU VRAM Fused Kernel | TRT `FP16` + Rust SCT | *TBD* | *TBD* | *TBD* |
+
 ---
 
-## Phần cứng phát triển đã xác nhận (`2026-12-07`)
+## Phần cứng & Toolchain phát triển đã xác nhận (`2026-12-07`)
 
 | Thành phần | Giá trị quan sát được |
 |---|---|
-| **GPU** | `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM) |
-| **CPU** | `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz` (16 threads) |
-| **RAM** | `23 GiB` (`16 GiB` available) |
-| **Container & Python** | `docker`, `python3` (`3.14.4`), `uv` |
+| **GPU** | `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM, Blackwell `sm_120`) |
+| **CPU / RAM** | `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz` (16 threads), `23 GiB` RAM (`16 GiB` available) |
+| **Rust / Go / Python** | `rustc 1.100.0`, `cargo 1.100.0`, `go 1.26.8`, `python3 3.14.4`, `uv` |
+| **Media / Tunnel / Docker** | `ffmpeg 8.0.1` (`cuda`/`vulkan` hwaccels), `cloudflared`, `docker` (`runc`-only runtime) |

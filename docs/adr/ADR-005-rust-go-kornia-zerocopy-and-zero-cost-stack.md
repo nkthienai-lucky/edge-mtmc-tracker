@@ -1,0 +1,45 @@
+# ADR-005: Kiến trúc Polyglot (`Rust kornia-rs` + `Go MediaMTX` + `Python Eval`) & Triển khai `\$0/tháng`
+
+- **Trạng thái:** Accepted (`2026-12-07`)
+- **Phạm vi:** Tối ưu Edge Hot Path (`edge-rs`), Media Plane (`MediaMTX`), WSL2 Runtime & Cloud `\$0/tháng`
+
+---
+
+## 1. Bối cảnh (Context)
+
+Qua quá trình nghiên cứu nâng cao cho bài toán triển khai Smart City thực tế với chi phí `\$0/tháng` và hiệu năng tối đa trên `RTX 5060 (8 GiB)`, cần giải quyết 3 vấn đề kiến trúc:
+1. **Nghẽn cổ chai Python/OpenCV:** Pipeline OpenCV CPU copy frame qua lại CPU ↔ GPU làm lãng phí PCIe bandwidth và tăng latency, đặc biệt khi kéo nhiều camera cùng lúc.
+2. **Giới hạn thực tế của môi trường phát triển (`WSL2` đã kiểm tra):**
+   - Máy đã cài sẵn `rustc 1.100.0`, `cargo 1.100.0`, `go 1.26.8`, `ffmpeg 8.0.1` (`cuda`/`vulkan`), `cloudflared`, và `docker`.
+   - Tuy nhiên `docker info` chỉ có runtime `runc` (chưa có `nvidia` container runtime) và WSL không có `libssl-dev` / `sudo`.
+   - `CUDA IPC` giữa nhiều process (`iceoryx2` + `cudaIpcOpenMemHandle`) hoạt động tối ưu trên Linux bare-metal / Jetson nhưng bị giới hạn trên kernel WDDM của WSL2.
+3. **Yêu cầu vận hành `\$0/tháng`:** Cần giữ hệ thống chạy bền bỉ không vượt trần miễn phí của `HiveMQ Cloud`, `Upstash Redis`, `Cloudflare D1/R2/Workers/Pages`, `Grafana Cloud` và `Modal`.
+
+---
+
+## 2. Quyết định (Decision)
+
+1. **Áp dụng kiến trúc Polyglot tách theo vai trò:**
+   - **Go (`MediaMTX`):** Làm VMS Media Plane thu/phát/lưu RTSP/WebRTC/HLS.
+   - **Python (`PyTorch`, `kornia`, `Ultralytics`, `TrackEval`):** Làm nền tảng nghiên cứu thuật toán `M1–M4`, train/fine-tune, export `ONNX/TensorRT`, và chấm `HOTA/IDF1`.
+   - **Rust (`kornia-rs`, `kornia-tensorrt` / `ort`, `rumqttc` với `rustls`):** Làm Edge Hot Path Zero-Copy ở pha tối ưu (`M5+`), chạy **Intra-Process GPU Zero-Copy** (`NVDEC → kornia-rs CUDA → TRT FP16/INT8 → GPU-resident Lazy Re-ID crop`).
+   - **Inter-Process Zero-Copy (`iceoryx2` / `Zenoh` + `CUDA IPC` + `DLPack`):** Thiết kế sẵn chuẩn giao diện ở Tier 2 để kích hoạt khi chạy trên Linux bare-metal / NVIDIA Jetson.
+2. **Chạy GPU Edge Worker Native trên WSL2; chỉ dùng Docker cho CPU Infra:**  
+   Vì Docker trên WSL2 hiện chỉ có `runc` (không passthrough được GPU `RTX 5060`), các process cần GPU (`NVDEC`, `TensorRT`, `PyTorch`) chạy **native trên WSL2** thông qua `uv` hoặc binary Rust; các dịch vụ CPU (`MediaMTX`, `Redis`, `Mosquitto`, `Prometheus`, `Central Server`) chạy qua Docker Compose hoặc native đều được.
+3. **Cấm `native-tls` / `openssl-sys` trong mọi crate Rust:**  
+   Do WSL thiếu `libssl-dev` và `sudo`, mọi crate mạng/MQTT/HTTP trong Rust (`rumqttc`, `reqwest`, `sqlx`) bắt buộc bật feature `rustls` (tương tự kỷ luật đã kiểm chứng ở `edge-llm-gateway`).
+4. **Chiến lược `\$0/tháng` kèm Quota Guard:**  
+   Kết hợp `RTX 5060` + `cloudflared` (Edge) với `HiveMQ Cloud Free` + `Cloudflare Workers/Pages/D1/R2/Vectorize` + `Upstash Redis` + `Grafana Cloud` + `Modal`. Tuyệt đối không ghi log từng frame vào D1/R2 — chỉ đẩy sự kiện `tracklet.closed`, `alert.CONFIRMED` và tối đa 1 ảnh bằng chứng crop khi xác nhận vi phạm.
+
+---
+
+## 3. Hệ quả & Đánh đổi (Consequences)
+
+### Tích cực
+- Giải quyết triệt để nút thắt copy CPU ↔ GPU ở tầng Edge mà không tốn tiền thuê GPU cloud 24/7.
+- Tận dụng 100% toolchain đã có sẵn trên máy (`rustc 1.100.0`, `go 1.26.8`, `ffmpeg 8.0.1 cuda`, `cloudflared`, `RTX 5060`).
+- Chia pha **Python trước (`M1–M4`) → Rust Zero-Copy sau (`M5+`)** tránh kẹt tiến độ vì FFI C++/CUDA trong giai đoạn nghiên cứu thuật toán Tracking.
+
+### Đánh đổi & Cách kiểm soát
+- **Chi phí bảo trì 2 bản SCT (`Python` cho eval nhanh và `Rust` cho edge runtime):** Kiểm soát bằng bộ **Golden Test Vectors** (cùng 1 chuỗi bbox JSON đầu vào phải cho ra cùng `local_track_id` và trạng thái Kalman ở cả Python và Rust).
+- **Khác biệt `WSL2` vs `Bare-Metal Linux/Jetson` ở Tier 2 CUDA IPC:** Đóng gói rõ qua cờ cấu hình `ipc_mode: "intra_process" | "cuda_ipc"` để không chặn việc phát triển và benchmark trên `RTX 5060 WSL2`.

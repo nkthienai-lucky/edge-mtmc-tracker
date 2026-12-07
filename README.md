@@ -76,6 +76,7 @@ flowchart LR
 | **[07 — Smart City Analytics & Anti-False-Alarm](./docs/07-SMART-CITY-ANALYTICS-AND-ANTI-FALSE-ALARM.md)** | State machine lọc báo động giả, đỗ xe sai quy định, xâm nhập/lảng vảng, vật thể bỏ quên, LPR Voting |
 | **[08 — Evaluation, Testing & Roadmap](./docs/08-EVALUATION-TESTING-AND-ROADMAP.md)** | Kế hoạch kiểm thử Unit/Integration/Regression/Load & lộ trình triển khai 8 tuần (`M1–M5`) |
 | **[09 — Error Conventions, Logging & Runbooks](./docs/09-ERROR-CONVENTIONS-LOGGING-AND-RUNBOOKS.md)** | Chuẩn mã lỗi `CV_<SUBSYSTEM>_<NNN>`, JSON Log + RTSP scrubbing, phát hiện lỗi im lặng & 7 Runbooks |
+| **[10 — Polyglot Rust/Go, GPU Zero-Copy & \$0 Deploy](./docs/10-ZERO-COST-RUST-GO-GPU-ZEROCOPY-ARCHITECTURE.md)** | Kiến trúc `Rust kornia-rs + Go MediaMTX + Python Eval`, GPU Zero-Copy 3 tầng (`NVDEC`, `DLPack`, `iceoryx2`/`Zenoh`) & `\$0/tháng` Cloud Free Tier |
 
 ### Architecture Decision Records (ADRs)
 
@@ -83,3 +84,4 @@ flowchart LR
 - **[ADR-002](./docs/adr/ADR-002-tracker-core-cbiou-nsa-kalman.md):** Chọn `C-BIoU + NSA Kalman` làm lõi Single-Camera Tracker thay vì ByteTrack thuần hoặc DeepSORT nặng
 - **[ADR-003](./docs/adr/ADR-003-rtx5060-blackwell-and-edge-runtime.md):** Chiến lược Runtime & Quantization trên `RTX 5060 (Blackwell sm_120)` và chuẩn hóa mục tiêu Edge Deployment
 - **[ADR-004](./docs/adr/ADR-004-vms-backbone-vs-standalone-cv-repos.md):** Không tự xây Monolith VMS Backbone; dùng `MediaMTX` + Repo AI độc lập + tách `cv-edge-sdk` sau Project 2
+- **[ADR-005](./docs/adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md):** Kiến trúc Polyglot (`Rust kornia-rs` + `Go MediaMTX`), chạy GPU Worker native trên WSL2, cấm `openssl-sys`, và triển khai `\$0/tháng`
