@@ -12,7 +12,7 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 
 | Milestone | Phạm vi chính | Trạng thái | Tiêu chí hoàn thành |
 |---|---|---|---|
-| **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, bộ docs `01–08` + `ADR-001..003` | **DONE** | Đầy đủ spec toán học, kiến trúc Edge-Cloud, dataset protocol & test plan |
+| **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, `LESSONS.md`, bộ docs `01–09` + `ADR-001..004` | **DONE** | Đầy đủ spec toán học, kiến trúc Edge-Cloud, chuẩn mã lỗi/log, runbooks & test plan |
 | **M1 — Datasets & Baseline Pipeline** | Chuẩn bị `VisDrone-MOT`, `Wildtrack` / `Synthehicle`, tích hợp `YOLO11` + Vanilla `ByteTrack` + `TrackEval` | Pending | Có số đo Baseline `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) |
 | **M2 — Improved SCT Engine** | Cài đặt `C-BIoU`, `NSA Kalman`, Scale/FPS-invariant config, tùy chọn `CMC` & `MOD Motion Gate` | Pending | Vượt Baseline `B0` trên `VisDrone-MOT` / `MOT17` về `IDF1` và giảm `IDSW` |
 | **M3 — Lazy Re-ID & Central MTMC** | `Lazy Quality-Aware Re-ID`, `Spatio-Temporal Graph`, `k-Reciprocal Re-ranking` / HAC, FAISS | Pending | Hoàn thành bảng Ablation `E1–E5` trên bộ MTMC đa camera |

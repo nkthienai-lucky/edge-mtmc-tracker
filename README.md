@@ -66,6 +66,7 @@ flowchart LR
 | Tài liệu | Nội dung chính |
 |---|---|
 | **[STATUS.md](./STATUS.md)** | Trạng thái từng milestone `M0–M5`, bảng ghi nhận kết quả thực nghiệm (chỉ điền số đo thật sau khi chạy) |
+| **[LESSONS.md](./LESSONS.md)** | Nhật ký bài học kỹ thuật append-only (`SUCCESS` / `WARNING` / `FAILURE`) |
 | **[01 — PRD & Scope](./docs/01-PRD-AND-SCOPE.md)** | Tầm nhìn sản phẩm, 4 nút thắt Smart City, Persona, Goals/Non-Goals, KPI định lượng |
 | **[02 — System Architecture](./docs/02-ARCHITECTURE.md)** | Kiến trúc Edge-Cloud 4 tầng, luồng dữ liệu, bố cục thư mục mã nguồn dự kiến |
 | **[03 — Datasets & Benchmarks](./docs/03-DATASETS-AND-BENCHMARKS.md)** | Chi tiết dataset MOT/MTMC, chiến lược chuyển giao giao thông VN, chuẩn `TrackEval` & Proxy Metrics |
@@ -74,9 +75,11 @@ flowchart LR
 | **[06 — Data Contracts & API Spec](./docs/06-DATA-CONTRACTS-AND-API-SPEC.md)** | Schema bản tin Redis/MQTT, cấu trúc bảng DB/FAISS, hợp đồng FastAPI REST & WebSocket |
 | **[07 — Smart City Analytics & Anti-False-Alarm](./docs/07-SMART-CITY-ANALYTICS-AND-ANTI-FALSE-ALARM.md)** | State machine lọc báo động giả, đỗ xe sai quy định, xâm nhập/lảng vảng, vật thể bỏ quên, LPR Voting |
 | **[08 — Evaluation, Testing & Roadmap](./docs/08-EVALUATION-TESTING-AND-ROADMAP.md)** | Kế hoạch kiểm thử Unit/Integration/Regression/Load & lộ trình triển khai 8 tuần (`M1–M5`) |
+| **[09 — Error Conventions, Logging & Runbooks](./docs/09-ERROR-CONVENTIONS-LOGGING-AND-RUNBOOKS.md)** | Chuẩn mã lỗi `CV_<SUBSYSTEM>_<NNN>`, JSON Log + RTSP scrubbing, phát hiện lỗi im lặng & 7 Runbooks |
 
 ### Architecture Decision Records (ADRs)
 
 - **[ADR-001](./docs/adr/ADR-001-edge-cloud-split-and-lazy-reid.md):** Phân tách Edge-Cloud và cơ chế Lazy Quality-Aware Re-ID
 - **[ADR-002](./docs/adr/ADR-002-tracker-core-cbiou-nsa-kalman.md):** Chọn `C-BIoU + NSA Kalman` làm lõi Single-Camera Tracker thay vì ByteTrack thuần hoặc DeepSORT nặng
 - **[ADR-003](./docs/adr/ADR-003-rtx5060-blackwell-and-edge-runtime.md):** Chiến lược Runtime & Quantization trên `RTX 5060 (Blackwell sm_120)` và chuẩn hóa mục tiêu Edge Deployment
+- **[ADR-004](./docs/adr/ADR-004-vms-backbone-vs-standalone-cv-repos.md):** Không tự xây Monolith VMS Backbone; dùng `MediaMTX` + Repo AI độc lập + tách `cv-edge-sdk` sau Project 2

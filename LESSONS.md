@@ -1,0 +1,49 @@
+# LESSONS — edge-mtmc-tracker
+
+Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày (`YYYY-MM-DD`), phân loại (`SUCCESS` / `WARNING` / `FAILURE`), **What happened**, **Why**, và **Next time**.
+
+> **Quy tắc vận hành:** Mọi lỗi P0/P1, tụt điểm benchmark (`HOTA`/`IDF1`), bẫy phần cứng/CUDA/TensorRT hoặc sự cố production/simulation đều **phải được ghi nhận vào đây** trước khi đóng task hoặc PR.
+
+---
+
+## 2026-12-07 WARNING: `RTX 5060` (`Blackwell sm_120`) yêu cầu CUDA `12.8+` và file `.engine` không mang sang thiết bị khác được
+
+- **What happened:** Kiểm tra phần cứng cục bộ xác nhận GPU là `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM, kiến trúc Blackwell `sm_120`), khác với `Jetson Orin` (`sm_87`) hoặc GPU `Ada/Hopper` (`sm_89`/`sm_90`).
+- **Why:** Các wheel PyTorch/TensorRT cũ (`< CUDA 12.8`) thiếu kernel `sm_120` sẽ báo lỗi `no kernel image is available for execution on the device`; đồng thời file `.engine` của TensorRT gắn chặt với kiến trúc SM và phiên bản TensorRT lúc biên dịch.
+- **Next time:** Dùng `CUDA 12.8+` / `PyTorch 2.7+ (cu128)` / `TensorRT 10.x` trong mọi Dockerfile và venv; dùng **ONNX (`opset 17`)** làm artifact trao đổi chuẩn và luôn build `.engine` tại máy đích bằng `ops/export_trt.py`. (Xem [ADR-003](docs/adr/ADR-003-rtx5060-blackwell-and-edge-runtime.md).)
+
+## 2026-12-07 WARNING: Trần `8,151 MiB` VRAM trên `RTX 5060` buộc phải giữ ngân sách `< 6.5 GiB` khi mô phỏng 4 Edge Node
+
+- **What happened:** Khi mô phỏng nhiều container Edge độc lập trên cùng 1 GPU 8GB (WSL2), mỗi tiến trình TensorRT/PyTorch khởi tạo riêng một CUDA context tốn khoảng `350–600 MiB` VRAM ngay cả trước khi tính weights và frame buffers.
+- **Why:** Nhân chia `4` container độc lập cộng với VRAM nền của WSL2/OS display dễ đẩy tổng mức tiêu thụ tiệm cận `8 GiB` và gây lỗi `CUDA out of memory` ngẫu nhiên.
+- **Next time:** Đặt trần cứng Peak VRAM `< 6.5 GiB` (`< 6,600 MiB`) trong bài soak test; dùng `YOLO11n/s FP16` + `OSNet-x0_25 FP16`, và nếu mở rộng `>= 6–8` luồng trên 1 GPU thì chuyển sang **Batched Shared Inference Worker** thay vì 1 container = 1 CUDA context. (Xem [05 — Edge Optimization](docs/05-EDGE-OPTIMIZATION-AND-DEPLOYMENT.md).)
+
+## 2026-12-07 WARNING: Không sử dụng `DukeMTMC` — ưu tiên `CityFlow`, `Synthehicle`, `Wildtrack`, `MMPTrack`
+
+- **What happened:** Trong quá trình khảo sát benchmark MTMC, `DukeMTMC` vẫn xuất hiện trong nhiều paper cũ nhưng đã bị tác giả thu hồi vĩnh viễn do vi phạm quyền riêng tư và không được phân phối chính thức.
+- **Why:** Dùng bộ dữ liệu bị thu hồi gây rủi ro pháp lý, khó tái lập kết quả và thiếu chuẩn mực khi đưa vào portfolio doanh nghiệp (như Smart City / Vin).
+- **Next time:** Tuyệt đối loại bỏ `DukeMTMC`; sử dụng `CityFlow` / `Synthehicle` cho Track A (xe cộ) và `Wildtrack` / `MMPTrack` / `AI City People` cho Track B (người). (Xem [03 — Datasets & Benchmarks](docs/03-DATASETS-AND-BENCHMARKS.md).)
+
+## 2026-12-07 WARNING: Bật `CMC` trên camera CCTV cố định có thể gây biến đổi Affine giả và tốn CPU vô ích
+
+- **What happened:** Các tracker hiện đại (`BoT-SORT`, `StrongSORT`) thường bật mặc định Camera Motion Compensation (`CMC` dùng Sparse Optical Flow / ECC) cho mọi cấu hình.
+- **Why:** Trên camera cột đèn giao thông hoặc sảnh tòa nhà cố định, nền không chuyển động — nhưng vào giờ cao điểm khi xe chiếm >60% khung hình, điểm đặc trưng có thể bám vào xe đang chạy và tính ra ma trận affine sai lệch cho toàn cảnh, vừa giảm độ chính xác vừa mất thêm vài ms CPU/frame.
+- **Next time:** Cấu hình `use_cmc` tách biệt theo từng camera (`true` cho drone/camera lia như `VisDrone-MOT`, `false` mặc định cho CCTV cố định). (Xem [ADR-002](docs/adr/ADR-002-tracker-core-cbiou-nsa-kalman.md).)
+
+## 2026-12-07 WARNING: `INT8` PTQ toàn bộ đồ thị YOLO dễ làm sụt mạnh Recall ở vật thể nhỏ (`VisDrone-MOT`)
+
+- **What happened:** Lượng tử hóa `INT8` đồng loạt cho tất cả các lớp trong YOLO trên ảnh góc cao thường làm méo ngưỡng phân biệt ở các lớp đầu ra regression/classification độ phân giải cao (nhánh P3 cho vật thể nhỏ).
+- **Why:** Phân phối activation ở Detect Head có dải động rộng và nhạy cảm với bước lượng tử hóa thô hơn so với backbone.
+- **Next time:** Luôn đo đối chiếu `Δ HOTA` giữa `FP16` và `INT8` bằng `TrackEval` trên 500 ảnh calibration đại diện; nếu `Δ HOTA > 1.5%`, ép giữ Detect Head ở `FP16` (Mixed-Precision `INT8 + FP16`). (Xem [05 — Edge Optimization](docs/05-EDGE-OPTIMIZATION-AND-DEPLOYMENT.md).)
+
+## 2026-12-07 WARNING: Log vòng lặp Video High-FPS và URL RTSP có nguy cơ lộ mật khẩu & tràn ổ cứng
+
+- **What happened:** Chuỗi kết nối RTSP của camera IP thực tế luôn nhúng trực tiếp username/password (`rtsp://admin:secret@10.0.0.5:554/stream1`), đồng thời vòng lặp video chạy ở `15–30 FPS` nếu log lỗi mỗi frame khi mất mạng sẽ sinh hàng chục nghìn dòng log/phút.
+- **Why:** Lỗi kết nối hoặc lỗi giải mã khung hình trên vòng lặp frame xảy ra liên tục nếu không có cơ chế gộp nhóm theo cửa sổ thời gian (*rate-limited aggregation*) và lọc chuỗi nhạy cảm (*credential scrubbing*).
+- **Next time:** Mọi logger trong `edge/` và `central/` phải chạy qua `scrub_secrets()` (che `rtsp://***:***@...`, API token, Redis password), xuất JSON có mã lỗi `CV_<SUBSYSTEM>_<NNN>`, và kìm log lỗi trùng lặp theo `(cam_id, error_code)` tối đa 1 log / `10s` kèm `suppressed_count`. (Xem [09 — Error Conventions, Logging & Runbooks](docs/09-ERROR-CONVENTIONS-LOGGING-AND-RUNBOOKS.md).)
+
+## 2026-12-07 WARNING: Máy phát triển không có `~/.gitconfig` toàn cục — bắt buộc set `user.name`/`user.email` cục bộ cho từng repo
+
+- **What happened:** Kiểm tra môi trường ban đầu cho thấy không tồn tại `/home/ad1/.gitconfig`, khiến `git commit` mặc định thất bại nếu chưa khai báo danh tính cục bộ.
+- **Why:** Cấu hình author được quản lý cục bộ trong từng repo (theo quy ước `ThienKym <nkthien.ai@gmail.com>` đang dùng ở các dự án trước).
+- **Next time:** Khi khởi tạo bất kỳ sub-repo mới nào trong `AI-Engineer-CV`, luôn chạy `git config user.name` và `git config user.email` cục bộ ngay sau `git init -b main`.
