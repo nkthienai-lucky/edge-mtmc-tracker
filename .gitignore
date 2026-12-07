@@ -1,0 +1,76 @@
+# Python & Packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Datasets, Videos & Calibration Caches
+data/
+datasets/
+videos/
+samples/*.mp4
+samples/*.avi
+samples/*.mkv
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# Model Weights, TensorRT Engines & Calibration Tables
+weights/
+checkpoints/
+models/*.pt
+models/*.pth
+models/*.onnx
+models/*.engine
+models/*.trt
+models/*.calib
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.int8.cache
+
+# Experiment Runs, Logs & Eval Outputs
+runs/
+outputs/
+logs/
+mlruns/
+wandb/
+eval/results/
+eval/tmp/
+
+# Docker / Infrastructure Volumes
+ops/data/
+ops/redis-data/
+ops/postgres-data/
+ops/grafana-data/
+
+# UI Build
+ui/node_modules/
+ui/dist/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
