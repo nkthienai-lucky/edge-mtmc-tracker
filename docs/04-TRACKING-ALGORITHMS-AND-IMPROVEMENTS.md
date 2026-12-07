@@ -14,18 +14,17 @@ Tài liệu này mô tả chi tiết các cải tiến toán học và thuật t
 Trong `SORT` / `ByteTrack`, chi phí ghép cặp giữa track dự đoán $T$ và detection $D$ dùng IoU chuẩn. Khi đối tượng nhỏ (`VisDrone`), di chuyển nhanh (`CityFlow`), hoặc camera bị tụt xuống `10–15 FPS` (camera giao thông VN), bounding box ở frame $t$ và $t+1$ có thể hoàn toàn tách rời nhau ($\text{IoU}(T, D) = 0$), khiến bộ ghép Hungarian từ chối nối track và cấp ID mới.
 
 **Giải pháp — Buffered IoU (`BIoU`) & Cascade Matching:**  
-Với mỗi bounding box có tâm $(x_c, y_c)$ và kích thước $(w, h)$, ta mở rộng kích thước ảo theo hệ số đệm $\beta > 0$ mà **giữ nguyên tâm** và **chỉ dùng trong bước tính ma trận chi phí** (không làm biến dạng tọa độ lưu trong Kalman state):
+Với mỗi bounding box có tâm $(x_c, y_c)$ và kích thước $(w, h)$, ta mở rộng kích thước ảo theo biên đệm hai phía $b > 0$ (tương đương hệ số $\beta = 2b$ theo paper C-BIoU gốc) mà **giữ nguyên tâm** và **chỉ dùng trong bước tính ma trận chi phí** (không làm biến dạng tọa độ lưu trong Kalman state):
 
-$$w^{\beta} = w \cdot (1 + \beta), \quad h^{\beta} = h \cdot (1 + \beta)$$
+$$w^{\beta} = w \cdot (1 + \beta) = w \cdot (1 + 2b), \quad h^{\beta} = h \cdot (1 + \beta) = h \cdot (1 + 2b)$$
 
 $$\text{BIoU}_{\beta}(T, D) = \text{IoU}\left(T^{\beta}, D^{\beta}\right)$$
 
-Để tránh trường hợp mở rộng quá lớn ngay từ đầu gây ghép nhầm trong đám đông dày đặc, hệ thống dùng **Cascaded Matching 2 tầng (`C-BIoU`)** kết hợp phân tầng độ tự tin kiểu ByteTrack:
-1. **Stage 1 (Strict High-Conf Match):** Ghép `active_tracks` với `high_conf_dets` ($c \ge \tau_{\text{high}}$) bằng đệm nhỏ $\beta_1$ (mặc định $\beta_1 = 0.25$).
-2. **Stage 2 (Low-Conf Occlusion Rescue):** Các track chưa khớp ở Stage 1 được ghép với `low_conf_dets` ($\tau_{\text{low}} \le c < \tau_{\text{high}}$) dùng $\beta_1$ để cứu các đối tượng bị che khuất một phần.
-3. **Stage 3 (Wide Buffer Recovery):** Các `unmatched_tracks` (bao gồm `lost_tracks` mới mất dấu) và `remaining_high_dets` được ghép nốt bằng đệm lớn $\beta_2$ (mặc định $\beta_2 = 0.50$) — chuyên trị các pha nhảy cóc do tụt FPS hoặc tăng tốc đột ngột.
-
-*(Lưu ý: Với camera đặt góc xiên nhìn sâu, $\beta$ có thể hiệu chỉnh thêm theo chiều cao box hoặc vị trí trục $y$ để box nhỏ ở xa được đệm thoáng hơn box lớn sát camera.)*
+Để tránh trường hợp mở rộng quá lớn gây ghép nhầm trong đám đông hoặc nối nhầm track đang chạy nhanh vào false positive độ tự tin thấp, hệ thống dùng **Cascaded Matching 3 bước + Size-Ratio Guard**:
+1. **Stage 1 (Strict High-Conf Match):** Ghép `active_tracks` với `high_conf_dets` ($c \ge \tau_{\text{high}}$) bằng đệm vừa $\beta_1 = 0.50$ ($b_1 = 0.25$ mỗi phía).
+2. **Stage 2 (Wide Buffer High-Conf Recovery — Ưu tiên High-Conf trước Low-Conf):** Các `unmatched_active_tracks` cùng `lost_tracks` được ghép với `remaining_high_dets` bằng đệm rộng $\beta_2 = 0.85$ ($b_2 = 0.425$ mỗi phía; cấu hình tới `1.00` cho FPS thấp) để cứu kịp các pha nhảy cóc do tụt FPS trước khi xét detection độ tự tin thấp.
+3. **Stage 3 (Low-Conf Occlusion Rescue):** Các `still_unmatched_active_tracks` mới được ghép với `low_conf_dets` ($\tau_{\text{low}} \le c < \tau_{\text{high}}$) dùng $\beta_1$ để giữ các đối tượng bị che khuất một phần.
+4. **Size-Ratio Guard:** Từ chối mọi cặp ghép ở Stage 1–3 nếu tỷ lệ kích thước vượt ngưỡng $\max(w_T/w_D, w_D/w_T) > 2.5$ hoặc $\max(h_T/h_D, h_D/h_T) > 2.5$ (tránh xe máy nhảy dính vào xe buýt/xe tải).
 
 ---
 
@@ -34,19 +33,20 @@ $$\text{BIoU}_{\beta}(T, D) = \text{IoU}\left(T^{\beta}, D^{\beta}\right)$$
 **Vấn đề của Kalman Filter gốc:**  
 Kalman Filter tiêu chuẩn giả định ma trận hiệp phương sai nhiễu đo lường $R$ là hằng số bất biến theo chất lượng detection. Thực tế, một detection bị nhòe/che khuất có `confidence` $c = 0.25$ có độ lệch biên box lớn hơn nhiều so với detection rõ nét có $c = 0.90$. Nếu cập nhật với cùng trọng số $R$, nhiễu của box kém chất lượng sẽ kéo lệch vector vận tốc Kalman (*velocity corruption*), gây trôi quỹ đạo ở các frame sau.
 
-**Giải pháp — Adaptive Measurement Noise:**  
-Dùng vector trạng thái 8 chiều (giữ tỷ lệ khung hình trực tiếp hoặc $w, h$ độc lập):
+**Giải pháp — Scale-Proportional Adaptive Measurement Noise:**  
+Dùng vector trạng thái 8 chiều:
 
 $$\mathbf{x}_k = [x_c, y_c, w, h, \dot{x}_c, \dot{y}_c, \dot{w}, \dot{h}]^T$$
 
-Tại bước cập nhật Kalman (*Update step*), ma trận nhiễu đo $R_k$ được điều chỉnh động theo điểm tự tin $c_k \in [\tau_{\text{low}}, 1.0]$:
+Khác với hằng số pixel cố định (dễ hỏng ở góc xiên), cả ma trận nhiễu đo nền $R_{\text{base}}$ và nhiễu quá trình $Q$ đều **tỷ lệ theo kích thước box $(w, h)$**:
 
-$$\tilde{R}_k = \left(1 - c_k + \epsilon\right) \cdot R_{\text{base}}$$
+$$R_{\text{base}}(w, h) = \text{diag}\left((\sigma_p w)^2,\ (\sigma_p h)^2,\ (\sigma_s w)^2,\ (\sigma_s h)^2\right)$$
 
-*(hoặc dạng tỉ lệ nghịch bị chặn sàn $\tilde{R}_k = \text{clip}\left(\frac{1 - c_k}{c_k}, \alpha_{\min}, \alpha_{\max}\right) R_{\text{base}}$ với $\alpha_{\min}=0.05, \alpha_{\max}=4.0$ để tránh chia cho 0 hoặc quá tin tuyệt đối khi $c_k \approx 1$).*
+Tại bước cập nhật Kalman (*Update step*), $R_k$ được điều chỉnh động theo điểm tự tin $c_k \in [\tau_{\text{low}}, 1.0]$ với sàn kẹp $\alpha_{\min} = 0.15$ (tránh khuếch đại nhiễu rung biên YOLO khi $c_k \approx 0.95$):
 
-- Khi $c_k$ cao ($\approx 0.9$): $\tilde{R}_k$ nhỏ → Kalman tin tưởng phép đo của YOLO để hiệu chỉnh sát vị trí thực.
-- Khi $c_k$ thấp ($\approx 0.2$ do bị che một phần): $\tilde{R}_k$ phình to → Kalman giảm trọng số phép đo, dựa nhiều hơn vào động lượng dự đoán trước đó.
+$$\tilde{R}_k = \text{clip}\left(\frac{1 - c_k}{c_k},\ \alpha_{\min},\ \alpha_{\max}\right) R_{\text{base}}(w, h), \quad (\alpha_{\min}=0.15,\ \alpha_{\max}=4.0)$$
+
+- **Bảo vệ biên khi coasting:** Sau mỗi bước `predict()`, luôn kẹp `w = max(w, eps)`, `h = max(h, eps)` và tắt dần vận tốc kích thước $(\dot{w}, \dot{h}) \leftarrow \eta (\dot{w}, \dot{h})$ ($\eta \approx 0.5$) khi track ở trạng thái `lost` để tránh box co về $\le 0$ gây `NaN` trong `BIoU`.
 
 ---
 
@@ -67,15 +67,15 @@ $$\tilde{R}_k = \left(1 - c_k + \epsilon\right) \cdot R_{\text{base}}$$
 
 ### 2.1. Điểm đánh giá chất lượng Keyframe $Q_t$
 
-Thay vì trích xuất vector Re-ID ở mọi frame (tốn GPU và dễ lấy phải frame mờ/che khuất), hệ thống chỉ chọn các frame đạt chất lượng cao dựa trên **Composite Quality Score** $Q_t \in [0, 1]$ cho mỗi box $i$ tại frame $t$:
+Thay vì trích xuất vector Re-ID ở mọi frame (hoặc nhân 4 hệ số trong $[0,1]$ dễ làm $Q_t$ sụp về gần $0$ trên cảnh đông/xa), hệ thống dùng **Composite Quality Score có trọng số & sàn bảo vệ** $Q_t \in [0, 1]$ cho mỗi box $i$ tại frame $t$:
 
-$$Q_t(i) = c_t(i) \cdot \left(1 - \max_{j \neq i} \text{IoU}(b_i, b_j)\right) \cdot S_{\text{area}}(b_i) \cdot S_{\text{sharp}}(I_{b_i})$$
+$$Q_t(i) = w_c c_t(i) + w_o \left(1 - \max_{j \neq i} \text{IoU}(b_i, b_j)\right) + w_a S_{\text{area}}(b_i) + w_s S_{\text{sharp}}(I_{b_i})$$
 
-Trong đó:
-- $c_t(i)$: Detection confidence của YOLO.
-- $1 - \max_{j \neq i}\text{IoU}(b_i, b_j)$: **Non-Occlusion Score** — phạt nặng nếu box $i$ đang bị box khác chồng lấn (tránh nhúng nhầm màu áo/thân xe của đối tượng che khuất vào vector Re-ID).
-- $S_{\text{area}}(b_i) = \min\left(1.0,\ \frac{w_i \cdot h_i}{A_{\text{ref}}}\right)$: Ưu tiên box đủ lớn (ví dụ $A_{\text{ref}} = 48 \times 96$ px với người, $64 \times 64$ px với xe).
-- $S_{\text{sharp}}(I_{b_i}) = \min\left(1.0,\ \frac{\text{Var}(\nabla^2 I_{b_i})}{V_{\text{ref}}}\right)$: Độ sắc nét Laplacian variance trên crop (tính nhanh trên CPU/GPU hoặc bỏ qua nếu ưu tiên latency tối đa).
+với $\sum w = 1$ (và kẹp cứng điều kiện chắn: nếu $\max_{j \neq i}\text{IoU} > \tau_{\text{occ}}$ hoặc $w_i \cdot h_i < A_{\min}$ thì loại ngay trước khi tính $Q_t$).
+- $c_t(i)$: Detection confidence.
+- $1 - \max_{j \neq i}\text{IoU}(b_i, b_j)$: **Non-Occlusion Score** — chặn nhúng nhầm màu áo/thân xe của đối tượng che khuất.
+- $S_{\text{area}}(b_i) = \min\left(1.0,\ \frac{w_i \cdot h_i}{A_{\text{ref}}}\right)$: Ưu tiên box đủ lớn ($A_{\text{ref}} = 48 \times 96$ px với người, $64 \times 64$ px với xe).
+- $S_{\text{sharp}}(I_{b_i})$ *(tùy chọn GPU-side hoặc đặt $w_s = 0$)*: Lưu ý `Var(∇²I)` thiên vị phạt xe bề mặt trơn và thưởng nhiễu ISO cao ban đêm, nên dùng như tín hiệu phụ trợ nhẹ hoặc tắt khi ưu tiên GPU zero-copy.
 
 ### 2.2. Điều kiện kích hoạt trích xuất Re-ID (Lazy Triggers)
 
@@ -107,21 +107,21 @@ Trước khi so sánh ngoại hình giữa tracklet $T_u$ (tại camera $c_u$, k
 2. **Topology Transition Window (Non-Overlapping Cameras):**  
    Dựa trên đồ thị có hướng `camera_topology.yaml`, nếu có cạnh $c_u \rightarrow c_v$ với khoảng thời gian di chuyển hợp lý $[t_{\min}^{uv}, t_{\max}^{uv}]$, ta kiểm tra $\Delta t = t_v^{\text{start}} - t_u^{\text{end}}$:
    - Nếu $\Delta t \notin [t_{\min}^{uv}, t_{\max}^{uv}]$ → gán khoảng cách $D_{\text{ST}}(u, v) = +\infty$ (loại ngay khỏi ứng viên ghép).
-   - Nếu hợp lệ → tính điểm phạt thời gian theo phân phối Gaussian quanh thời gian trung bình $\mu_{uv}$:
-     $$P_{\text{time}}(u, v) = \frac{(\Delta t - \mu_{uv})^2}{2 \sigma_{uv}^2}$$
+   - Nếu hợp lệ → tính điểm phạt thời gian **đã chuẩn hóa trong $[0, 1]$** để đồng nhất thang đo với $D_{\text{app}}, D_{\text{jaccard}}$:
+     $$P_{\text{time}}(u, v) = 1 - \exp\left(-\frac{(\Delta t - \mu_{uv})^2}{2 \sigma_{uv}^2}\right) \in [0, 1]$$
 3. **World Ground-Plane Constraint (Overlapping Cameras — `Wildtrack`, `MMPTrack`):**  
-   Khi hai camera chồng lấn vùng nhìn tại cùng thời điểm $t$, chiếu điểm chân sang tọa độ 2D mặt đất $(X, Y)$ qua Homography. Nếu $\| \mathbf{p}_u(t) - \mathbf{p}_v(t) \|_2 > d_{\max}$ (ví dụ $> 2.5\text{ m}$), loại bỏ ghép cặp ngay lập tức.
+   Khi hai camera chồng lấn vùng nhìn tại cùng thời điểm $t$, chiếu điểm chân sang tọa độ 2D mặt đất $(X, Y)$ qua Homography. Thay vì cắt cứng một ngưỡng $2.5\text{ m}$ (dễ loại nhầm khi chân người bị che làm điểm đáy box trôi $2\text{–}5\text{ m}$), áp dụng ngưỡng thích nghi theo độ cao/trạng thái che khuất ($d_{\max} \in [2.5\text{ m}, 4.5\text{ m}]$ hoặc trọng số phạt mềm trước khi loại cứng).
 
 ### 3.3. $k$-Reciprocal Re-ranking & Hai chế độ Association
 
-- **Khoảng cách kết hợp:**
+- **Khoảng cách kết hợp (áp dụng `cannot-link` mask TRƯỚC khi tính $\mathcal{R}(u, k)$):**
   $$D_{\text{app}}(u, v) = 1 - \bar{\mathbf{e}}_u^T \bar{\mathbf{e}}_v$$
-  Trong chế độ **Offline Evaluation (hoặc Micro-batch Window)**, áp dụng **$k$-Reciprocal Re-ranking** (Zhong et al., CVPR) trên tập lân cận tương hỗ $\mathcal{R}(u, k) = \{ v \in \mathcal{N}(u, k) \mid u \in \mathcal{N}(v, k) \}$:
+  Trong chế độ **Offline Evaluation (hoặc Micro-batch Window)**, ta loại bỏ các cặp vi phạm `cannot-link` (gán khoảng cách lớn vượt ngưỡng trước khi xây tập lân cận để tránh người/xe trùng màu trên cùng camera làm nhiễu $\mathcal{R}(u, k)$), rồi áp dụng **$k$-Reciprocal Re-ranking**:
   $$D_{\text{final}}(u, v) = (1 - \lambda) D_{\text{app}}(u, v) + \lambda D_{\text{jaccard}}(u, v) + \alpha_{\text{ST}} P_{\text{time}}(u, v)$$
   với $\lambda \in [0.2, 0.4]$.
 - **Hai chế độ thực thi:**
-  1. **Online Sliding-Window Mode (Production Real-time):** Truy vấn Top-$K$ ứng viên trong **FAISS IndexFlatIP**, lọc bằng `Spatio-Temporal Mask`, rồi giải gán tối ưu 1-1 trong cửa sổ trượt bằng **Hungarian Algorithm** (độ trễ `< 50 ms`).
-  2. **Offline Clustering Mode (Benchmark `TrackEval` tối đa HOTA/IDF1):** Tính ma trận khoảng cách $D_{\text{final}}$ có áp dụng `cannot-link` ($+\infty$), sau đó chạy **Hierarchical Agglomerative Clustering (Average Linkage)** dừng tại ngưỡng $\tau_{\text{cluster}}$.
+  1. **Online Sliding-Window Mode (Production Real-time):** Truy vấn Top-$K$ ứng viên trong **`Qdrant` (Filter-Aware HNSW)** hoặc **`USearch`** (lọc trực tiếp theo `cam_id` & `timestamp`), áp dụng `Spatio-Temporal Mask`, rồi giải gán tối ưu 1-1 trong cửa sổ trượt bằng **Hungarian Algorithm** (độ trễ `P95 <= 50 ms`).
+  2. **Offline Clustering Mode (Benchmark `TrackEval` / MTMC tối đa HOTA/IDF1):** Tính ma trận khoảng cách hữu hạn $D_{\text{final}}$ (thay `cannot-link` bằng trần hữu hạn $M_{\text{block}} \gg \tau_{\text{cluster}}$, tuyệt đối không truyền `inf` vào `scipy.cluster.hierarchy.linkage`), sau đó chạy **Constrained Hierarchical Agglomerative Clustering (Complete Linkage)** dừng tại ngưỡng $\tau_{\text{cluster}}$ để đảm bảo không gộp cụm chứa cặp `cannot-link`.
 
 ---
 
@@ -132,7 +132,7 @@ Trước khi so sánh ngoại hình giữa tracklet $T_u$ (tại camera $c_u$, k
 | ID | Cấu hình | Thay đổi so với bước trước | Kỳ vọng kiểm chứng |
 |---|---|---|---|
 | **`B0`** | `YOLO11` + Vanilla `ByteTrack` | Baseline gốc | Điểm xuất phát SCT |
-| **`E1`** | `B0` + `C-BIoU` ($\beta_1=0.25, \beta_2=0.50$) | Thay IoU chuẩn bằng Cascaded Buffered IoU | Giảm `IDSW` trên vật thể nhỏ / FPS thấp |
+| **`E1`** | `B0` + `C-BIoU` ($\beta_1=0.50, \beta_2=0.85$ + size-ratio guard) | Thay IoU chuẩn bằng Cascaded Buffered IoU (High-Conf $\beta_2$ trước Low-Conf) | Giảm `IDSW` trên vật thể nhỏ / FPS thấp |
 | **`E2`** | `E1` + `NSA Kalman` (+ `CMC` cho drone) | Thay $R$ cố định bằng $R(c_k)$ | Tăng `IDF1` / `AssA` khi có che khuất hoặc box mờ |
 | **`M-Base`** | `E2` + Every-frame Re-ID + Cosine Naive | Baseline đa camera không lọc | Đo trần compute Re-ID và điểm MTMC cơ bản |
 | **`E3`** | `E2` + `Lazy Quality-Aware Re-ID` + Quality Pooling | Bỏ Re-ID mọi frame, chỉ dùng keyframe sạch | Giảm `≥ 80%` chi phí Re-ID, giữ hoặc tăng `MTMC IDF1` |

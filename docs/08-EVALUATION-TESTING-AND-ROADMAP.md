@@ -9,24 +9,24 @@
 Để đảm bảo lõi thuật toán Tracking không sai lệch toán học âm thầm và hệ thống Edge-Cloud chạy ổn định khi mở rộng đa luồng, bộ test được chia thành **4 tầng bắt buộc**:
 
 ### Tầng 1 — Unit Tests (`tests/unit/`, chạy nhanh `< 5s` không cần GPU)
-- **`test_cbiou.py`:** Kiểm tra công thức nở box giữ nguyên tâm ($w^\beta = w(1+\beta)$), kiểm chứng trường hợp 2 box tách rời (`IoU = 0`) nhưng khớp ở Stage 3 ($\beta_2 = 0.50$), kiểm tra thứ tự cascade.
-- **`test_nsa_kalman.py`:** Kiểm tra độ lệch cập nhật trạng thái khi `conf = 0.95` so với `conf = 0.20` (box tự tin thấp ít kéo lệch vận tốc hơn), kiểm tra kẹp ngưỡng $\alpha_{\min}, \alpha_{\max}$ không chia cho `0`.
-- **`test_quality_gate.py`:** Kiểm tra 4 trigger của `Lazy Quality Gate`, chặn keyframe khi `occlusion_iou` cao, và giới hạn trần $M_{\max}$ keyframe/tracklet.
-- **`test_spatio_temporal.py`:** Kiểm tra đồ thị camera `cannot-link`, loại cặp sai khoảng thời gian $[t_{\min}, t_{\max}]$, và kiểm tra khoảng cách mặt đất `world_xy`.
-- **`test_reranking.py`:** Kiểm tra tính chất đối xứng/chuẩn hóa của Jaccard distance trong $k$-Reciprocal Re-ranking.
-- **`test_rules_state_machine.py`:** Giả lập chuỗi tọa độ theo thời gian để test chuyển trạng thái `IDLE -> PENDING -> CONFIRMED -> COOLDOWN -> RESOLVED`, xác minh xe chạy chậm không kích hoạt `ILLEGAL_PARKING`.
+- **`test_cbiou.py`:** Kiểm tra công thức nở box giữ nguyên tâm ($w^\beta = w(1+\beta)$), kiểm chứng 2 box tách rời khớp ở Stage 2 ($\beta_2 = 0.85$), xác nhận High-Conf $\beta_2$ chạy **trước** Low-Conf Rescue ($\beta_1 = 0.50$), và kiểm tra **size-ratio guard** ($> 2.5\times$).
+- **`test_nsa_kalman.py`:** Kiểm tra $R_{\text{base}}/Q$ scale theo $(w, h)$, độ lệch cập nhật khi `conf = 0.95` vs `0.20`, kẹp $\alpha_{\min} = 0.15$ và **clamp `w, h > 0`** khi coasting.
+- **`test_quality_gate.py`:** Kiểm tra 4 trigger của `Lazy Quality Gate`, chặn keyframe khi `occlusion_iou` cao, công thức $Q_t$ có trọng số không tụt về `0`, và giới hạn trần $M_{\max}$ keyframe/tracklet.
+- **`test_spatio_temporal.py`:** Kiểm tra đồ thị camera `cannot-link`, loại cặp sai khoảng thời gian $[t_{\min}, t_{\max}]$, chuẩn hóa $P_{\text{time}} \in [0, 1]$, và kiểm tra khoảng cách mặt đất `world_xy`.
+- **`test_reranking.py`:** Kiểm tra `cannot-link` mask được áp dụng **trước** $k$-Reciprocal Re-ranking, và kiểm tra `Constrained Complete-Linkage HAC` không nhận `inf` và không gộp cặp `cannot-link`.
+- **`test_rules_state_machine.py`:** Giả lập chuỗi tọa độ theo thời gian để test chuyển trạng thái `IDLE -> PENDING -> CONFIRMED -> COOLDOWN -> RESOLVED`, xác minh tắc đường / đèn đỏ không kích hoạt `ILLEGAL_PARKING`.
 
-### Tầng 2 — Integration Tests (`tests/integration/`)
-- **Multi-Cam Pipeline Round-trip:** Chạy dữ liệu giả lập gồm 2 camera có 3 đối tượng đi xuyên vùng nhìn qua **Redis Streams thật** → kiểm tra Central Server hợp nhất thành đúng `3 Global ID` và FastAPI trả JSON hợp lệ.
-- **Data Contract Validation:** Kiểm tra encode/decode embedding `float16` Base64 giữ nguyên cosine similarity với sai số $< 10^{-3}$.
+### Tầng 2 — Integration Tests (`tests/integration/`, gắn vào DoD `M4`)
+- **Multi-Cam Pipeline Round-trip:** Chạy dữ liệu giả lập gồm 2 camera có 3 đối tượng đi xuyên vùng nhìn qua **`NATS JetStream` thật + `Qdrant` thật** → kiểm tra Central Server hợp nhất thành đúng `3 Global ID` và `FastAPI` trả JSON hợp lệ.
+- **Data Contract Validation:** Kiểm tra encode/decode embedding `512-dim float16` Base64 giữ nguyên cosine similarity với sai số $< 10^{-3}$.
 
 ### Tầng 3 — Algorithmic Regression (`eval/run_sct_eval.py` & `eval/run_mtmc_eval.py`)
-- Mọi thay đổi trong `tracking/` phải chạy lại tập validation chuẩn trên `VisDrone-MOT` / `Wildtrack` qua **`TrackEval`** để đảm bảo không làm tụt `HOTA` hoặc `IDF1` so với mốc đã ghi trong `STATUS.md`.
+- Mọi thay đổi trong `tracking/` phải chạy lại tập validation chuẩn trên `VisDrone-MOT` qua **`TrackEval`** (có NumPy 2.x shim) và `Synthehicle`/`CityFlow`/`Wildtrack` qua **MTMC Evaluator (`py-motmetrics`/AI City adapter)** để đảm bảo không làm tụt `HOTA` hoặc `IDF1` so với mốc đã ghi trong `STATUS.md`.
 - Tự động lưu file JSON kết quả mỗi lần chạy kèm `git_sha`, `config_hash`, `timestamp` vào `eval/results/` (ignored khỏi Git, tóm tắt đưa vào `STATUS.md`).
 
 ### Tầng 4 — Edge Load & Soak Tests (`eval/bench_edge.py`)
-- Chạy đồng thời **4 Edge Node containers** trong `15–30 phút` liên tục trên `RTX 5060 (8 GiB)`:
-  - Xác nhận Peak VRAM `< 6,600 MiB` (không OOM).
+- Chạy **1 Native WSL2 4-Stream Batched GPU Worker** nối với `MediaMTX + NATS + Qdrant + Central` trong `15–30 phút` liên tục trên `RTX 5060 (8 GiB)`:
+  - Xác nhận Peak VRAM `< 6,656 MiB` (`< 6.5 GiB`, không OOM).
   - Xác nhận bộ nhớ RAM Central Server không tăng tuyến tính (TTL eviction hoạt động).
   - Đo phân phối độ trễ Central `P50 / P95 / P99` và tổng băng thông mạng (`KB/s/camera`).
 
@@ -50,8 +50,9 @@ detector:
 sct:
   target_fps: 15.0
   buffer_seconds: 2.0
-  cbiou_beta1: 0.25
-  cbiou_beta2: 0.50
+  cbiou_beta1: 0.50
+  cbiou_beta2: 0.85
+  size_ratio_max: 2.5
   nsa_kalman: true
   use_cmc: false
 lazy_reid:
@@ -69,12 +70,13 @@ mtmc:
 
 ---
 
-## 3. Lộ trình triển khai chi tiết 8 tuần (`M1 → M5`)
+## 3. Lộ trình triển khai Walking Skeleton 10–11 tuần (`M1 → M5` + `v2` Optional)
 
 | Tuần | Milestone | Công việc cụ thể | Definition of Done (DoD) |
 |---|---|---|---|
-| **Tuần 1–2** | **M1: Datasets & Baseline `B0`** | Cài đặt môi trường `uv` tương thích `RTX 5060` (`sm_120`); tải & chuẩn hóa `VisDrone-MOT` và `Wildtrack` (kèm `Synthehicle` nếu chọn Track A); tích hợp `TrackEval`; chạy `YOLO11s + Vanilla ByteTrack` | Chạy `eval/run_sct_eval.py` ra bảng số liệu `B0` (`HOTA, IDF1, MOTA, IDSW, FPS`) và lưu vào `STATUS.md` |
-| **Tuần 3–4** | **M2: Improved SCT (`E1–E2`)** | Cài đặt `C-BIoU`, `NSA Kalman`, `FPS-invariant buffer`, `CMC` (cho VisDrone), `MOD Motion Gate`; viết đầy đủ Unit Test Tầng 1 | `pytest tests/unit` pass 100%; `E2` vượt `B0` rõ rệt về `IDF1` và giảm `IDSW` |
-| **Tuần 5–6** | **M3: Lazy Re-ID & MTMC (`E3–E5`)** | Cài đặt `Lazy Quality Gate`, `Quality Pooling`, `Spatio-Temporal Graph`, `FAISS Online Associator`, `k-Reciprocal + HAC Offline` | Hoàn thành full bảng Ablation `M-Base → E3 → E4 → E5`; chứng minh giảm `≥ 80%` Re-ID forward pass |
-| **Tuần 7** | **M4: Edge TensorRT & Docker Sim** | Export ONNX & build TensorRT `FP16`/`INT8` trên RTX 5060; dựng `docker-compose.yml` 4 Edge Nodes + Redis + Central + Prometheus | Đo thực tế trade-off `FP32 vs FP16 vs INT8`; chạy 4 luồng `< 6.5 GiB` VRAM; băng thông `< 10 KB/s/cam` |
-| **Tuần 8** | **M5: Smart City Rules & 2D Map UI** | Cài đặt State Machine chống báo giả (Illegal Parking, Intrusion, Loitering, MOD Abandoned); hoàn thiện FastAPI + WebSocket + 2D Map UI; test proxy metrics trên video giao thông VN | Full test suite pass; có video/screenshot demo 2D Map đa camera và báo cáo hoàn chỉnh trong `STATUS.md` |
+| **Tuần 1–2** | **M1: Env, Baseline `B0` & 2-Cam Walking Skeleton** | Dựng `uv` venv **`Python 3.12`** trên WSL2 (`torch cu128`, `RTX 5060 sm_120`); tải & chuẩn hóa `VisDrone-MOT` + `Synthehicle`; tích hợp `TrackEval` (NumPy 2 shim); chạy `B0` **VÀ nối thông 2-cam Walking Skeleton** (`MediaMTX → Native WSL2 Worker → NATS → FastAPI`) | `eval/run_sct_eval.py` ra bảng `B0` lưu vào `STATUS.md`; 2 luồng RTSP đẩy metadata xuyên suốt qua `NATS` tới `FastAPI` |
+| **Tuần 3–4** | **M2: Improved SCT (`E1–E2`)** | Cài đặt `C-BIoU` (đã vá thứ tự cascade & size-ratio guard), scale-proportional `NSA Kalman`, `FPS-invariant`, `CMC` (VisDrone), `MOD Gate`; full Unit Tests Tầng 1 | `pytest tests/unit` pass 100%; `E2` tăng `>= +2.0% IDF1` & giảm `>= 20% IDSW` trên cùng detections (hoặc kích hoạt Go/No-Go diagnostic nếu thấp hơn) |
+| **Tuần 5–7** | **M3: Lazy Re-ID & Central MTMC (`E3–E5`)** | Cài đặt `Lazy Quality Gate`, standalone TRT `FP16` Re-ID (`512-dim`, không `torchreid`/`fastreid`), `Quality Pooling`, `ST Graph`, `Qdrant` Online Associator, `k-Reciprocal + Constrained HAC` Offline, tích hợp MTMC evaluator (`py-motmetrics`/AI City) | Hoàn thành bảng Ablation `M-Base → E5`; giảm `>= 80%` Re-ID forward pass; `MTMC IDF1` tăng `>= +4.0%`; Central `P95 <= 50 ms` |
+| **Tuần 8–9** | **M4: Edge TRT & 4-Stream Batched Sim** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16` (tùy chọn mixed-precision `INT8` giữ `Δ HOTA <= 1.5%`); chạy **1 Native WSL2 4-Stream Batched GPU Worker** + Docker CPU infra (`MediaMTX`, `NATS`, `Qdrant`, `Central`) | `pytest tests/integration` pass; soak test 30 phút đạt `>= 25 FPS/luồng`, Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`), băng thông `<= 10 KB/s/cam` |
+| **Tuần 10–11** | **M5: Smart City Rules & Demo UI** | Cài đặt 4 State Machine chống báo giả (Illegal Parking có ambient flow, Intrusion, Loitering, Dual-rate MOD Abandoned); hoàn thiện `FastAPI` REST/WS + 2D Map / `Rerun.io` `.rrd` replay | Giảm `>= 70%` false alarm so với baseline theo frame; full test suite pass; có video/screenshot demo 2D Map & báo cáo hoàn chỉnh trong `STATUS.md` |
+| **Post-M5** | **v2 Extensions *(Optional)*** | Rust `edge-rs` / `PyO3` SCT, `Axum`, `$0` Cloudflare (`Workers/D1/R2/Vectorize`), `go2rtc` MSE-WS, Tier-2 `gemini-decision-1` | Triển khai tách biệt sau khi `v1` đạt mọi KPI `M1–M5` |

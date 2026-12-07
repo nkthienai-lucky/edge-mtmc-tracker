@@ -1,6 +1,6 @@
 # 09 — Error Conventions, Structured Logging & Operational Runbooks
 
-> **Tài liệu liên quan:** [06 — Data Contracts & API](./06-DATA-CONTRACTS-AND-API-SPEC.md) · [08 — Evaluation & Testing](./08-EVALUATION-TESTING-AND-ROADMAP.md) · [LESSONS.md](../LESSONS.md) · [Workspace CONVENTIONS.md](../../CONVENTIONS.md)
+> **Tài liệu liên quan:** [06 — Data Contracts & API](./06-DATA-CONTRACTS-AND-API-SPEC.md) · [08 — Evaluation & Testing](./08-EVALUATION-TESTING-AND-ROADMAP.md) · [LESSONS.md](../LESSONS.md) · [Workspace CONVENTIONS.md](https://github.com/nkthienai-lucky/AI-Engineer-CV/blob/main/CONVENTIONS.md)
 
 Tài liệu này quy định **chuẩn mã lỗi thống nhất**, **định dạng log JSON bảo mật**, **phát hiện lỗi im lặng của CV/Tracking**, và **7 Runbook xử lý sự cố từng bước** cho toàn hệ thống `edge-mtmc-tracker`.
 
@@ -14,7 +14,7 @@ Mọi exception nghiệp vụ, bản tin lỗi qua API/WebSocket và trường `
 
 - **Phân cấp mức độ nghiêm trọng (Severity):**
   - **`P0` (Critical):** Dừng dịch vụ / mất dữ liệu / GPU OOM / sai lệch kiến trúc (`sm_120` mismatch) — cần can thiệp ngay.
-  - **`P1` (High):** Mất một luồng camera, đứt Redis bus, tụt độ chính xác quantize hoặc trễ `P95 > SLA` — hệ thống tự thử kết nối lại nhưng phải cảnh báo.
+  - **`P1` (High):** Mất một luồng camera, đứt kết nối `NATS`/`Qdrant`, tụt độ chính xác quantize hoặc trễ `P95 > SLA` — hệ thống tự thử kết nối lại nhưng phải cảnh báo.
   - **`P2` (Medium):** Suy giảm cục bộ (1 frame hỏng, 1 vector sai chuẩn, webhook chậm) — bỏ qua đơn vị lỗi và ghi counter Prometheus.
   - **`P3` (Low):** Lỗi phía client gọi API (`400`, `404`, `429`).
 
@@ -22,12 +22,12 @@ Mọi exception nghiệp vụ, bản tin lỗi qua API/WebSocket và trường `
 
 | Error Code | Subsystem | Mô tả lỗi | Severity | HTTP / Exit | Retryable | Chính sách phục hồi (Fail-Open / Fail-Closed) |
 |---|---|---|---|---|---|---|
-| `CV_INGEST_001` | Ingest | Mất kết nối hoặc timeout luồng RTSP / Video | `P1` | Exit / Health `degraded` | Có (Exp backoff `1s→30s`) | Giữ container sống, reconnect tự động |
+| `CV_INGEST_001` | Ingest | Mất kết nối hoặc timeout luồng RTSP / Video từ `MediaMTX` | `P1` | Health `degraded` | Có (Exp backoff `1s→30s`) | Giữ Batched Worker sống, reconnect stream lỗi tự động |
 | `CV_INGEST_002` | Ingest | Frame decode hỏng / corrupt bitstream / zero-byte frame | `P2` | Skip frame | Có (Frame tiếp theo) | Bỏ frame hỏng, tăng `ingest_corrupt_frames_total` |
 | `CV_INGEST_003` | Ingest | FPS thực tế tụt `< 50%` `target_fps` liên tục `> 10s` | `P1` | Health `degraded` | Tự phục hồi | Bật frame-skipping + mở rộng `C-BIoU` $\beta_2$ |
 | `CV_INGEST_004` | Ingest | Kích thước frame thay đổi đột ngột so với Calibration | `P1` | Skip ROI/Homography | Không | Vô hiệu hóa tạm phép chiếu Homography để tránh sai tọa độ |
 | `CV_MODEL_001` | Model | Lỗi kiến trúc CUDA SM (`sm_120` mismatch) hoặc TensorRT engine không tương thích | `P0` | Exit `1` | Không | **Fail-Closed:** Dừng worker ngay, rebuild `.engine` từ `.onnx` |
-| `CV_MODEL_002` | Model | Không tải được file `.pt` / `.onnx` / `.engine` hoặc checksum lệch | `P0` | Exit `1` | Không | **Fail-Closed:** Dừng khởi động container |
+| `CV_MODEL_002` | Model | Không tải được file `.pt` / `.onnx` / `.engine` hoặc checksum lệch | `P0` | Exit `1` | Không | **Fail-Closed:** Dừng khởi động Edge Worker |
 | `CV_MODEL_003` | Model | `CUDA Out Of Memory` (OOM) hoặc VRAM vượt trần an toàn | `P0` | Exit `1` / Restart | Có (Giảm batch) | Giải phóng cache, hạ `max_batch` hoặc chuyển Shared Worker |
 | `CV_MODEL_004` | Model | `INT8` / Model Regression Gate không đạt (`Δ HOTA > 1.5%`) | `P1` | Eval Exit `2` | Không | Chặn promote engine `INT8`, fallback về `FP16` |
 | `CV_MODEL_005` | Model | Tensor đầu ra chứa `NaN`/`Inf` hoặc bbox ngoài biên bất thường | `P2` | Skip frame | Có | Bỏ qua kết quả frame lỗi, giữ trạng thái Kalman dự đoán |
@@ -36,11 +36,11 @@ Mọi exception nghiệp vụ, bản tin lỗi qua API/WebSocket và trường `
 | `CV_TRACK_003` | SCT | Ước lượng `CMC` Affine suy biến (thiếu điểm nền hoặc scale bất thường) | `P2` | Fallback Identity $I$ | Có | Bỏ qua `CMC` cho frame hiện tại (dùng ma trận đơn vị) |
 | `CV_TRACK_004` | SCT | Số track đồng thời vượt trần `MAX_ACTIVE_TRACKS` | `P1` | Evict oldest lost | Tự phục hồi | Cắt tỉa sớm `lost_tracks` cũ nhất |
 | `CV_MTMC_001` | MTMC | Embedding sai số chiều (`dim != expected`) hoặc chuẩn L2 $= 0$ | `P2` | Drop keyframe | Không | Bỏ keyframe lỗi, giữ keyframe trước đó của tracklet |
-| `CV_MTMC_002` | MTMC | Lỗi truy vấn / thêm vector vào FAISS Index | `P1` | Degraded / Rebuild | Có | Khôi phục index từ danh sách tracklet active trong RAM |
+| `CV_MTMC_002` | MTMC | Lỗi truy vấn / upsert vector vào `Qdrant` / `USearch` | `P1` | Degraded / Rebuild | Có | Khôi phục gallery từ danh sách tracklet active trong RAM |
 | `CV_MTMC_003` | MTMC | Lệch đồng hồ giữa 2 Edge Node vượt ngưỡng (`> 500 ms`) | `P1` | Cảnh báo + Nới ST | Không | Nới biên $[t_{\min}, t_{\max}]$ tạm thời và bắn alert kiểm tra NTP |
 | `CV_MTMC_004` | MTMC | File `camera_topology.yaml` lỗi cú pháp hoặc thiếu ma trận H | `P0` | Exit `1` | Không | **Fail-Closed** lúc khởi động Central Server |
 | `CV_MTMC_005` | MTMC | Cửa sổ `active_tracks` vượt giới hạn TTL / RAM tăng cao | `P1` | Force TTL Evict | Tự phục hồi | Ép evict các tracklet quá hạn để bảo vệ RAM |
-| `CV_BUS_001` | Bus | Mất kết nối tới Redis Streams / MQTT Broker | `P1` | Local ring buffer | Có (Backoff) | Edge giữ tối đa `200` keyframes trong RAM buffer chờ nối lại |
+| `CV_BUS_001` | Bus | Mất kết nối tới `NATS JetStream` / `Valkey` / `EMQX` | `P1` | Local ring buffer | Có (Backoff) | Edge giữ tối đa `200` keyframes trong RAM buffer chờ nối lại |
 | `CV_BUS_002` | Bus | Consumer Lag vượt `5,000` messages hoặc P95 latency `> 50 ms` | `P1` | Drop stale updates | Tự phục hồi | Ưu tiên giữ `keyframes` + `alerts`, bỏ qua `updates` quá cũ |
 | `CV_BUS_003` | Bus | Bản tin JSON sai schema `schema_version` | `P2` | Dead-letter log | Không | Bỏ qua message hỏng, ghi log cảnh báo có rate-limit |
 | `CV_RULE_001` | Rules | Bùng phát cảnh báo nghi ngờ False Alarm Storm (`> N alerts/phút/cam`) | `P1` | Auto-Mute / Cooldown | Tự phục hồi | Tự động tăng `T_confirm` tạm thời và cảnh báo Operator |
@@ -49,7 +49,8 @@ Mọi exception nghiệp vụ, bản tin lỗi qua API/WebSocket và trường `
 | `CV_API_001` | API | Tham số truy vấn hoặc payload đầu vào sai định dạng | `P3` | HTTP `400` | Không | Trả JSON lỗi chuẩn |
 | `CV_API_002` | API | Không tìm thấy `global_id`, `cam_id` hoặc `alert_id` | `P3` | HTTP `404` | Không | Trả JSON lỗi chuẩn |
 | `CV_API_003` | API | Vượt giới hạn truy vấn / số lượng kết nối WebSocket | `P3` | HTTP `429` | Có (`Retry-After`) | Từ chối bớt kết nối mới |
-| `CV_API_004` | API | Central Server quá tải hoặc mất kết nối DB/Redis | `P1` | HTTP `503` | Có | Báo `degraded` trên `/health` |
+| `CV_API_004` | API | Central Server quá tải hoặc mất kết nối `Qdrant`/`NATS`/`SQLite` | `P1` | HTTP `503` | Có | Báo `degraded` trên `/health` |
+| `CV_CLOUD_001` | Cloud *(v2)* | `gemini-decision-1` timeout/429 hoặc bị chặn bởi `PRIVACY_MODE=strict` | `P2` | Fallback local | Có (Nếu 429) | **Fail-Open:** Giữ nguyên quyết định của Rule Engine cục bộ |
 
 ### Cấu trúc JSON Error Response chuẩn trên FastAPI
 
@@ -106,8 +107,8 @@ Mọi dịch vụ (`edge/`, `central/`, `eval/`) phải xuất log ra `stdout` d
 3. **Mandatory Secret & Credential Scrubbing:**  
    Trước khi serialize JSON, mọi chuỗi URL/header đi qua hàm `scrub_secrets()`:
    - RTSP/HTTP credentials: `rtsp://user:pass@host` → `rtsp://***:***@host`
-   - Redis/Postgres DSN passwords: `redis://:pass@host` → `redis://:***@host`
-   - Bearer / API keys: `Bearer <token>` → `Bearer [REDACTED]`
+   - NATS / MQTT / Valkey / Postgres DSN: `nats://user:pass@host`, `valkey://:pass@host`, `postgres://user:pass@host` → che phần mật khẩu bằng `***`
+   - Bearer & API keys (`Authorization`, `Qdrant`, `Cloudflare`, `GEMINI_API_KEY`): `Bearer <token>` / `api-key: <token>` → `[REDACTED]`
 4. **Giới hạn xoay vòng Log (Log Rotation):**  
    Trong `ops/docker-compose.yml`, cấu hình logging driver cho mọi container: `max-size: "50m"`, `max-file: "3"`.
 
@@ -133,37 +134,38 @@ Khác với phần mềm web thường báo `500`, hệ thống CV rất hay g�
 - **Triệu chứng:** Alert `edge_fps == 0` hoặc `CV_INGEST_001` lặp lại trên 1 `cam_id`.
 - **Kiểm tra nhanh:**
   ```bash
-  docker compose -f ops/docker-compose.yml logs --tail=50 edge-cam-1 | grep CV_INGEST
+  docker compose -f ops/docker-compose.yml logs --tail=50 mediamtx
+  grep CV_INGEST logs/edge_worker.jsonl | tail -n 20
   curl -s http://localhost:9101/metrics | grep -E "edge_fps|ingest_corrupt"
   ```
 - **Xử lý:**
-  1. Kiểm tra lại đường dẫn file test / luồng RTSP bằng `ffprobe` (không dán mật khẩu RTSP vào ticket/log).
-  2. Nếu do decoder treo trên 1 frame lỗi, xác nhận cơ chế `read_timeout_ms=5000` tự đóng và mở lại `VideoCapture` / `PyAV` container.
+  1. Kiểm tra lại đường dẫn file test / luồng RTSP trên `MediaMTX` bằng `ffprobe` (không dán mật khẩu RTSP vào ticket/log).
+  2. Nếu do decoder treo trên 1 frame lỗi, xác nhận cơ chế `read_timeout_ms=5000` tự đóng và mở lại tiến trình `FFmpeg NVDEC` / `PyNvVideoCodec` cho riêng stream lỗi.
   3. Kiểm tra `Central` đã tự hết hạn `active_tracks` của camera mất kết nối sau TTL chưa để tránh treo box "ma" trên 2D Map.
 
 ### RB-02: GPU OOM hoặc Peak VRAM vượt `6.5 GiB` trên `RTX 5060` (`CV_MODEL_003`)
-- **Triệu chứng:** Container Edge restart với `CV_MODEL_003`, hoặc `nvidia-smi` báo VRAM `> 6,600 MiB`.
+- **Triệu chứng:** Edge Worker báo `CV_MODEL_003`, hoặc `nvidia-smi` báo VRAM `> 6,656 MiB`.
 - **Kiểm tra nhanh:**
   ```bash
   nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv
   ```
 - **Xử lý:**
-  1. Hạ `imgsz` của YOLO từ `960` xuống `640` hoặc chuyển `yolo11s` → `yolo11n` trên các camera mật độ thưa.
+  1. Hạ `imgsz` của Detector từ `960` xuống `640` hoặc chuyển `yolo11s` → `yolo11n` / `DEIMv2-Nano` trên các camera mật độ thưa.
   2. Xác nhận đã chạy TensorRT **`FP16`** thay vì PyTorch `FP32`.
-  3. Nếu đang chạy `>= 4` container Edge độc lập trên `RTX 5060`, chuyển sang chế độ **Batched Shared Inference Worker** để dùng chung 1 CUDA context thay vì 4 context rời.
+  3. Xác nhận chỉ có **1 tiến trình Native WSL2 Batched Worker** đang chạy (tránh mở nhầm 4 tiến trình/CUDA context rời làm ngốn VRAM WDDM).
 
 ### RB-03: Lỗi `Blackwell sm_120` hoặc TensorRT `.engine` không tương thích (`CV_MODEL_001`)
-- **Triệu chứng:** Edge Node thoát ngay khi khởi động (`Exit 1`) với `CV_MODEL_001` / `no kernel image is available`.
+- **Triệu chứng:** Edge Worker thoát ngay khi khởi động (`Exit 1`) với `CV_MODEL_001` / `no kernel image is available`.
 - **Kiểm tra nhanh:**
   ```bash
-  python3 -c "import torch; print(torch.__version__, torch.cuda.get_device_capability(0))"
+  .venv/bin/python -c "import torch; print(torch.__version__, torch.cuda.get_device_capability(0))"
   ```
 - **Xử lý:**
-  1. Xóa file `.engine` cũ được chép từ máy khác và biên dịch lại tại chỗ từ `.onnx`:
+  1. Xóa file `.engine` cũ được chép từ máy khác và biên dịch lại tại chỗ từ `.onnx` bằng Python `trt.Builder` (`ops/export_trt.py`):
      ```bash
-     python3 ops/export_trt.py --onnx models/yolo11s.onnx --fp16 --out models/engines/yolo11s_sm120_fp16.engine
+     .venv/bin/python ops/export_trt.py --onnx models/yolo11s.onnx --fp16 --out models/engines/yolo11s_sm120_fp16.engine
      ```
-  2. Nếu lỗi từ PyTorch wheel cũ, cài lại đúng bản hỗ trợ `cu128+` cho kiến trúc `(12, 0)`.
+  2. Nếu lỗi từ PyTorch wheel cũ, cài lại đúng bản hỗ trợ `cu128+` trên Python `3.12` cho kiến trúc `(12, 0)`.
   3. Ghi chú vào `LESSONS.md` nếu gặp phiên bản driver/TRT cụ thể có bug mới.
 
 ### RB-04: Tụt chất lượng sau lượng tử hóa `INT8` (`CV_MODEL_004`)
@@ -173,22 +175,22 @@ Khác với phần mềm web thường báo `500`, hệ thống CV rất hay g�
   2. Chuyển sang **Mixed-Precision (`INT8` backbone + `FP16` Detect Head)** trong `ops/export_trt.py`.
   3. Nếu `Δ HOTA` vẫn `> 1.5%`, giữ `FP16` làm engine mặc định (theo [ADR-003](./adr/ADR-003-rtx5060-blackwell-and-edge-runtime.md)) và ghi lại kết quả vào `STATUS.md` + `LESSONS.md`.
 
-### RB-05: Nghẽn Redis Streams & Central `P95 Latency > 50 ms` (`CV_BUS_002`)
-- **Triệu chứng:** `XLEN mtmc:updates` tăng liên tục, độ trễ từ lúc Edge phát đến lúc cập nhật 2D Map trễ nhiều giây.
+### RB-05: Nghẽn `NATS JetStream` & Central `P95 Latency > 50 ms` (`CV_BUS_002`)
+- **Triệu chứng:** Consumer lag trên stream `MTMC` tăng liên tục, độ trễ từ lúc Edge phát đến lúc cập nhật 2D Map trễ nhiều giây.
 - **Kiểm tra nhanh:**
   ```bash
-  redis-cli XINFO GROUPS mtmc:updates
+  docker compose -f ops/docker-compose.yml exec nats nats stream info MTMC
   curl -s http://localhost:8000/metrics | grep central_match_latency_ms
   ```
 - **Xử lý:**
-  1. Kiểm tra kích thước FAISS Index (`active_global_tracks`): nếu không evict các tracklet cũ, tìm kiếm và tính ma trận chi phí chậm dần. Hạ `gallery_ttl_sec` (ví dụ từ `300s` xuống `120s`).
-  2. Giảm tần suất gửi `mtmc:updates` từ mỗi frame xuống micro-batch `5 Hz` (`200 ms`) tại Edge.
-  3. Bật chế độ ưu tiên tiêu thụ `mtmc:keyframes` trước `mtmc:updates` khi lag `> 5,000`.
+  1. Kiểm tra kích thước `Qdrant` collection (`active_global_tracks`): nếu không evict các tracklet cũ, truy vấn và tính ma trận chi phí chậm dần. Hạ `gallery_ttl_sec` (ví dụ từ `300s` xuống `120s`).
+  2. Giảm tần suất gửi `mtmc.updates` từ mỗi frame xuống micro-batch `5 Hz` (`200 ms`) tại Edge.
+  3. Bật chế độ ưu tiên tiêu thụ `mtmc.keyframes` trước `mtmc.updates` khi lag `> 5,000`.
 
 ### RB-06: Lệch đồng hồ giữa các Edge Node phá vỡ Spatio-Temporal Graph (`CV_MTMC_003`)
 - **Triệu chứng:** `MTMC IDF1` tụt mạnh trên môi trường thực tế đa máy, log xuất hiện `CV_MTMC_003` (`clock skew > 500ms`).
 - **Xử lý:**
-  1. Kiểm tra dịch vụ `chrony` / `systemd-timesyncd` trên từng Edge Box/container.
+  1. Kiểm tra dịch vụ `chrony` / `systemd-timesyncd` trên từng Edge Box/máy chủ.
   2. Tạm thời kích hoạt `st_clock_slack_ms` để nới biên $[t_{\min} - \delta, t_{\max} + \delta]$ cho cặp camera bị lệch đến khi đồng bộ NTP xong.
 
 ### RB-07: Bão báo động giả ngoài trời do mưa / bóng nắng / đèn xe (`CV_RULE_001`)

@@ -1,0 +1,45 @@
+[project]
+name = "edge-mtmc-tracker"
+version = "0.1.0"
+description = "Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115.0",
+    "nats-py>=2.9.0",
+    "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "qdrant-client>=1.12.0",
+    "scipy>=1.14.0",
+    "torch>=2.7.0",
+    "torchvision>=0.22.0",
+    "uvicorn[standard]>=0.32.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
+torchvision = [{ index = "pytorch-cu128" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

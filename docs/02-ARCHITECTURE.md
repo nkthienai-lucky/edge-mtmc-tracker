@@ -8,27 +8,27 @@
 
 Hệ thống được thiết kế theo mô hình **Edge-Cloud Split (Tách biệt Xử lý Thị giác tại Biên & Hợp nhất Không gian-Thời gian tại Trung tâm)** với 4 nguyên tắc cốt lõi:
 
-1. **Zero Raw Video Upstream:** Video thô chỉ tồn tại trong bộ nhớ cục bộ của Edge Node (hoặc GPU NVDEC buffer). Mọi liên lạc ra ngoài chỉ là metadata cấu trúc và embedding nén `float16`.
-2. **Decoupled Runtime vs Algorithm Core:** Toàn bộ thuật toán Tracking (`C-BIoU`, `NSA Kalman`, `Lazy Gate`, `ST Graph`, `Re-ranking`) viết thuần Python/NumPy/SciPy tách rời khỏi engine suy luận (`PyTorch` / `ONNX Runtime` / `TensorRT`). Nhờ vậy, cùng một lõi thuật toán có thể chạy cả trong **offline benchmark** lẫn **real-time Docker Edge Node**.
+1. **Zero Raw Video Upstream *(mặc định v1)*:** Video thô chỉ tồn tại trong bộ nhớ cục bộ của Edge Worker (hoặc GPU NVDEC buffer). Mọi liên lạc ra ngoài chỉ là metadata cấu trúc và embedding nén `512-dim float16` *(nếu bật Tier-2 Cloud Verifier ở v2, Edge chỉ cấp crop theo yêu cầu sau khi có ứng viên vi phạm/cảnh báo)*.
+2. **Decoupled Runtime vs Algorithm Core:** Toàn bộ thuật toán Tracking (`C-BIoU`, `NSA Kalman`, `Lazy Gate`, `ST Graph`, `Re-ranking`) viết thuần Python/NumPy/SciPy tách rời khỏi engine suy luận (`PyTorch` / `ONNX Runtime` / `TensorRT 10.8+`) qua `BaseDetector` (hỗ trợ cả `YOLO11` AGPL-3.0 cho R&D lẫn `RT-DETR`/`DEIMv2-Nano` Apache-2.0 thương mại). Nhờ vậy, cùng một lõi thuật toán chạy được cả trong **offline benchmark** lẫn **real-time Batched Edge Worker**.
 3. **Deterministic Benchmark Parity:** Có hai chế độ chạy dùng chung code lõi:
-   - **Offline Evaluation Mode:** Đọc chuỗi ảnh/video + camera calibration từ disk, chạy tuần tự/batch để xuất file chuẩn MOT/MTMC chấm `TrackEval`.
-   - **Online Streaming Mode:** Chạy phân tán nhiều Edge Node container đẩy qua **Redis Streams** về **Central MTMC Server** trong cửa sổ thời gian thực.
-4. **Fail-Safe & Bounded Memory:** Tại Central Server, cả FAISS index, Sliding Window tracklets và state machine cảnh báo đều có cơ chế TTL eviction để chạy liên tục nhiều giờ mà không rò rỉ RAM/VRAM.
+   - **Offline Evaluation Mode:** Đọc chuỗi ảnh/video + camera calibration từ disk, chạy tuần tự/batch để xuất file chuẩn MOT/MTMC chấm `TrackEval` & MTMC evaluator.
+   - **Online Streaming Mode:** Chạy **1 Native WSL2 Single-Process Multi-Stream Batched GPU Worker** (kết nối `MediaMTX` RTSP) đẩy qua **`NATS JetStream`** về **Central MTMC Server** trong cửa sổ thời gian thực *(Docker WSL2 chỉ chạy CPU infra)*.
+4. **Fail-Safe & Bounded Memory:** Tại Central Server, cả **`Qdrant`** (hoặc `USearch` embedded), Sliding Window tracklets và state machine cảnh báo đều có cơ chế TTL eviction để chạy liên tục nhiều giờ mà không rò rỉ RAM/VRAM.
 
 ---
 
-## 2. Kiến trúc 4 tầng chi tiết
+## 2. Kiến trúc 4 tầng chi tiết (`v1` Locked Stack)
 
 ```mermaid
 flowchart TB
-    subgraph L1["1. Edge Node Layer (1-4 Camera / Node)"]
-        ING["Ingest (RTSP / Video Reader / NVDEC)"]
-        MOD["MOD Motion Gate (MOG2 / Frame-Diff)"]
-        DET["Detector Engine (YOLO11 TensorRT FP16/INT8)"]
+    subgraph L1["1. Edge Worker Layer (1 Native WSL2 Batched Process / 4 Cameras)"]
+        ING["Ingest (MediaMTX RTSP / FFmpeg NVDEC / PyNvVideoCodec)"]
+        MOD["MOD Motion Gate (Dual-Rate Background / Frame-Diff)"]
+        DET["Detector Engine (BaseDetector: YOLO11 / RT-DETR / DEIMv2 TRT 10.8+ FP16)"]
         CMC["Optional CMC (Sparse Optical Flow / ORB)"]
         SCT["Improved SCT (C-BIoU + NSA Kalman)"]
-        QG["Lazy Quality Gate (Conf + Non-Occlusion + Sharpness + Area)"]
-        REID["Lightweight Re-ID (OSNet-x0.25 / ResNet18-IBN)"]
+        QG["Lazy Quality Gate (Conf + Non-Occlusion + Area + Opt Sharpness)"]
+        REID["Standalone TRT FP16 Re-ID (OSNet-AIN / ResNet18-IBN, 512-dim)"]
         PUB["Telemetry & Metadata Publisher"]
 
         ING --> MOD
@@ -37,39 +37,39 @@ flowchart TB
         DET --> SCT
         CMC -.->|"Camera affine warp"| SCT
         SCT --> QG
-        QG -->|"Only selected keyframes"| REID
+        QG -->|"CV-CUDA VarShape GPU crop"| REID
         SCT --> PUB
         REID --> PUB
     end
 
-    subgraph L2["2. Message Bus Layer"]
-        RS["Redis Streams (mtmc:tracklets / mtmc:keyframes / mtmc:alerts)"]
+    subgraph L2["2. Message Bus Layer (Docker CPU)"]
+        BUS["NATS JetStream (mtmc.updates / mtmc.keyframes / mtmc.lifecycle)"]
     end
 
-    subgraph L3["3. Central MTMC & Analytics Layer"]
+    subgraph L3["3. Central MTMC & Analytics Layer (Docker CPU)"]
         BUF["Tracklet Sliding Window Buffer"]
         HOMO["Ground-Plane Homography Projector"]
         STG["Spatio-Temporal Camera Graph (Topology & Time Window)"]
         POOL["Quality-Weighted Embedding Pooler"]
-        FAISS["FAISS FlatIP Index (Active Global Gallery)"]
-        MATCH["Cross-Cam Associator (Online Hungarian / Offline HAC + k-Reciprocal)"]
-        GRE["Global ID Registry (Postgres / DuckDB)"]
+        QDR["Qdrant Filter-Aware HNSW / USearch (Active Global Gallery)"]
+        MATCH["Cross-Cam Associator (Online Hungarian / Offline Constrained HAC + k-Reciprocal)"]
+        GRE["Global ID Registry (SQLite / DuckDB)"]
         RULES["Smart City Rule Engine (Anti-False-Alarm State Machine)"]
 
         BUF --> HOMO
         HOMO --> STG
         BUF --> POOL
-        POOL --> FAISS
+        POOL --> QDR
         STG --> MATCH
-        FAISS --> MATCH
+        QDR --> MATCH
         MATCH --> GRE
         GRE --> RULES
     end
 
     subgraph L4["4. Presentation & Observability Layer"]
         API["FastAPI REST + WebSocket Server"]
-        UI["2D Tactical Map & Multi-Cam Dashboard"]
-        PROM["Prometheus Metrics + Grafana"]
+        UI["2D Tactical Map & Rerun.io (.rrd) Replay"]
+        PROM["Prometheus Metrics (Optional Local Dev)"]
 
         API --> UI
         RULES --> API
@@ -77,37 +77,37 @@ flowchart TB
         MATCH --> PROM
     end
 
-    PUB -->|"JSON + float16 b64 (~2-5 KB/s/cam)"| RS
-    RS --> BUF
+    PUB -->|"JSON + 512-dim f16 b64 (~3.2-5.5 KB/s/cam)"| BUS
+    BUS --> BUF
 ```
 
 ### Diễn giải trách nhiệm từng tầng
 
 #### Tầng 1 — Edge Layer (`edge/`)
-- **Video Ingest:** Giải mã luồng RTSP hoặc file video benchmark (`PyAV` / `OpenCV` / `NVDEC`), gắn timestamp đồng bộ (`ts_ms`) và chuẩn hóa FPS xử lý (`target_fps`, mặc định `10–15 FPS` cho CCTV).
-- **MOD Motion Gate (Tùy chọn cho camera cố định):** Tính tỷ lệ pixel chuyển động bằng `MOG2` hoặc `Frame Difference` có ngưỡng thích nghi. Nếu cảnh tĩnh hoàn toàn qua `N` frame (ban đêm, hành lang vắng), bỏ qua YOLO và chỉ gửi `heartbeat` nhẹ; khi có chuyển động quay lại chạy full pipeline ngay lập tức.
-- **Detector Engine:** Giao diện thống nhất `BaseDetector` với 3 backend: `UltralyticsPyTorchDetector`, `ONNXDetector`, `TensorRTDetector` (hỗ trợ batch inference nhiều camera trên cùng 1 Edge Node).
+- **Video Ingest:** Kết nối luồng RTSP từ `MediaMTX` hoặc file video benchmark (`FFmpeg NVDEC` / `PyNvVideoCodec`, `OpenCV` fallback CPU cho ảnh tĩnh), gắn timestamp đồng bộ (`ts_ms`) và chuẩn hóa FPS xử lý (`target_fps`, mặc định `10–15 FPS` cho CCTV). *(Lưu ý: `GStreamer nvcodec` dành cho Linux bare-metal/Jetson có quyền cài package hệ thống.)*
+- **MOD Motion Gate (Tùy chọn cho camera cố định):** Kiểm tra tỷ lệ pixel chuyển động. Nếu cảnh tĩnh hoàn toàn qua `N` frame (ban đêm, hành lang vắng), bỏ qua Detector và chỉ gửi `heartbeat` nhẹ; khi có chuyển động quay lại chạy full pipeline ngay lập tức.
+- **Detector Engine:** Giao diện thống nhất `BaseDetector` với 3 backend: `PyTorchDetector`, `ONNXDetector`, `TensorRTDetector` (hỗ trợ batch `B=4` camera trong 1 CUDA context trên `RTX 5060`), tách biệt `YOLO11` (`AGPL-3.0`) khỏi `RT-DETR`/`DEIMv2-Nano` (`Apache-2.0`).
 - **Improved SCT:** Duy trì `local_track_id` riêng từng camera bằng `C-BIoU` + `NSA Kalman` (+ `CMC` nếu camera di chuyển/drone).
-- **Lazy Quality Gate + Re-ID:** Lọc các box đủ chuẩn chất lượng (độ tự tin cao, không chồng lấn với box khác, sắc nét, kích thước tối thiểu) theo các sự kiện kích hoạt (*Birth, Occlusion-Exit, Periodic Refresh, Zone-Exit*). Chỉ các crop vượt qua gate mới đi qua model Re-ID để sinh vector L2-normalized chuyển sang `float16`.
+- **Lazy Quality Gate + Re-ID:** Lọc các box đủ chuẩn chất lượng theo các sự kiện kích hoạt (*Birth, Occlusion-Exit, Periodic Refresh, Zone-Exit*). Chỉ các crop vượt qua gate mới được `CV-CUDA`/`Kornia` crop trên GPU và đi qua standalone TRT `FP16` Re-ID engine để sinh vector `512-dim` L2-normalized chuyển sang `float16`.
 
-#### Tầng 2 — Message Bus (`Redis Streams` / `MQTT`)
-- Dùng **Redis Streams** (mặc định cho Docker simulation vì nhẹ, hỗ trợ Consumer Group, ACK và replay khi test) hoặc **MQTT** (tùy chọn cho Edge IoT ngoài thực địa).
-- Tách 3 stream rõ ràng:
-  - `mtmc:updates`: cập nhật vị trí bbox + tọa độ 2D mặt đất theo nhịp (`~5–10 Hz` hoặc batch mỗi `200 ms`).
-  - `mtmc:keyframes`: gửi vector Re-ID `float16` chỉ khi Lazy Gate kích hoạt.
-  - `mtmc:lifecycle`: sự kiện `track_closed` và `edge_heartbeat`.
+#### Tầng 2 — Message Bus (`NATS JetStream` / `Valkey`)
+- Dùng **`NATS JetStream`** (Apache-2.0, chạy nhẹ trên Docker CPU; có thể đổi sang `Valkey` BSD-3 hoặc `EMQX Serverless` ở v2).
+- Tách 3 subject rõ ràng:
+  - `mtmc.updates`: cập nhật vị trí bbox + tọa độ 2D mặt đất theo nhịp (`~5–10 Hz` hoặc batch mỗi `200 ms`).
+  - `mtmc.keyframes`: gửi vector Re-ID `512-dim float16` chỉ khi Lazy Gate kích hoạt.
+  - `mtmc.lifecycle`: sự kiện `tracklet.closed` và `edge.heartbeat`.
 
 #### Tầng 3 — Central MTMC & Analytics (`central/`)
-- **Ground-Plane Homography Projector:** Nếu camera có ma trận Homography `H` (`3×3`), chiếu điểm chân đối tượng $(x_{\text{foot}}, y_{\text{foot}})$ sang tọa độ mặt đất thực $(X, Y)$ phục vụ bản đồ 2D, lọc chồng lấn 3D/BEV và tính khoảng cách địa lý.
+- **Ground-Plane Homography Projector:** Nếu camera có ma trận Homography `H` (`3×3`), chiếu điểm chân đối tượng $(x_{\text{foot}}, y_{\text{foot}})$ sang tọa độ mặt đất thực $(X, Y)$ phục vụ bản đồ 2D và tính khoảng cách địa lý.
 - **Spatio-Temporal Camera Graph:** Kiểm tra tính khả thi vật lý giữa `cam_i -> cam_j` dựa trên đồ thị kết nối camera và khoảng thời gian di chuyển $[t_{\min}, t_{\max}]$ hoặc vận tốc tối đa $v_{\max}$.
 - **Cross-Camera Associator:**
-  - *Chế độ Online (Real-time):* Cửa sổ trượt $\Delta W$ (ví dụ 30–120 giây gần nhất), kết hợp FAISS cosine similarity + Spatio-Temporal penalty + thuật toán **Hungarian (Linear Sum Assignment)** để gán `global_id` với độ trễ `< 50 ms`.
-  - *Chế độ Offline (Benchmark Maximum Accuracy):* Gom toàn bộ tracklets trong sequence, tính ma trận khoảng cách bằng **$k$-Reciprocal Re-ranking**, áp dụng ràng buộc không trùng thời gian trên cùng camera (*cannot-link constraints*), rồi chạy **Hierarchical Agglomerative Clustering (Average Linkage)**.
-- **Smart City Rule Engine:** Nhận luồng `global_id` + `local_track_id` để đánh giá các quy tắc đỗ xe sai quy định, xâm nhập vùng cấm, lảng vảng, vật thể bỏ quên và tổng hợp LPR.
+  - *Chế độ Online (Real-time):* Cửa sổ trượt $\Delta W$ (ví dụ 30–120 giây gần nhất), lọc theo `cam_id`/`timestamp` trực tiếp trên **`Qdrant`** (Filter-Aware HNSW; hoặc `USearch` embedded) + Spatio-Temporal penalty + **Hungarian Algorithm** để gán `global_id` với độ trễ `P95 <= 50 ms`.
+  - *Chế độ Offline (Benchmark Maximum Accuracy):* Gom toàn bộ tracklets trong sequence, áp dụng `cannot-link` mask, tính ma trận khoảng cách bằng **$k$-Reciprocal Re-ranking**, rồi chạy **Constrained Hierarchical Agglomerative Clustering (Complete Linkage)** (`FAISS` chỉ dùng cho batch eval offline nếu cần).
+- **Smart City Rule Engine:** Nhận luồng `global_id` + `local_track_id` để đánh giá các quy tắc đỗ xe sai quy định, xâm nhập vùng cấm, lảng vảng, và vật thể bỏ quên.
 
 #### Tầng 4 — Presentation & Observability (`ui/` & `ops/`)
-- **FastAPI Server:** Cung cấp REST API truy vấn lịch sử quỹ đạo, tìm kiếm đối tượng theo embedding, cấu hình ROI/Topology và đẩy WebSocket real-time lên **2D Tactical Map UI**.
-- **Prometheus Metrics:** Theo dõi `edge_fps`, `edge_reid_skip_ratio`, `edge_vram_mb`, `payload_bytes_total`, `central_match_latency_ms`, `active_global_tracks`, `confirmed_alerts_total`.
+- **FastAPI Server:** Cung cấp REST API truy vấn lịch sử quỹ đạo, tìm kiếm đối tượng theo embedding, cấu hình ROI/Topology và đẩy WebSocket real-time lên **2D Tactical Map UI** / xuất `.rrd` replay cho **`Rerun.io`**.
+- **Metrics:** Theo dõi `edge_fps`, `edge_reid_skip_ratio`, `edge_vram_mb`, `payload_bytes_total`, `central_match_latency_ms`, `active_global_tracks`, `confirmed_alerts_total`.
 
 ---
 
@@ -116,28 +116,28 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     autonumber
-    participant C1 as "Edge Node Cam-1"
-    participant BUS as "Redis Streams"
+    participant C1 as "Edge Batched Worker (Cam-1)"
+    participant BUS as "NATS JetStream"
     participant CEN as "Central MTMC Associator"
     participant RULE as "Smart City Rule Engine"
     participant UI as "2D Tactical Map UI"
 
     C1->>C1: "Detect + C-BIoU/NSA Track (local_id=12)"
-    C1->>C1: "Lazy Gate PASS -> Run OSNet FP16"
-    C1->>BUS: "Publish tracklet.keyframe (cam=1, local=12, emb_f16)"
+    C1->>C1: "Lazy Gate PASS -> Standalone TRT Re-ID (512-dim f16)"
+    C1->>BUS: "Publish mtmc.keyframes (cam=1, local=12, emb_f16)"
     BUS->>CEN: "Consume keyframe"
-    CEN->>CEN: "Search FAISS + Check ST Graph (no prior match)"
-    CEN->>CEN: "Allocate global_id=G105, index emb_f16"
+    CEN->>CEN: "Search Qdrant + Check ST Graph (no prior match)"
+    CEN->>CEN: "Allocate global_id=G105, upsert Qdrant"
     CEN->>UI: "Push WebSocket (G105 on Cam-1)"
 
     Note over C1,CEN: "Object exits Cam-1 and enters Cam-2 after 18s"
 
-    participant C2 as "Edge Node Cam-2"
+    participant C2 as "Edge Batched Worker (Cam-2)"
     C2->>C2: "Detect + Track (local_id=47) -> Lazy Gate PASS"
-    C2->>BUS: "Publish tracklet.keyframe (cam=2, local=47, emb_f16)"
+    C2->>BUS: "Publish mtmc.keyframes (cam=2, local=47, emb_f16)"
     BUS->>CEN: "Consume keyframe"
     CEN->>CEN: "ST Graph Cam1->Cam2 dt=18s in [5s, 45s] VALID"
-    CEN->>CEN: "FAISS Cosine(G105) = 0.89 > threshold -> Link (cam2,47) -> G105"
+    CEN->>CEN: "Qdrant Cosine(G105) = 0.89 > threshold -> Link (cam2,47) -> G105"
     CEN->>RULE: "Emit unified trajectory G105"
     RULE->>RULE: "Check ROI Dwell / Intrusion State Machine"
     CEN->>UI: "Update 2D Map (G105 continuous path Cam1 -> Cam2)"
@@ -147,55 +147,58 @@ sequenceDiagram
 
 ## 4. Bố cục thư mục mã nguồn dự kiến
 
-Cấu trúc thư mục được thiết kế rõ ràng, phân tách module nghiên cứu thuật toán (`tracking/`), runtime Edge (`edge/`), máy chủ trung tâm (`central/`), đánh giá chuẩn (`eval/`) và hạ tầng Docker (`ops/`):
+Cấu trúc thư mục được thiết kế rõ ràng, phân tách module nghiên cứu thuật toán (`tracking/`), runtime Edge (`edge/`), máy chủ trung tâm (`central/`), đánh giá chuẩn (`eval/`) và hạ tầng CPU Docker (`ops/`):
 
 ```text
 edge-mtmc-tracker/
 ├── README.md
 ├── STATUS.md
-├── pyproject.toml
+├── LESSONS.md
+├── LICENSE
+├── .python-version                # 3.12 (uv pinned)
+├── pyproject.toml                 # Python 3.12 + torch cu128 + runtime/eval deps
 ├── configs/
-│   ├── datasets/                  # YAML định nghĩa CityFlow, Synthehicle, VisDrone, Wildtrack
+│   ├── datasets/                  # YAML định nghĩa Synthehicle, CityFlow, VisDrone, Wildtrack
 │   ├── trackers/                  # Config B0 (ByteTrack), E1 (C-BIoU), E2 (NSA), E3-E5
 │   └── topologies/                # Camera topology graph & Homography H matrices
 ├── tracking/                      # Lõi thuật toán độc lập (pure Python/NumPy/SciPy)
 │   ├── sct/
-│   │   ├── cbiou.py               # Cascaded Buffered IoU matching
-│   │   ├── nsa_kalman.py          # Noise-Scale Adaptive Kalman Filter
+│   │   ├── cbiou.py               # Cascaded Buffered IoU matching + size-ratio guard
+│   │   ├── nsa_kalman.py          # Scale-proportional NSA Kalman + w,h clamp
 │   │   ├── cmc.py                 # Sparse Optical Flow / ORB Camera Motion Compensation
-│   │   ├── mod_gate.py            # MOG2 / Frame-diff Moving Object Detection Gate
+│   │   ├── mod_gate.py            # Dual-rate / Frame-diff Moving Object Detection Gate
 │   │   └── tracker.py             # Improved SCT orchestrator
 │   ├── reid/
 │   │   ├── quality_gate.py        # Lazy Quality-Aware keyframe scoring & trigger logic
 │   │   └── pooling.py             # Quality-weighted tracklet embedding pooling
 │   └── mtmc/
-│       ├── spatio_temporal.py     # Camera Topology Graph & transition time priors
-│       ├── reranking.py           # k-Reciprocal Re-ranking
-│       ├── online_associator.py   # Sliding-window FAISS + Hungarian MTMC
-│       └── offline_cluster.py     # Hierarchical Agglomerative Clustering (benchmark mode)
-├── edge/                          # Edge Node Runtime (Multi-stream & TensorRT/ONNX)
-│   ├── ingest.py                  # Video / RTSP reader + FPS normalizer
-│   ├── detectors/                 # PyTorch / ONNX / TensorRT YOLO11 backends
-│   ├── embedders/                 # PyTorch / ONNX / TensorRT OSNet & Vehicle Re-ID
-│   ├── publisher.py               # Redis Streams / MQTT float16 serializer + metrics
-│   └── main.py                    # Edge Node worker entrypoint
-├── central/                       # Central MTMC Server & Smart City Rules
-│   ├── consumer.py                # Redis Streams consumer + tracklet state store
-│   ├── gallery.py                 # FAISS gallery + TTL eviction
+│       ├── spatio_temporal.py     # Camera Topology Graph & bounded transition priors
+│       ├── reranking.py           # Mask-before-rerank k-Reciprocal Re-ranking
+│       ├── online_associator.py   # Sliding-window Qdrant/USearch + Hungarian MTMC
+│       └── offline_cluster.py     # Constrained Complete-Linkage HAC (benchmark mode)
+├── edge/                          # Native WSL2 Single-Process Batched GPU Worker
+│   ├── ingest.py                  # MediaMTX RTSP / FFmpeg NVDEC / PyNvVideoCodec reader
+│   ├── detectors/                 # BaseDetector: PyTorch / ONNX / TensorRT 10.8+
+│   ├── embedders/                 # Standalone TRT FP16 OSNet-AIN / ResNet18-IBN (512-dim)
+│   ├── publisher.py               # NATS JetStream float16 serializer + metrics
+│   └── main.py                    # Batched Multi-Stream Edge Worker entrypoint
+├── central/                       # Central MTMC Server & Smart City Rules (Docker CPU)
+│   ├── consumer.py                # NATS JetStream consumer + tracklet state store
+│   ├── gallery.py                 # Qdrant / USearch gallery + TTL eviction
 │   ├── rules/                     # Anti-False-Alarm state machine & Smart City modules
-│   ├── db.py                      # Postgres / DuckDB persistence
-│   └── api.py                     # FastAPI REST + WebSocket + Prometheus /metrics
-├── eval/                          # Benchmark & Proxy Metric Harness
-│   ├── prepare_datasets.py        # Chuẩn hóa GT sang format TrackEval MOT/MTMC
+│   ├── db.py                      # SQLite / DuckDB persistence
+│   └── api.py                     # FastAPI REST + WebSocket + /metrics
+├── eval/                          # Benchmark & Evaluator Harness
+│   ├── prepare_datasets.py        # Chuẩn hóa GT sang format TrackEval & gt_mtmc.txt
 │   ├── run_sct_eval.py            # Chạy Ablation B0 -> E2 +CMC trên VisDrone/MOT17
-│   ├── run_mtmc_eval.py           # Chạy Ablation E3 -> E5 trên Wildtrack/Synthehicle/CityFlow
-│   ├── proxy_metrics.py           # Đo không cần GT (Unique ID ratio, Frag rate, Count MAE)
+│   ├── run_mtmc_eval.py           # Chạy Ablation E3 -> E5 (py-motmetrics / AI City adapter)
 │   └── bench_edge.py              # Benchmark FP32 vs FP16 vs INT8, VRAM, Bandwidth
-├── ops/                           # Deployment & Simulation Infrastructure
-│   ├── docker-compose.yml         # 3-4 Edge Nodes + Redis + Central + Prometheus + UI
-│   ├── Dockerfile.edge            # CUDA/TensorRT edge container
+├── ops/                           # CPU Infra & TRT Export (no --gpus all on WSL2)
+│   ├── docker-compose.yml         # MediaMTX + NATS JetStream + Qdrant + Central + UI
+│   ├── mediamtx.yml               # Cấu hình VMS Media Plane RTSP/WebRTC
 │   ├── Dockerfile.central         # Lightweight CPU central aggregator
-│   └── export_trt.py              # ONNX -> TensorRT FP16/INT8 PTQ calibration script
-├── ui/                            # 2D Tactical Map & Multi-Cam Demo Dashboard
-└── tests/                         # Unit tests (SCT, Re-ID gate, ST graph, API) & integration
+│   └── export_trt.py              # ONNX (onnxslim) -> Python trt.Builder FP16/INT8
+├── ui/                            # 2D Tactical Map & Rerun.io (.rrd) Demo Viewer
+├── tests/                         # Unit tests (SCT, Re-ID gate, ST graph, API) & NATS/Qdrant integration
+└── (v2 optional layout: crates/edge-rs/, cloudflare/, go2rtc/)
 ```

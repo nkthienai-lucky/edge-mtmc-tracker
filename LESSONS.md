@@ -6,6 +6,10 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 
 ---
 
+## Pre-Code Research & Environment Verification Notes (`M0` — `2026-12-07`)
+
+*(Các mục dưới đây là kết quả khảo sát môi trường & kiến trúc trước khi viết code; nhật ký sự cố thực thi `M1–M5` được ghi bên dưới mục `Post-Execution Incidents & Benchmarks`.)*
+
 ## 2026-12-07 WARNING: `RTX 5060` (`Blackwell sm_120`) yêu cầu CUDA `12.8+` và file `.engine` không mang sang thiết bị khác được
 
 - **What happened:** Kiểm tra phần cứng cục bộ xác nhận GPU là `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM, kiến trúc Blackwell `sm_120`), khác với `Jetson Orin` (`sm_87`) hoặc GPU `Ada/Hopper` (`sm_89`/`sm_90`).
@@ -44,7 +48,7 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 
 ## 2026-12-07 WARNING: Máy phát triển không có `~/.gitconfig` toàn cục — bắt buộc set `user.name`/`user.email` cục bộ cho từng repo
 
-- **What happened:** Kiểm tra môi trường ban đầu cho thấy không tồn tại `/home/ad1/.gitconfig`, khiến `git commit` mặc định thất bại nếu chưa khai báo danh tính cục bộ.
+- **What happened:** Kiểm tra môi trường ban đầu cho thấy không tồn tại `~/.gitconfig`, khiến `git commit` mặc định thất bại nếu chưa khai báo danh tính cục bộ.
 - **Why:** Cấu hình author được quản lý cục bộ trong từng repo (theo quy ước `ThienKym <nkthien.ai@gmail.com>` đang dùng ở các dự án trước).
 - **Next time:** Khi khởi tạo bất kỳ sub-repo mới nào trong `AI-Engineer-CV`, luôn chạy `git config user.name` và `git config user.email` cục bộ ngay sau `git init -b main`.
 
@@ -53,7 +57,7 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 
 - **What happened:** Kiểm tra `docker info --format '{{.Runtimes}}'` trên máy phát triển cho thấy Docker chỉ đăng ký `runc` và `io.containerd.runc.v2` (không có `nvidia` runtime), đồng thời môi trường WSL không có quyền `sudo`.
 - **Why:** Nếu chạy `docker run --gpus all` hoặc đặt GPU Edge Container trong `docker-compose.yml` khi thiếu `nvidia-container-toolkit`, container sẽ không truy cập được `RTX 5060` và `NVDEC`.
-- **Next time:** Chạy **GPU Edge Worker** (Python/Rust `NVDEC` + `TensorRT` + `kornia-rs`) **native trên WSL2**; chỉ dùng Docker cho hạ tầng CPU (`MediaMTX`, `Redis`, `Mosquitto`, `Prometheus`, `Central Server`). (Xem [ADR-005](docs/adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md).)
+- **Next time:** Chạy **GPU Edge Worker** (Python/Rust `NVDEC` + `TensorRT`) **native trên WSL2** theo mô hình **1 Single-Process Batched Worker**; chỉ dùng Docker cho hạ tầng CPU (`MediaMTX`, `NATS JetStream` / `Valkey`, `Qdrant`, `Prometheus`, `Central Server`). (Xem [ADR-005](docs/adr/ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md).)
 
 ## 2026-12-07 WARNING: `CUDA IPC` liên tiến trình bị giới hạn trên WSL2 WDDM so với Linux bare-metal / Jetson
 
@@ -95,6 +99,12 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 
 ## 2026-12-07 WARNING: `gemini-decision-1` Free Tier dùng dữ liệu cải thiện sản phẩm & không đặt vào hot path `15–30 FPS`
 
-- **What happened:** Tra cứu đặc tả chính thức của Google `gemini-decision-1` (ra mắt 11/11/2026) cho thấy model hỗ trợ multimodal (`0` output tokens, xác suất hiệu chuẩn) với Free Tier `\$0`, nhưng mục *Used to improve our products* trên Free Tier là **`Yes`** (chỉ Paid Tier `\$0.10/1M` input tokens mới là `No`).
+- **What happened:** Tra cứu đặc tả chính thức của Google `gemini-decision-1` (ra mắt 11/11/2026) cho thấy model hỗ trợ multimodal (`0` output tokens, xác suất hiệu chuẩn) với Free Tier `$0`, nhưng mục *Used to improve our products* trên Free Tier là **`Yes`** (chỉ Paid Tier `$0.10/1M` input tokens mới là `No`).
 - **Why:** Đẩy hình ảnh camera thực tế có người/biển số lên Free Tier vi phạm yêu cầu bảo mật; ngoài ra gọi cloud API (`100–500 ms`) ở luồng `15–30 FPS` sẽ phá vỡ real-time.
-- **Next time:** Chỉ dùng `gemini-decision-1` làm **Tier-2 Semantic Verifier (`M5` optional)** sau Rule Engine cục bộ (vài chục ca/ngày, fail-open `1,200 ms`, tắt khi chấm `TrackEval`), và bắt buộc kẹp cờ `PRIVACY_MODE=strict` (chỉ cho phép Free Tier trên dataset public/demo). (Xem [07 — Smart City Analytics](docs/07-SMART-CITY-ANALYTICS-AND-ANTI-FALSE-ALARM.md#36-tier-2-semantic-decision-verifier-gemini-decision-1--optional-m5).)
+- **Next time:** Chỉ dùng `gemini-decision-1` làm **Tier-2 Semantic Verifier (`v2 Post-M5` optional)** sau Rule Engine cục bộ (vài chục ca/ngày, fail-open timeout `1,500–2,000 ms` cho crop hoặc `3–5s` cho clip, tắt khi chấm `TrackEval`), và bắt buộc kẹp cờ `PRIVACY_MODE=strict` (chỉ cho phép Free Tier trên dataset public/demo). (Xem [07 — Smart City Analytics](docs/07-SMART-CITY-ANALYTICS-AND-ANTI-FALSE-ALARM.md#36-tier-2-semantic-decision-verifier-gemini-decision-1--optional-v2).)
+
+---
+
+## Post-Execution Incidents & Benchmarks (`M1–M5`)
+
+*(Bắt đầu ghi từ Milestone `M1` khi triển khai mã nguồn và chạy thực nghiệm thực tế.)*

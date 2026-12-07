@@ -1,7 +1,7 @@
 # ADR-001: Phân tách Edge-Cloud và cơ chế Lazy Quality-Aware Re-ID
 
-- **Trạng thái:** Accepted (`2026-12-07`)
-- **Phạm vi:** Kiến trúc phân tán `Edge Node ↔ Redis Streams ↔ Central MTMC Server`
+- **Trạng thái:** Accepted (`2026-12-07`) — *Amended by [ADR-005](./ADR-005-rust-go-kornia-zerocopy-and-zero-cost-stack.md) & [Doc 11](../11-FINAL-TECH-STACK-DECISION-MATRIX.md) (`Redis Streams → NATS JetStream`, `FAISS → Qdrant` online, `BaseDetector` tách `AGPL-3.0`, vector `512-dim float16`)*
+- **Phạm vi:** Kiến trúc phân tán `Edge Batched Worker ↔ NATS JetStream ↔ Central MTMC Server`
 
 ---
 
@@ -20,10 +20,10 @@ Cả hai cách tiếp cận đều gặp vấn đề lớn khi triển khai th�
 ## 2. Quyết định (Decision)
 
 Áp dụng mô hình **Edge-Cloud Hybrid kết hợp Lazy Quality-Aware Keyframe Re-ID**:
-1. **Tại Edge Node:** Chạy toàn bộ **Detection (`YOLO11`)** + **Single-Camera Tracking (`C-BIoU + NSA Kalman`)** cục bộ.
-2. **Lazy Quality Gate:** Chỉ tính vector đặc trưng Re-ID (`float16`, L2-normalized) khi crop vượt qua điểm chất lượng $Q_t \ge \tau_Q$ (độ tự tin cao, không chồng lấn box khác, đủ diện tích, đủ nét) và rơi vào các sự kiện trọng yếu (`TRACK_BIRTH`, `OCCLUSION_RECOVERY`, `QUALITY_REFRESH`, `EXIT_ROI`), giới hạn trần $M_{\max}$ keyframe/tracklet.
-3. **Truyền tải:** Edge chỉ gửi metadata vị trí (`5–10 Hz`) và keyframe embeddings (`~0.5–1.5/s`) qua **Redis Streams** (`~2–5 KB/s/camera`).
-4. **Tại Central Server:** Chỉ chạy logic nhẹ trên vector & tọa độ (`Quality-Weighted Pooling` + `Spatio-Temporal Graph` + `FAISS` / `k-Reciprocal Re-ranking`) mà không cần GPU decode video.
+1. **Tại Edge Node:** Chạy toàn bộ **Detection (`BaseDetector`: `YOLO11` R&D hoặc `RT-DETR`/`DEIMv2-Nano` Apache-2.0)** + **Single-Camera Tracking (`C-BIoU + NSA Kalman`)** cục bộ.
+2. **Lazy Quality Gate:** Chỉ tính vector đặc trưng Re-ID (`512-dim float16`, L2-normalized) khi crop vượt qua điểm chất lượng $Q_t \ge \tau_Q$ (độ tự tin cao, không chồng lấn box khác, đủ diện tích, có trọng số bảo vệ) và rơi vào các sự kiện trọng yếu (`TRACK_BIRTH`, `OCCLUSION_RECOVERY`, `QUALITY_REFRESH`, `EXIT_ROI`), giới hạn trần $M_{\max}$ keyframe/tracklet.
+3. **Truyền tải:** Edge chỉ gửi metadata vị trí (`5–10 Hz`) và keyframe embeddings (`~0.5–1.5/s`) qua **`NATS JetStream`** (`~3.2–5.5 KB/s/camera`).
+4. **Tại Central Server:** Chỉ chạy logic nhẹ trên vector & tọa độ (`Quality-Weighted Pooling` + `Spatio-Temporal Graph` + **`Qdrant` / `USearch`** / `k`-Reciprocal Re-ranking) mà không cần GPU decode video.
 
 ---
 

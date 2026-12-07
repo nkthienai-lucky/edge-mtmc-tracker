@@ -1,13 +1,13 @@
 # ADR-004: Kiến trúc tổng thể CV — Monolith VMS Backbone vs Các Repo Dự án Độc lập + Thin SDK
 
-- **Trạng thái:** Accepted (`2026-12-07`)
-- **Phạm vi:** Chiến lược tổ chức toàn bộ workspace `AI-Engineer-CV` (`edge-mtmc-tracker`, `smart-traffic-vn`, `football-tactical-track`, `bev-3d-perception`)
+- **Trạng thái:** Accepted (`2026-12-07`) — *Amended for Option B Independent Polyrepos & updated P3 (`open-vocab-video-analytics`)*
+- **Phạm vi:** Chiến lược tổ chức toàn bộ workspace `AI-Engineer-CV` (`edge-mtmc-tracker`, `smart-traffic-vn`, `open-vocab-video-analytics`, `bev-3d-perception`)
 
 ---
 
 ## 1. Bối cảnh & Câu hỏi kiến trúc (Context)
 
-Khi mở rộng workspace `AI-Engineer-CV` từ dự án đầu tiên (`edge-mtmc-tracker`) sang nhiều bài toán khác như **Giao thông thông minh VN**, **Phân tích chiến thuật bóng đá 2D**, hay **3D BEV Perception**, có hai hướng thiết kế đối lập nhau:
+Khi mở rộng workspace `AI-Engineer-CV` từ dự án đầu tiên (`edge-mtmc-tracker`) sang nhiều bài toán khác như **Giao thông thông minh VN**, **Open-Vocabulary Video Analytics**, hay **3D BEV Perception**, có hai hướng thiết kế đối lập nhau:
 
 1. **Xây 1 repo xương sống kiểu VMS (Video Management System) làm nền tảng chung:** Tự viết hệ thống quản lý camera, giải mã RTSP, lưu trữ video/NVR, phân quyền user, giao diện xem lại (playback), rồi cắm từng bài toán AI vào làm plugin/service phía sau.
 2. **Triển khai các hệ thống xử lý khác nhau trong các repo riêng biệt:** Mỗi dự án AI tự quản lý pipeline ingest, inference, tracking và output tối ưu riêng cho bài toán của nó.
@@ -38,18 +38,18 @@ flowchart LR
 
     subgraph REPOS["AI Processing Repos (Doc lap moi bai toan)"]
         P1["edge-mtmc-tracker (Smart City MTMC + Edge TRT)"]
-        P2["smart-traffic-vn (VN Traffic + LPR + Speed)"]
-        P3["football-tactical-track (Broadcast + 2D Pitch Map)"]
+        P2["smart-traffic-vn (VN Traffic + Data Flywheel + LPR + Speed)"]
+        P3["open-vocab-video-analytics (SAM2 + VLM Grounding)"]
     end
 
     subgraph STD["Shared Contracts & Phase-2 SDK"]
         CONV["Workspace CONVENTIONS.md (Error Codes, JSON Log, TrackEvent)"]
-        SDK["cv-edge-sdk (Tach sau Project 2: TRT Wrapper, C-BIoU, Scrubbing Logger)"]
+        SDK["cv-edge-sdk (Tach sau Project 2: Python uv/pip + opt PyO3)"]
     end
 
     MTX -->|"Standard RTSP / Video"| P1
     MTX -->|"Standard RTSP / Video"| P2
-    CAM -.->|"Broadcast MP4"| P3
+    CAM -.->|"Video Clips"| P3
     STD -.->|"Contract & Thin Pip Package"| P1
     STD -.->|"Contract & Thin Pip Package"| P2
     STD -.->|"Contract & Thin Pip Package"| P3
@@ -59,14 +59,14 @@ flowchart LR
 
 1. **Dùng VMS mã nguồn mở có sẵn làm Media Plane (không tự code NVR/RTSP Server):**  
    Khi cần mô phỏng nhiều camera RTSP thật, dùng **`MediaMTX`** (1 container nhẹ bằng Go hỗ trợ RTSP, WebRTC, HLS, record vòng lặp) hoặc **NVIDIA DeepStream** ở tầng ingest. Mọi repo AI chỉ đọc chuẩn `RTSP` hoặc video file đầu vào và xuất `JSON/WebSocket/Webhook` đầu ra — nhờ đó có thể cắm trực tiếp vào bất kỳ VMS doanh nghiệp nào (Milestone, Nx Witness, VinBigData Vizone) mà không sửa lõi AI.
-2. **Mỗi bài toán lớn là 1 Repo xử lý độc lập:**  
-   - **`edge-mtmc-tracker`**: Edge-Cloud MTMC đa camera + Redis Streams + FAISS + Spatio-Temporal Graph.
-   - **`smart-traffic-vn`**: Camera đơn góc cao/xiên + đếm làn + Homography đo tốc độ + LPR Temporal Voting.
-   - **`football-tactical-track`**: Broadcast camera lia + Pitch Keypoint Homography + OC-SORT + phát hiện bóng nhỏ.
-   Lý do: pipeline dữ liệu, thuật toán tracking và tập benchmark của 3 bài toán này **khác nhau về bản chất** (không nên ép chung một hệ thống xử lý).
+2. **Mỗi bài toán lớn là 1 Repo xử lý độc lập (Independent Polyrepos — Option B):**  
+   - **`edge-mtmc-tracker`**: Edge-Cloud MTMC đa camera + `NATS JetStream` + `Qdrant` + Spatio-Temporal Graph.
+   - **`smart-traffic-vn`**: Camera đơn/góc cao VN + Data-Centric fine-tuning xe máy/Re-ID + đếm làn + Homography đo tốc độ + LPR Temporal Voting.
+   - **`open-vocab-video-analytics`**: Multimodal VLM + Open-Vocabulary Grounding & Video Mask Tracking (`SAM2` / `SigLIP`).
+   Lý do: pipeline dữ liệu, mô hình nền tảng và tập benchmark của 3 bài toán này **khác nhau về bản chất** (không nên ép chung một hệ thống xử lý).
 3. **Thống nhất Chuẩn trước, tách SDK sau (*Rule of Two/Three*):**  
-   - **Ngay từ Project 1 (`edge-mtmc-tracker`):** Áp dụng chuẩn chung của workspace ([CONVENTIONS.md](../../../CONVENTIONS.md)) về mã lỗi `CV_<SUBSYSTEM>_<NNN>`, JSON Log có `scrub_secrets()`, `LESSONS.md`, `STATUS.md`, và cấu trúc module sạch (`tracking/`, `edge/detectors/`).
-   - **Sau khi hoàn thành Project 2 (`smart-traffic-vn`):** Chỉ rút những phần thực sự lặp lại y hệt (ví dụ `BaseDetector` ONNX/TensorRT, `C-BIoU` + `NSA Kalman`, `cv_logging` rate-limiter) thành một thư viện nhẹ **`cv-edge-sdk`** cài qua `uv`/`pip` — tuyệt đối không tách thành nền tảng nặng.
+   - **Ngay từ Project 1 (`edge-mtmc-tracker`):** Áp dụng chuẩn chung của workspace ([CONVENTIONS.md](https://github.com/nkthienai-lucky/AI-Engineer-CV/blob/main/CONVENTIONS.md)) về mã lỗi `CV_<SUBSYSTEM>_<NNN>`, JSON Log có `scrub_secrets()`, `LESSONS.md`, `STATUS.md`, và cấu trúc module sạch (`tracking/`, `edge/detectors/`).
+   - **Sau khi hoàn thành Project 2 (`smart-traffic-vn`):** Chỉ rút những phần thực sự lặp lại y hệt (ví dụ `BaseDetector` ONNX/TensorRT, `C-BIoU` + `NSA Kalman`, `cv_logging` rate-limiter) thành một thư viện **Python (`uv`/`pip`)** nhẹ **`cv-edge-sdk`** (có thể bọc thêm `PyO3` Rust hot-path nếu cần) — tuyệt đối không tách thành nền tảng nặng.
 
 ---
 
@@ -75,7 +75,7 @@ flowchart LR
 ### Tích cực
 - Tập trung tối đa thời gian vào **cải tiến thuật toán Tracking, Tối ưu TensorRT/Edge và Benchmark `TrackEval`** — đúng thứ nhà tuyển dụng CV/AI R&D đánh giá cao nhất.
 - Mỗi repo luôn nhẹ, dễ clone, dễ test CI độc lập và không bao giờ dính xung đột thư viện giữa các bài toán (2D CCTV vs Sports Broadcast vs 3D BEV).
-- Vẫn giữ được tính nhất quán chuẩn production trên toàn bộ workspace `AI-Engineer-CV` thông qua chuẩn log, mã lỗi và giao tiếp RTSP/Redis tiêu chuẩn.
+- Vẫn giữ được tính nhất quán chuẩn production trên toàn bộ workspace `AI-Engineer-CV` thông qua chuẩn log, mã lỗi và giao tiếp RTSP/`NATS` tiêu chuẩn.
 
 ### Đánh đổi & Cách kiểm soát
 - Có thể lặp nhẹ một số file tiện ích nhỏ (như logger hoặc TensorRT loader) giữa Project 1 và Project 2 trước khi trích xuất `cv-edge-sdk`: đây là chi phí chấp nhận được để tránh thiết kế sai abstraction quá sớm (*premature abstraction*).

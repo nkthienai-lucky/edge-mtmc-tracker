@@ -12,12 +12,13 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 
 | Milestone | Phạm vi chính | Trạng thái | Tiêu chí hoàn thành |
 |---|---|---|---|
-| **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, `LESSONS.md`, bộ docs `01–11` + `ADR-001..005` | **DONE** | Đầy đủ spec toán học, ma trận chốt tech stack 2026, Edge-Cloud GPU Zero-Copy, chuẩn lỗi/log, runbooks & `\$0` deploy |
-| **M1 — Datasets & Baseline Pipeline** | Chuẩn bị `VisDrone-MOT`, `Wildtrack` / `Synthehicle`, tích hợp `YOLO11` + Vanilla `ByteTrack` + `TrackEval` | Pending | Có số đo Baseline `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) |
-| **M2 — Improved SCT Engine** | Cài đặt `C-BIoU`, `NSA Kalman`, Scale/FPS-invariant config, tùy chọn `CMC` & `MOD Motion Gate` | Pending | Vượt Baseline `B0` trên `VisDrone-MOT` / `MOT17` về `IDF1` và giảm `IDSW` |
-| **M3 — Lazy Re-ID & Central MTMC** | `Lazy Quality-Aware Re-ID`, `Spatio-Temporal Graph`, `k-Reciprocal Re-ranking` / HAC, FAISS | Pending | Hoàn thành bảng Ablation `E1–E5` trên bộ MTMC đa camera |
-| **M4 — Edge Optimization & Docker Sim** | Export ONNX/TensorRT `FP16`/`INT8`, Docker Compose Edge Nodes + Redis + Central Server | Pending | Đo thực tế trade-off `FP32 vs FP16 vs INT8`, băng thông mạng & VRAM `< 6.5 GB` trên RTX 5060 |
-| **M5 — Smart City Rules & 2D Map UI** | Rule Engine chống báo động giả (Illegal Parking, Intrusion, Loitering, MOD Abandoned) + FastAPI + 2D Map | Pending | Chạy demo end-to-end đa luồng + báo cáo tổng hợp |
+| **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, `LESSONS.md`, bộ docs `01–11` + `ADR-001..005` & đồng bộ v1/v2 | **DONE** | Spec toán học, ma trận tech stack v1/v2, hợp đồng `NATS`/`Qdrant`, chuẩn lỗi/log & runbooks đồng bộ |
+| **M1 (W1–2) — Env, `B0` & Walking Skeleton** | `uv` ghim `Python 3.12` (RTX 5060 `sm_120`), chuẩn hóa `VisDrone-MOT` & `Synthehicle`, tích hợp `TrackEval` (NumPy 2 shim), chạy `B0` + **2-cam Walking Skeleton** (`MediaMTX → Native WSL2 Worker → NATS → FastAPI`) | Pending | Có số đo `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) và luồng 2-cam end-to-end chạy qua `NATS` |
+| **M2 (W3–4) — Improved SCT Engine (`E1–E2`)** | Cài đặt `C-BIoU` (đã vá cascade & size-ratio guard), scale-proportional `NSA Kalman`, `FPS-invariant`, `CMC` (VisDrone), `MOD Gate` + Unit Tests | Pending | `pytest tests/unit` pass 100%; `E2` tăng `>= +2.0% IDF1` & giảm `>= 20% IDSW` trên cùng detections (hoặc báo cáo diagnostic Go/No-Go) |
+| **M3 (W5–7) — Lazy Re-ID & Central MTMC (`E3–E5`)** | `Lazy Quality Gate` (512-dim standalone TRT FP16), `Quality Pooling`, `ST Graph`, `Qdrant` Online Associator, Constrained `HAC` + `k-Reciprocal` Offline, MTMC evaluator (`py-motmetrics`/AI City) | Pending | Hoàn thành bảng Ablation `M-Base → E5`; giảm `>= 80%` Re-ID forward pass, tăng `>= +4.0% MTMC IDF1`, Central `P95 <= 50 ms` |
+| **M4 (W8–9) — Edge TRT & 4-Stream Batched Sim** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16` (tùy chọn mixed `INT8`), **1 Native WSL2 4-Stream Batched Worker** + Docker CPU Infra (`MediaMTX`, `NATS`, `Qdrant`, `Central`), Integration Tests & soak test 30 phút | Pending | `tests/integration` pass; chạy 4 luồng `>= 25 FPS/stream`, Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`), băng thông `<= 10 KB/s/cam` |
+| **M5 (W10–11) — Smart City Rules & Demo UI** | 4 Rule State Machines chống báo động giả (Illegal Parking, Intrusion, Loitering, MOD Abandoned) + `FastAPI` REST/WS + 2D Map / `Rerun.io` `.rrd` + regression tests | Pending | Giảm `>= 70%` false alarm so với rule theo frame; demo end-to-end đa luồng + báo cáo hoàn chỉnh |
+| **v2 (Post-M5, Optional)** | `edge-rs` Rust / `PyO3` hot-path, `Axum`, `iceoryx2`/`Zenoh` `CUDA IPC`, `$0` Cloudflare (`Workers/D1/R2/Vectorize`), `go2rtc`, Tier-2 `gemini-decision-1` | Backlog | Triển khai tách biệt sau khi v1 hoàn tất và đạt mọi KPI `M1–M5` |
 
 ---
 
@@ -51,13 +52,13 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 | ONNX / TensorRT `FP16` (Lazy Re-ID) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Mục tiêu chính |
 | TensorRT `INT8` (PTQ Calibrated) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Kiểm tra độ rơi vật thể nhỏ |
 
-### 4. Python CPU vs Python GPU (`kornia`) vs Rust Zero-Copy (`kornia-rs` + TRT)
+### 4. Python CPU vs Python GPU (`CV-CUDA`/`Kornia`) vs `v2` Rust (`edge-rs` / `PyO3`)
 
 | Pipeline Variant | Decode → Preprocess | Inference + Tracking | Latency / Frame (ms) | Max Streams (`< 6.5 GiB`) | Peak RAM (MB) |
 |---|---|---|---|---|---|
-| Python `OpenCV CPU` + PyTorch `FP32` | CPU `Mat` + `cudaMemcpy` | PyTorch + Python SCT | *TBD* | *TBD* | *TBD* |
-| Python `NVDEC` + `kornia` GPU + TRT `FP16` | GPU VRAM + DLPack | TRT `FP16` + Python SCT | *TBD* | *TBD* | *TBD* |
-| Rust `edge-rs` (`kornia-rs` + TRT `FP16` Zero-Copy) | GPU VRAM Fused Kernel | TRT `FP16` + Rust SCT | *TBD* | *TBD* | *TBD* |
+| Python `OpenCV CPU` + PyTorch `FP32` *(Baseline)* | CPU `Mat` + `cudaMemcpy` | PyTorch + Python SCT | *TBD* | *TBD* | *TBD* |
+| **Python `FFmpeg NVDEC` + `CV-CUDA`/`Kornia` + TRT `FP16` *(v1 Target)*** | GPU VRAM + DLPack | TRT `FP16` + Python SCT | *TBD* | *TBD* | *TBD* |
+| Rust `edge-rs` (`kornia-rs` + TRT `FP16` / `PyO3` SCT) *(v2 Optional)* | GPU VRAM Fused Kernel | TRT `FP16` + Rust SCT | *TBD* | *TBD* | *TBD* |
 
 ---
 
@@ -65,7 +66,7 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 
 | Thành phần | Giá trị quan sát được |
 |---|---|
-| **GPU** | `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM, Blackwell `sm_120`) |
-| **CPU / RAM** | `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz` (16 threads), `23 GiB` RAM (`16 GiB` available) |
-| **Rust / Go / Python** | `rustc 1.100.0`, `cargo 1.100.0`, `go 1.26.8`, `python3 3.14.4`, `uv` |
-| **Media / Tunnel / Docker** | `ffmpeg 8.0.1` (`cuda`/`vulkan` hwaccels), `cloudflared`, `docker` (`runc`-only runtime) |
+| **GPU** | `NVIDIA GeForce RTX 5060` (`8,151 MiB` VRAM, Blackwell `sm_120`, driver `610.62`) |
+| **CPU / RAM** | `Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz` (16 threads), `23 GiB` RAM (`~16 GiB` available) |
+| **Rust / Go / Python** | `rustc 1.100.0`, `cargo 1.100.0`, `go 1.26.8`, **`uv` pinning `Python 3.12.16`** *(host mặc định `3.14.4`)* |
+| **Media / Tunnel / Docker** | `ffmpeg 8.0.1` (`cuda`/`vulkan` hwaccels), `cloudflared`, `docker` (`runc`-only runtime; thiếu `nvcc`/`trtexec`/`gstreamer`/`sudo`) |

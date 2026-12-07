@@ -4,12 +4,12 @@
 
 ---
 
-## 1. Hợp đồng bản tin Edge → Central (`Redis Streams`)
+## 1. Hợp đồng bản tin Edge → Central (`NATS JetStream`)
 
-Mọi Edge Node giao tiếp với Central Server thông qua 3 Redis Streams chuẩn hóa. Thiết kế ưu tiên **JSON gọn + vector `float16` mã hóa Base64** (dễ debug trong giai đoạn phát triển, kích thước vector `256-dim float16` chỉ tốn `512 bytes` thô / `684 bytes` Base64; có thể chuyển sang Protobuf khi cần tối ưu thêm ở quy mô nghìn camera).
+Mọi Edge Worker giao tiếp với Central Server thông qua 3 subject **`NATS JetStream`** chuẩn hóa *(có thể chuyển sang `Valkey` hoặc `EMQX` ở v2)*. Thiết kế ưu tiên **JSON gọn + vector `float16` mã hóa Base64** (vector **`512-dim float16`** khớp `OSNet-AIN`/`ResNet18-IBN` tốn `1,024 bytes` thô / `1,368 bytes` Base64).
 
-### 1.1. Stream `mtmc:updates` (Quỹ đạo định kỳ từ SCT)
-Phát theo nhịp `5–10 Hz` (gom theo frame hoặc micro-batch `100–200 ms` để giảm số lần round-trip Redis):
+### 1.1. Subject `mtmc.updates` (Quỹ đạo định kỳ từ SCT)
+Phát theo nhịp `5–10 Hz` (gom theo micro-batch `100–200 ms` để giảm round-trip):
 
 ```json
 {
@@ -35,7 +35,14 @@ Phát theo nhịp `5–10 Hz` (gom theo frame hoặc micro-batch `100–200 ms` 
 }
 ```
 
-### 1.2. Stream `mtmc:keyframes` (Chỉ gửi khi Lazy Quality Gate PASS)
+---
+
+## 4. Hợp đồng mở rộng `v2` (`Post-M5` Optional)
+
+- **On-Demand Edge Crop Fetch (cho Tier-2 `gemini-decision-1`):** Để bảo toàn nguyên tắc *Zero Raw Video Upstream* ở luồng `15–30 FPS`, Edge giữ vòng đệm crop JPEG trong RAM (`TTL = 30s`) và chỉ phục vụ qua `GET /edge/crops/{cam_id}/{local_id}/{frame_id}` khi Central yêu cầu xác minh cảnh báo hoặc gỡ ca MTMC mấp mé.
+- **Asynchronous Retroactive Merge (`global_id.merged`):** Khi Tier-2 MTMC Tie-Breaker xác nhận 2 Global ID là cùng 1 đối tượng sau `100–500 ms`, Central không chặn đường nóng `<= 50 ms` mà phát sự kiện `global_id.merged` (`{source_global_id, target_global_id, confidence}`) để UI/DB hợp nhất bất đồng bộ.
+
+### 1.2. Subject `mtmc.keyframes` (Chỉ gửi khi Lazy Quality Gate PASS)
 
 ```json
 {
@@ -49,7 +56,7 @@ Phát theo nhịp `5–10 Hz` (gom theo frame hoặc micro-batch `100–200 ms` 
   "trigger_reason": "TRACK_BIRTH",
   "quality_score": 0.87,
   "occlusion_iou": 0.02,
-  "emb_dim": 256,
+  "emb_dim": 512,
   "emb_dtype": "float16",
   "emb_norm": "l2",
   "emb_b64": "AAAA..."
@@ -57,7 +64,7 @@ Phát theo nhịp `5–10 Hz` (gom theo frame hoặc micro-batch `100–200 ms` 
 ```
 - `trigger_reason` nhận một trong 4 giá trị: `"TRACK_BIRTH"`, `"OCCLUSION_RECOVERY"`, `"QUALITY_REFRESH"`, `"EXIT_ROI"`.
 
-### 1.3. Stream `mtmc:lifecycle` (Đóng Track & Heartbeat)
+### 1.3. Subject `mtmc.lifecycle` (Đóng Track & Heartbeat)
 
 ```json
 {
@@ -78,8 +85,8 @@ Phát theo nhịp `5–10 Hz` (gom theo frame hoặc micro-batch `100–200 ms` 
 ## 2. Mô hình lưu trữ dữ liệu tại Central Server
 
 Hệ thống tách làm **2 tầng lưu trữ**:
-- **Hot State (In-Memory + FAISS Index):** Giữ các tracklet đang hoạt động trong cửa sổ trượt $\Delta W$ (ví dụ 120 giây gần nhất) và FAISS `IndexFlatIP` để đạt độ trễ matching `P95 ≤ 50 ms`. Tracklet hết TTL tự động bị loại khỏi FAISS (nhưng vẫn giữ metadata tóm tắt dưới DB).
-- **Warm Persistence (PostgreSQL hoặc DuckDB/SQLite cho bản local nhẹ):** Lưu lịch sử Global Tracks, mối liên kết xuyên camera và danh sách cảnh báo Smart City.
+- **Hot State (`Qdrant` Filter-Aware HNSW / `USearch` + In-Memory Window):** Giữ các tracklet đang hoạt động trong cửa sổ trượt $\Delta W$ (ví dụ 120 giây gần nhất) và collection **`Qdrant`** (`512-dim` cosine, payload index trên `cam_id`, `cls_name`, `ts_ms`) để đạt độ trễ matching `P95 <= 50 ms`. Tracklet hết TTL tự động bị xóa khỏi Qdrant. *(`FAISS` chỉ dùng cho offline evaluation nếu cần.)*
+- **Warm Persistence (`SQLite` / `DuckDB` cho v1 local):** Lưu lịch sử Global Tracks, mối liên kết xuyên camera và danh sách cảnh báo Smart City.
 
 ### Sơ đồ quan hệ dữ liệu cốt lõi
 
@@ -140,7 +147,7 @@ Mặc định chạy tại `http://localhost:8000`.
 
 | Method & Path | Mục đích | Tham số / Payload chính | Response chính |
 |---|---|---|---|
-| `GET /health` | Kiểm tra trạng thái sống & kết nối Redis/FAISS | — | `{"status": "ok", "active_global_tracks": 14, "faiss_size": 128}` |
+| `GET /health` | Kiểm tra trạng thái sống & kết nối `NATS`/`Qdrant` | — | `{"status": "ok", "active_global_tracks": 14, "gallery_size": 128}` |
 | `GET /metrics` | Export metrics chuẩn Prometheus | — | Plaintext Prometheus exposition format |
 | `GET /api/v1/tracks/global` | Truy vấn danh sách Global ID đang hoạt động hoặc lịch sử | `?status=active&cls=person&since_ms=...` | Danh sách `global_id`, `cam_history`, `world_path`, `last_seen_ms` |
 | `GET /api/v1/tracks/global/{global_id}` | Chi tiết hành trình xuyên camera của 1 Global ID | `global_id` | Chuỗi `local_tracklets` theo thời gian + tọa độ 2D trên bản đồ |
@@ -177,3 +184,10 @@ Mặc định chạy tại `http://localhost:8000`.
   ]
 }
 ```
+
+---
+
+## 4. Hợp đồng mở rộng `v2` (`Post-M5` Optional)
+
+- **On-Demand Edge Crop Fetch (cho Tier-2 `gemini-decision-1`):** Để bảo toàn nguyên tắc *Zero Raw Video Upstream* ở luồng `15–30 FPS`, Edge giữ vòng đệm crop JPEG trong RAM (`TTL = 30s`) và chỉ phục vụ qua `GET /edge/crops/{cam_id}/{local_id}/{frame_id}` khi Central yêu cầu xác minh cảnh báo hoặc gỡ ca MTMC mấp mé.
+- **Asynchronous Retroactive Merge (`global_id.merged`):** Khi Tier-2 MTMC Tie-Breaker xác nhận 2 Global ID là cùng 1 đối tượng sau `100–500 ms`, Central không chặn đường nóng `<= 50 ms` mà phát sự kiện `global_id.merged` (`{source_global_id, target_global_id, confidence}`) để UI/DB hợp nhất bất đồng bộ.

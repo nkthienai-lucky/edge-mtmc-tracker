@@ -19,8 +19,8 @@ Các lựa chọn nền phổ biến gồm:
 ## 2. Quyết định (Decision)
 
 Xây dựng lõi SCT module hóa dựa trên khung 2 tầng của `ByteTrack` nhưng thay thế 3 thành phần lõi:
-1. **Cascaded Buffered IoU (`C-BIoU`):** Thay thế IoU thuần bằng hai mức mở rộng hộp ảo ($\beta_1 = 0.25$ cho matching chặt + low-conf rescue, $\beta_2 = 0.50$ cho khôi phục track khi nhảy bước lớn do FPS thấp hoặc vật thể nhỏ).
-2. **Noise-Scale Adaptive Kalman Filter (`NSA Kalman`):** Điều chỉnh ma trận hiệp phương sai nhiễu đo $\tilde{R}_k$ động theo detection confidence $c_k$, giảm ảnh hưởng của các box mờ/che khuất lên trạng thái vận tốc Kalman.
+1. **Cascaded Buffered IoU (`C-BIoU` + Size-Ratio Guard):** Thay thế IoU thuần bằng hai mức mở rộng hộp ảo ($\beta_1 = 0.50$ cho matching chặt + low-conf rescue, $\beta_2 = 0.85$ cho khôi phục high-conf khi nhảy bước lớn do FPS thấp hoặc vật thể nhỏ), chạy **High-Conf $\beta_2$ trước Low-Conf Rescue** để tránh false positive cướp ID, kèm ngưỡng tỷ lệ kích thước $\le 2.5\times$.
+2. **Scale-Proportional Noise-Scale Adaptive Kalman Filter (`NSA Kalman`):** Ma trận $R_{\text{base}}, Q$ tỷ lệ theo kích thước box $(w, h)$, điều chỉnh động $\tilde{R}_k$ theo confidence $c_k$ với sàn $\alpha_{\min} = 0.15$ và kẹp biên `w, h > 0` + tắt vận tốc $(\dot{w}, \dot{h})$ khi coasting.
 3. **Tham số hóa bất biến theo FPS (`track_buffer = round(T_sec * fps)`) + `CMC` tùy chọn:** Tự động co giãn tuổi thọ bộ nhớ theo FPS thực tế và chỉ bật `CMC` (Sparse Optical Flow) khi camera di chuyển (`VisDrone`), tắt trên CCTV cố định.
 
 ---
