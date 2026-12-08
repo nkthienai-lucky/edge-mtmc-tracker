@@ -1,10 +1,10 @@
 # STATUS — edge-mtmc-tracker
 
-Cập nhật lần cuối: `2026-12-07`
+Cập nhật lần cuối: `2026-12-08`
 
-## Trạng thái hiện tại: `M0 — Research, Architecture & Specification Complete`
+## Trạng thái hiện tại: `M1 — Env, B0 Baseline & Walking Skeleton Complete`
 
-Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & Lập Specification đầy đủ)**. Chưa có mã nguồn thực thi hoặc kết quả chạy thực nghiệm; mọi bảng số liệu dưới đây đóng vai trò khung ghi nhận chuẩn (*Benchmark Ledger*) cho các pha `M1–M5`.
+Dự án đã hoàn tất **M0** và **M1 (Env, Baseline `B0` trên `VisDrone2019-MOT-val` & 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → FastAPI`)**. Các pha `M2–M5` tiếp theo đang chờ triển khai theo khung *Benchmark Ledger* bên dưới.
 
 ---
 
@@ -13,7 +13,7 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 | Milestone | Phạm vi chính | Trạng thái | Tiêu chí hoàn thành |
 |---|---|---|---|
 | **M0 — Research & Architecture Docs** | Khởi tạo workspace `AI-Engineer-CV`, repo `edge-mtmc-tracker`, `LESSONS.md`, bộ docs `01–11` + `ADR-001..005` & đồng bộ v1/v2 | **DONE** | Spec toán học, ma trận tech stack v1/v2, hợp đồng `NATS`/`Qdrant`, chuẩn lỗi/log & runbooks đồng bộ |
-| **M1 (W1–2) — Env, `B0` & Walking Skeleton** | `uv` ghim `Python 3.12` (RTX 5060 `sm_120`), chuẩn hóa `VisDrone-MOT` & `Synthehicle`, tích hợp `TrackEval` (NumPy 2 shim), chạy `B0` + **2-cam Walking Skeleton** (`MediaMTX → Native WSL2 Worker → NATS → FastAPI`) | Pending | Có số đo `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) và luồng 2-cam end-to-end chạy qua `NATS` |
+| **M1 (W1–2) — Env, `B0` & Walking Skeleton** | `uv` ghim `Python 3.12` (RTX 5060 `sm_120`), chuẩn hóa `VisDrone-MOT` & `Synthehicle`, tích hợp `TrackEval` (NumPy 2 shim), chạy `B0` + **2-cam Walking Skeleton** (`MediaMTX → Native WSL2 Worker → NATS → FastAPI`) | **DONE** | Có số đo `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) và luồng 2-cam end-to-end chạy qua `NATS` |
 | **M2 (W3–4) — Improved SCT Engine (`E1–E2`)** | Cài đặt `C-BIoU` (đã vá cascade & size-ratio guard), scale-proportional `NSA Kalman`, `FPS-invariant`, `CMC` (VisDrone), `MOD Gate` + Unit Tests | Pending | `pytest tests/unit` pass 100%; `E2` tăng `>= +2.0% IDF1` & giảm `>= 20% IDSW` trên cùng detections (hoặc báo cáo diagnostic Go/No-Go) |
 | **M3 (W5–7) — Lazy Re-ID & Central MTMC (`E3–E5`)** | `Lazy Quality Gate` (512-dim standalone TRT FP16), `Quality Pooling`, `ST Graph`, `Qdrant` Online Associator, Constrained `HAC` + `k-Reciprocal` Offline, MTMC evaluator (`py-motmetrics`/AI City) | Pending | Hoàn thành bảng Ablation `M-Base → E5`; giảm `>= 80%` Re-ID forward pass, tăng `>= +4.0% MTMC IDF1`, Central `P95 <= 50 ms` |
 | **M4 (W8–9) — Edge TRT & 4-Stream Batched Sim** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16` (tùy chọn mixed `INT8`), **1 Native WSL2 4-Stream Batched Worker** + Docker CPU Infra (`MediaMTX`, `NATS`, `Qdrant`, `Central`), Integration Tests & soak test 30 phút | Pending | `tests/integration` pass; chạy 4 luồng `>= 25 FPS/stream`, Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`), băng thông `<= 10 KB/s/cam` |
@@ -22,7 +22,7 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 
 ---
 
-## Benchmark Ledger (Chưa chạy — Điền số đo thực tế từ `M1–M4`)
+## Benchmark Ledger (Đã ghi `B0` ở `M1` — `M2–M4` chưa chạy)
 
 > **Quy tắc ghi số liệu:** Tuyệt đối chỉ điền các con số đã được đo trực tiếp từ `TrackEval`, script benchmark trên máy hoặc log CI. Không điền ước lượng.
 
@@ -30,7 +30,7 @@ Dự án đang hoàn tất pha **M0 (Nghiên cứu, Thiết kế Kiến trúc & 
 
 | Cấu hình | Mô tả | HOTA | IDF1 | MOTA | IDSW | FPS | Ghi chú |
 |---|---|---|---|---|---|---|---|
-| `B0` | `YOLO11s` + Vanilla `ByteTrack` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Baseline gốc |
+| `B0` | `YOLO11s` + Vanilla `ByteTrack` | `31.74%` | `33.47%` | `21.20%` | `238` | `113.27` | 6 mapped VisDrone classes, IoA>0.5 ignore-masked, Synthehicle deferred to M3 |
 | `E1` | `B0` + `C-BIoU` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Cải thiện matching vật thể nhỏ/nhanh |
 | `E2` | `E1` + `NSA Kalman` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Thích nghi nhiễu đo theo confidence |
 | `E2+CMC` | `E2` + Sparse Optical Flow `CMC` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Cho camera rung/lia (`VisDrone`) |
