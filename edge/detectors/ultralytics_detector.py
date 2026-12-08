@@ -1,0 +1,147 @@
+"""Ultralytics YOLO detector wrapper using predict() only (never track())."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import ultralytics
+from ultralytics import YOLO
+
+from edge.detectors.base import BaseDetector, empty_detection
+from edge.detectors.cached_detector import compute_cache_key
+from eval.class_mapping import CLASS_MAP_VERSION, COCO_TARGET_CLASSES, coco_to_canonical
+from tracking.types import Detection
+
+
+def _to_numpy(tensor_or_array: Any, dtype: np.dtype[Any] | type[Any]) -> np.ndarray:
+    if hasattr(tensor_or_array, "detach"):
+        tensor_or_array = tensor_or_array.detach()
+    if hasattr(tensor_or_array, "cpu"):
+        tensor_or_array = tensor_or_array.cpu()
+    if hasattr(tensor_or_array, "numpy"):
+        tensor_or_array = tensor_or_array.numpy()
+    return np.asarray(tensor_or_array, dtype=dtype)
+
+
+def _sha256_prefix(path: Path, length: int = 16) -> str:
+    if not path.is_file():
+        return "unhashed"
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()[:length]
+
+
+class UltralyticsDetector(BaseDetector):
+    """Decoupled Ultralytics detector mapping COCO target classes to canonical 0..5."""
+
+    def __init__(
+        self,
+        model_path: str | Path = "models/yolo11s.pt",
+        imgsz: int = 640,
+        conf_floor: float = 0.10,
+        iou: float = 0.70,
+        max_det: int = 500,
+        agnostic_nms: bool = True,
+        device: str = "cuda:0",
+        use_half: bool = True,
+    ) -> None:
+        """Configure detector parameters without loading weights until needed."""
+        self._model_path = Path(model_path)
+        self._imgsz = int(imgsz)
+        self._conf_floor = float(conf_floor)
+        self._iou = float(iou)
+        self._max_det = int(max_det)
+        self._agnostic_nms = bool(agnostic_nms)
+        self._device = str(device)
+        self._use_half = bool(use_half)
+        self._model: Any = None
+
+    @property
+    def _effective_half(self) -> bool:
+        return self._use_half and self._device.startswith("cuda")
+
+    def _ensure_model(self) -> Any:
+        if self._model is None:
+            self._model = YOLO(str(self._model_path))
+        return self._model
+
+    def cache_metadata(self) -> dict[str, Any]:
+        """Return full cache-invalidating metadata dictionary for this detector."""
+        return {
+            "model_name": self._model_path.name,
+            "weights_sha256_prefix": _sha256_prefix(self._model_path),
+            "ultralytics_version": str(ultralytics.__version__),
+            "imgsz": self._imgsz,
+            "conf_floor": self._conf_floor,
+            "iou": self._iou,
+            "max_det": self._max_det,
+            "agnostic_nms": self._agnostic_nms,
+            "half": self._effective_half,
+            "class_map_version": CLASS_MAP_VERSION,
+        }
+
+    def cache_key(self) -> str:
+        """Compute deterministic cache key for this detector configuration."""
+        return compute_cache_key(self.cache_metadata())
+
+    def warmup(self) -> None:
+        """Load weights and execute a single dummy inference to warm kernels."""
+        self._ensure_model()
+        dummy = np.zeros((self._imgsz, self._imgsz, 3), dtype=np.uint8)
+        self.predict_batch([dummy])
+
+    def _convert_result(self, result: Any) -> Detection:
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            return empty_detection()
+
+        raw_xyxy = _to_numpy(boxes.xyxy, np.float32).reshape(-1, 4)
+        raw_conf = _to_numpy(boxes.conf, np.float32).reshape(-1)
+        raw_cls = _to_numpy(boxes.cls, np.int32).reshape(-1)
+
+        valid_indices: list[int] = []
+        mapped_cls: list[int] = []
+        finite_mask = np.isfinite(raw_xyxy).all(axis=1) & np.isfinite(raw_conf)
+        for idx in range(len(raw_cls)):
+            if not finite_mask[idx]:
+                continue
+            canonical_cls = coco_to_canonical(int(raw_cls[idx]))
+            if canonical_cls is None:
+                continue
+            valid_indices.append(idx)
+            mapped_cls.append(canonical_cls)
+
+        if not valid_indices:
+            return empty_detection()
+
+        sel = np.asarray(valid_indices, dtype=np.intp)
+        return Detection(
+            xyxy=np.ascontiguousarray(raw_xyxy[sel], dtype=np.float32),
+            conf=np.ascontiguousarray(raw_conf[sel], dtype=np.float32),
+            cls_id=np.asarray(mapped_cls, dtype=np.int32),
+        )
+
+    def predict_batch(self, frames: Sequence[np.ndarray]) -> list[Detection]:
+        """Run YOLO predict() on a batch of BGR frames and map COCO classes to 0..5."""
+        if not frames:
+            return []
+        model = self._ensure_model()
+        results = model.predict(
+            list(frames),
+            imgsz=self._imgsz,
+            conf=self._conf_floor,
+            iou=self._iou,
+            max_det=self._max_det,
+            classes=COCO_TARGET_CLASSES,
+            agnostic_nms=self._agnostic_nms,
+            device=self._device,
+            half=self._effective_half,
+            verbose=False,
+        )
+        return [self._convert_result(res) for res in results]
