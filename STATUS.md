@@ -30,7 +30,7 @@ Dự án đã hoàn tất **M0** và **M1 (Env, Baseline `B0` trên `VisDrone201
 
 | Cấu hình | Mô tả | HOTA | IDF1 | MOTA | IDSW | FPS | Ghi chú |
 |---|---|---|---|---|---|---|---|
-| `B0` | `YOLO11s` + Vanilla `ByteTrack` | `31.74%` | `33.47%` | `21.20%` | `238` | `113.27` | 6 mapped VisDrone classes, IoA>0.5 ignore-masked, Synthehicle deferred to M3 |
+| `B0` | `YOLO11s` + Vanilla `ByteTrack` | `31.74%` | `33.47%` | `21.20%` | `238` | `108.90` | 6 mapped VisDrone classes, IoA>0.5 ignore-masked, Synthehicle deferred to M3 |
 | `E1` | `B0` + `C-BIoU` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Cải thiện matching vật thể nhỏ/nhanh |
 | `E2` | `E1` + `NSA Kalman` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Thích nghi nhiễu đo theo confidence |
 | `E2+CMC` | `E2` + Sparse Optical Flow `CMC` | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Cho camera rung/lia (`VisDrone`) |
