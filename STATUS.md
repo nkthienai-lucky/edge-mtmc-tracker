@@ -32,8 +32,8 @@ Dự án đã hoàn tất **M0**, **M1 (Env, Baseline `B0` trên `VisDrone2019-M
 |---|---|---|---|---|---|---|---|
 | `B0` | `YOLO11s` + Vanilla `ByteTrack` | `31.74%` | `33.47%` | `21.20%` | `238` | `108.90` | Cold end-to-end FPS (`975.24 tracker_fps` cached det); 6 mapped VisDrone classes, IoA>0.5 ignore-masked; Synthehicle deferred to M3 |
 | `E1` | `B0` + `C-BIoU` | `28.48%` | `27.89%` | `17.32%` | `87` | `823.78` | `tracker_fps` (`cached det`, `063a048ee68f033f`); `ImprovedSCTTracker` (`β₁=0.50, β₂=0.85, size_ratio<=2.5`); `DetA 14.82%`, `AssA 55.42%`, `Frag 351` |
-| `E2` | `E1` + `NSA Kalman` | `28.68%` | `27.86%` | `17.35%` | `88` | `825.22` | `tracker_fps` (`cached det`); `α∈[0.15, 4.0]`, coasting damping `η=0.5`; `DetA 14.97%`, `AssA 55.78%`, `LocA 82.67%`, `Frag 345` |
-| `E2+CMC` | `E2` + Sparse Optical Flow `CMC` | `29.58%` | `29.18%` | `17.74%` | `60` | `49.44` | **`tracker_fps` (`cached det, cold CMC`: `cmc_ms=52,952.1`, `sct_ms=4,609.7`)**; warm CMC `620.88 tracker_fps` (kết quả trùng 100%); `AssA 58.14%`, `Frag 313` |
+| `E2` | `E1` + `NSA Kalman` | `28.68%` | `27.86%` | `17.35%` | `88` | `825.22` | `tracker_fps` (`cached det`); `α∈[0.15, 4.0]`, coasting damping `η=0.5`; `DetA 14.97%`, `AssA 55.78%`, `Frag 345` |
+| `E2+CMC` | `E2` + Sparse Optical Flow `CMC` | `29.58%` | `29.18%` | `17.74%` | `60` | `49.44` | **`tracker_fps` (`cached det, cold CMC`: `cmc_ms=52,952.1`, `sct_ms=4,609.7`)**; warm CMC `620.88 tracker_fps` (kết quả trùng 100%); `DetA 15.25%`, `AssA 58.14%`, `Frag 313`, `IDSW -74.8%` vs `B0` |
 
 > **Đối chứng `B0_internal` & Kết luận Go/No-Go Diagnostic M2:**
 > - **Control `B0_internal`** (`ImprovedSCTTracker` với `beta1=beta2=0.0`, `size_ratio_max=None`, `stage*=0.20`, `use_nsa_kalman=False`, `coasting_velocity_damping=1.0`, `use_cmc=False` trên cùng cache `063a048ee68f033f`): **`HOTA = 28.47%`**, **`DetA = 14.71%`**, **`AssA = 55.77%`**, **`IDF1 = 27.88%`**, **`MOTA = 17.23%`**, **`IDSW = 82`**, **`Frag = 289`**, **`tracker_fps = 942.59`**.
