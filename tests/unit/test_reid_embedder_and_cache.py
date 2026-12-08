@@ -418,6 +418,7 @@ def test_reid_embedder_has_no_eager_heavy_imports() -> None:
         "cv2",
         "torch",
         "torchvision",
+        "tensorrt",
         "onnxruntime",
         "onnx",
         "torchreid",
@@ -446,7 +447,8 @@ def test_reid_embedder_has_no_eager_heavy_imports() -> None:
                 "import tracking.reid; "
                 "from tracking.reid.embedder import decode_embedding_f16_b64, encode_embedding_f16_b64; "
                 "from tracking.reid.cache import ReIDEmbeddingCache, compute_reid_cache_key; "
-                "bad = [m for m in ('cv2', 'torch', 'onnxruntime', 'onnx') if m in sys.modules]; "
+                "bad = [m for m in ('cv2', 'torch', 'torchvision', 'tensorrt', 'onnxruntime', 'onnx') "
+                "if m in sys.modules]; "
                 "assert not bad, f'Heavy modules eagerly imported: {bad}'"
             ),
         ],

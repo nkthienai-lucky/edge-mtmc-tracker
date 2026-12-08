@@ -30,6 +30,7 @@ from common.schemas import (
 )
 from edge.detectors.base import BaseDetector
 from edge.detectors.cached_detector import CachedDetector, compute_cache_key
+from edge.detectors.trt_detector import TrtDetector
 from edge.detectors.ultralytics_detector import UltralyticsDetector
 from edge.ingest import VideoFileSource
 from eval.class_mapping import (
@@ -191,16 +192,33 @@ def _resolve_detector(
 ) -> tuple[BaseDetector, dict[str, Any], str]:
     det_cfg = dict(cfg.get("detector", {}))
     if detector is None:
-        detector = UltralyticsDetector(
-            model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
-            imgsz=int(det_cfg.get("imgsz", 640)),
-            conf_floor=float(det_cfg.get("conf_floor", 0.10)),
-            iou=float(det_cfg.get("iou", 0.70)),
-            max_det=int(det_cfg.get("max_det", 500)),
-            agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
-            device=str(det_cfg.get("device", "cuda:0")),
-            use_half=bool(det_cfg.get("use_half", True)),
-        )
+        det_type = str(det_cfg.get("type", "ultralytics")).strip().lower()
+        conf_floor = float(det_cfg.get("conf_floor", det_cfg.get("conf_thres", 0.10)))
+        if det_type == "ultralytics":
+            detector = UltralyticsDetector(
+                model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
+                imgsz=int(det_cfg.get("imgsz", 640)),
+                conf_floor=conf_floor,
+                iou=float(det_cfg.get("iou", 0.70)),
+                max_det=int(det_cfg.get("max_det", 500)),
+                agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
+                device=str(det_cfg.get("device", "cuda:0")),
+                use_half=bool(det_cfg.get("use_half", True)),
+            )
+        elif det_type == "trt":
+            detector = TrtDetector(
+                model_path=det_cfg.get("model_path"),
+                engine_path=det_cfg.get("engine_path"),
+                imgsz=int(det_cfg.get("imgsz", 640)),
+                conf_floor=conf_floor,
+                iou=float(det_cfg.get("iou", 0.70)),
+                max_det=int(det_cfg.get("max_det", 500)),
+                agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
+                device=str(det_cfg.get("device", "cuda:0")),
+                preprocess_mode=det_cfg.get("preprocess_mode", "cpu"),
+            )
+        else:
+            raise ValueError(f"Unsupported detector type: {det_type!r}")
 
     if callable(getattr(detector, "cache_metadata", None)):
         cache_meta = dict(detector.cache_metadata())  # type: ignore[attr-defined]

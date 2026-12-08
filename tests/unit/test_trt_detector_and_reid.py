@@ -1,0 +1,581 @@
+"""Unit tests for TrtDetector, TrtReIDEmbedder, lazy exports, and eval 'trt' wiring."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from common.errors import ErrorCode
+from common.trt_runtime import TrtEngineMeta
+from eval.class_mapping import CLASS_MAP_VERSION, COCO_TO_CANONICAL
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _make_meta(
+    *,
+    model_role: str = "detect",
+    precision: str = "fp16",
+    trt_version: str = "10.16.1.11",
+    engine_sha256: str = "a" * 64,
+    input_name: str = "images",
+    output_names: list[str] | None = None,
+    max_batch: int = 4,
+    spatial_hw: tuple[int, int] = (640, 640),
+) -> TrtEngineMeta:
+    h, w = spatial_hw
+    return TrtEngineMeta(
+        schema_version="1.0",
+        model_role=model_role,
+        precision=precision,
+        trt_version=trt_version,
+        sm_capability="12.0",
+        onnx_sha256="b" * 64,
+        engine_sha256=engine_sha256,
+        input_name=input_name,
+        output_names=output_names or ["output0"],
+        input_shapes={
+            "min": [1, 3, h, w],
+            "opt": [min(max_batch, 4), 3, h, w],
+            "max": [max_batch, 3, h, w],
+        },
+        preprocess={"to_rgb": True},
+    )
+
+
+class _FakeTrtRunner:
+    """In-memory fake TrtEngineRunner recording input batches and returning scripted tensors."""
+
+    def __init__(
+        self,
+        meta: TrtEngineMeta,
+        infer_fn: Callable[[Any], dict[str, Any]],
+        *,
+        device: str = "cpu",
+    ) -> None:
+        self._meta = meta
+        self._infer_fn = infer_fn
+        self._device = device
+        self.warmup_calls = 0
+        self.seen_tensors: list[Any] = []
+        self.seen_batch_sizes: list[int] = []
+
+    @property
+    def meta(self) -> TrtEngineMeta:
+        return self._meta
+
+    @property
+    def max_batch_size(self) -> int:
+        return int(self._meta.input_shapes["max"][0])
+
+    @property
+    def device(self) -> str:
+        return self._device
+
+    def warmup(self) -> None:
+        self.warmup_calls += 1
+
+    def infer(self, input_tensor: Any) -> dict[str, Any]:
+        self.seen_tensors.append(input_tensor.detach().cpu().clone())
+        self.seen_batch_sizes.append(int(input_tensor.shape[0]))
+        return self._infer_fn(input_tensor)
+
+
+def test_trt_detector_and_reid_lazy_imports() -> None:
+    """Verify edge.detectors and tracking.reid lazy-export boundaries without eager heavy imports."""
+    import ast
+
+    for rel_path in (
+        "edge/detectors/__init__.py",
+        "edge/detectors/trt_detector.py",
+        "tracking/reid/__init__.py",
+        "tracking/reid/embedder.py",
+    ):
+        tree = ast.parse((_REPO_ROOT / rel_path).read_text(encoding="utf-8"))
+        forbidden = {"tensorrt", "torch", "torchvision", "cv2", "ultralytics", "onnxruntime"}
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden, (
+                        f"Top-level forbidden import {alias.name!r} in {rel_path}"
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                assert node.module.split(".")[0] not in forbidden, (
+                    f"Top-level forbidden import from {node.module!r} in {rel_path}"
+                )
+
+    code_det = (
+        "import sys; "
+        "import edge.detectors as dets; "
+        "heavy_det = ('tensorrt', 'torch', 'torchvision', 'ultralytics'); "
+        "bad_det = [m for m in heavy_det if m in sys.modules]; "
+        "assert not bad_det, f'edge.detectors loaded heavy modules: {bad_det}'; "
+        "trt_det = dets.TrtDetector; "
+        "assert trt_det.__name__ == 'TrtDetector'; "
+        "bad_det2 = [m for m in heavy_det if m in sys.modules]; "
+        "assert not bad_det2, f'TrtDetector resolution loaded heavy modules: {bad_det2}'"
+    )
+    proc_det = subprocess.run(
+        [sys.executable, "-c", code_det],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_det.returncode == 0, f"stdout={proc_det.stdout}\nstderr={proc_det.stderr}"
+
+    code_reid = (
+        "import sys; "
+        "import tracking.reid as reid; "
+        "heavy = ('tensorrt', 'torch', 'torchvision', 'cv2', 'ultralytics', 'onnxruntime'); "
+        "bad1 = [m for m in heavy if m in sys.modules]; "
+        "assert not bad1, f'tracking.reid loaded heavy modules: {bad1}'; "
+        "trt_reid = reid.TrtReIDEmbedder; "
+        "assert trt_reid.__name__ == 'TrtReIDEmbedder'; "
+        "bad2 = [m for m in heavy if m in sys.modules]; "
+        "assert not bad2, f'TrtReIDEmbedder resolution loaded heavy modules: {bad2}'"
+    )
+    proc_reid = subprocess.run(
+        [sys.executable, "-c", code_reid],
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_reid.returncode == 0, f"stdout={proc_reid.stdout}\nstderr={proc_reid.stderr}"
+
+
+def test_trt_detector_constructor_validation() -> None:
+    """TrtDetector validates imgsz % 32 == 0, matching model_path/engine_path, and preprocess_mode."""
+    from edge.detectors import TrtDetector
+
+    meta = _make_meta()
+    runner = _FakeTrtRunner(meta, lambda _x: {})
+
+    with pytest.raises(ValueError, match="32"):
+        TrtDetector(imgsz=641, runner=runner)
+
+    with pytest.raises(ValueError, match="32"):
+        TrtDetector(imgsz=0, runner=runner)
+
+    with pytest.raises(ValueError, match="match"):
+        TrtDetector(model_path="a.engine", engine_path="b.engine", runner=runner)
+
+    with pytest.raises(ValueError, match="preprocess_mode"):
+        TrtDetector(preprocess_mode="tpu", runner=runner)  # type: ignore[arg-type]
+
+    det = TrtDetector(
+        model_path="models/yolo11s.engine",
+        engine_path="models/yolo11s.engine",
+        imgsz=640,
+        runner=runner,
+    )
+    det.warmup()
+    assert runner.warmup_calls == 1
+    assert det.predict_batch([]) == []
+    assert runner.seen_batch_sizes == []
+
+
+def test_trt_detector_decoding_mapping_nms_and_scale_boxes() -> None:
+    """Verify strict > conf_floor, COCO->canonical 0..5, float32 NMS, and odd-size scale_boxes."""
+    import torch
+
+    from edge.detectors import TrtDetector
+
+    orig_h, orig_w = 1071, 1904
+    imgsz = 640
+    gain = min(imgsz / orig_h, imgsz / orig_w)
+    new_h = max(round(orig_h * gain), 1)
+    new_w = max(round(orig_w * gain), 1)
+    gain_y = new_h / orig_h
+    gain_x = new_w / orig_w
+    pad_x = round((imgsz - new_w) / 2 - 0.1)
+    pad_y = round((imgsz - new_h) / 2 - 0.1)
+
+    # Target box in original pixel coords -> encode into letterboxed 640x640 (cx, cy, w, h)
+    gt_x1, gt_y1, gt_x2, gt_y2 = 123.5, 456.25, 323.5, 656.25
+    lb_x1 = gt_x1 * gain_x + pad_x
+    lb_y1 = gt_y1 * gain_y + pad_y
+    lb_x2 = gt_x2 * gain_x + pad_x
+    lb_y2 = gt_y2 * gain_y + pad_y
+    cx = (lb_x1 + lb_x2) * 0.5
+    cy = (lb_y1 + lb_y2) * 0.5
+    bw = lb_x2 - lb_x1
+    bh = lb_y2 - lb_y1
+
+    # 8 anchors, 84 channels:
+    # 0: COCO car (2 -> canonical 2) conf=0.85 at target box
+    # 1: overlapping COCO truck (7 -> canonical 3) conf=0.75 at nearly identical box (tests agnostic vs class-aware NMS)
+    # 2: overlapping COCO car (2 -> canonical 2) conf=0.65 at nearly identical box (suppressed by NMS)
+    # 3: strict > conf_floor boundary: conf == 0.10 -> MUST be excluded
+    # 4: strict > conf_floor boundary: conf == 0.105 (person 0 -> 0) -> included
+    # 5: out-of-scope COCO class 16 (dog) conf=0.95 -> MUST be excluded
+    # 6..7: remaining target classes bicycle(1->1), bus(5->4), motorcycle(3->5)
+    logits = torch.zeros((1, 84, 9), dtype=torch.float16)
+    entries = [
+        (0, cx, cy, bw, bh, 2, 0.85),
+        (1, cx + 0.5, cy + 0.5, bw, bh, 7, 0.75),
+        (2, cx + 1.0, cy + 1.0, bw, bh, 2, 0.65),
+        (3, 100.0, 100.0, 20.0, 20.0, 2, 0.10),
+        (4, 150.0, 150.0, 20.0, 20.0, 0, 0.105),
+        (5, 200.0, 200.0, 30.0, 30.0, 16, 0.95),
+        (6, 260.0, 260.0, 25.0, 25.0, 1, 0.55),
+        (7, 320.0, 320.0, 35.0, 35.0, 5, 0.60),
+        (8, 380.0, 380.0, 30.0, 30.0, 3, 0.50),
+    ]
+    for idx, bx, by, w_, h_, coco_cls, conf in entries:
+        logits[0, 0, idx] = bx
+        logits[0, 1, idx] = by
+        logits[0, 2, idx] = w_
+        logits[0, 3, idx] = h_
+        logits[0, 4 + coco_cls, idx] = conf
+
+    meta = _make_meta(max_batch=4)
+    runner = _FakeTrtRunner(meta, lambda _x: {"output0": logits.clone()})
+    frame = np.zeros((orig_h, orig_w, 3), dtype=np.uint8)
+
+    det_agnostic = TrtDetector(
+        imgsz=640,
+        conf_floor=0.10,
+        iou=0.70,
+        agnostic_nms=True,
+        device="cpu",
+        preprocess_mode="cpu",
+        runner=runner,
+    )
+    out_agnostic = det_agnostic.predict_batch([frame])
+    assert len(out_agnostic) == 1
+    d0 = out_agnostic[0]
+    # Anchor 1 (truck) & Anchor 2 (car) suppressed by Anchor 0 (car); Anchor 3 (==0.10) & Anchor 5 (dog) excluded.
+    # Surviving canonical classes: car(2), bus(4), bicycle(1), motorcycle(5), person(0) -> 5 detections.
+    assert len(d0.xyxy) == 5
+    assert set(d0.cls_id.tolist()) == {
+        COCO_TO_CANONICAL[2],
+        COCO_TO_CANONICAL[5],
+        COCO_TO_CANONICAL[1],
+        COCO_TO_CANONICAL[3],
+        COCO_TO_CANONICAL[0],
+    }
+    assert d0.xyxy.dtype == np.float32
+    assert d0.conf.dtype == np.float32
+    assert d0.cls_id.dtype == np.int32
+    # Float16 quantization tolerances are ~0.5px; check inverse scale_boxes precision
+    assert np.allclose(d0.xyxy[0], np.array([gt_x1, gt_y1, gt_x2, gt_y2], dtype=np.float32), atol=1.5)
+
+    # With agnostic_nms=False, truck (anchor 1, cls=3) survives alongside car (anchor 0, cls=2),
+    # while overlapping car (anchor 2) is still suppressed -> 6 detections.
+    det_class_aware = TrtDetector(
+        imgsz=640,
+        conf_floor=0.10,
+        iou=0.70,
+        agnostic_nms=False,
+        device="cpu",
+        preprocess_mode="cpu",
+        runner=runner,
+    )
+    out_aware = det_class_aware.predict_batch([frame])
+    assert len(out_aware[0].xyxy) == 6
+    assert COCO_TO_CANONICAL[7] in out_aware[0].cls_id.tolist()
+
+
+def test_trt_detector_chunking_empty_zero_anchors_and_cv_model_005(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify >max_batch chunking, zero-anchor empty_detection, NaN/Inf CV_MODEL_005 drop, and cache_metadata."""
+    import torch
+
+    from edge.detectors import TrtDetector
+
+    meta = _make_meta(max_batch=4, engine_sha256="c" * 64, precision="int8")
+
+    def _infer(x: Any) -> dict[str, Any]:
+        b = int(x.shape[0])
+        out = torch.zeros((b, 84, 4), dtype=torch.float32)
+        if b == 4:
+            # Frame 0: zero anchors > conf_floor -> empty_detection
+            # Frame 1: NaN box -> dropped with CV_MODEL_005 + 1 valid box
+            out[1, 0:4, 0] = torch.tensor([float("nan"), 100.0, 20.0, 20.0])
+            out[1, 4 + 2, 0] = 0.90
+            out[1, 0:4, 1] = torch.tensor([320.0, 320.0, 40.0, 40.0])
+            out[1, 4 + 2, 1] = 0.80
+            # Frame 2: Inf box -> dropped with CV_MODEL_005
+            out[2, 0:4, 0] = torch.tensor([100.0, float("inf"), 20.0, 20.0])
+            out[2, 4 + 0, 0] = 0.85
+        else:
+            # Second chunk (b == 2): valid box on last frame
+            out[1, 0:4, 0] = torch.tensor([200.0, 200.0, 50.0, 60.0])
+            out[1, 4 + 5, 0] = 0.75
+        return {"output0": out}
+
+    runner = _FakeTrtRunner(meta, _infer)
+    det = TrtDetector(imgsz=640, device="cpu", preprocess_mode="cpu", runner=runner)
+    frames = [np.zeros((480, 640, 3), dtype=np.uint8) for _ in range(6)]
+
+    with caplog.at_level(logging.WARNING):
+        results = det.predict_batch(frames)
+
+    assert runner.seen_batch_sizes == [4, 2]
+    assert len(results) == 6
+    assert len(results[0].xyxy) == 0
+    assert len(results[1].xyxy) == 1
+    assert np.all(np.isfinite(results[1].xyxy))
+    assert len(results[2].xyxy) == 0
+    assert len(results[5].xyxy) == 1
+    assert results[5].cls_id.tolist() == [4]
+    assert ErrorCode.CV_MODEL_005.value in caplog.text
+
+    cmeta = det.cache_metadata()
+    assert cmeta["engine_sha256"] == "c" * 64
+    assert cmeta["precision"] == "int8"
+    assert cmeta["preprocess_mode"] == "cpu"
+    assert cmeta["class_map_version"] == CLASS_MAP_VERSION
+    assert len(det.cache_key()) == 16
+
+    # Verify pre-NMS 30,000 cap keeps top-scoring boxes without crashing
+    big_logits = torch.zeros((1, 84, 30_005), dtype=torch.float32)
+    big_logits[0, 0, :] = torch.linspace(20.0, 620.0, 30_005)
+    big_logits[0, 1, :] = 320.0
+    big_logits[0, 2, :] = 20.0
+    big_logits[0, 3, :] = 20.0
+    big_logits[0, 4 + 2, :] = torch.linspace(0.2, 0.9, 30_005)
+    # Place highest confidence box at index 0 to ensure top-k sort selects it over index 30004
+    big_logits[0, 4 + 2, 0] = 0.99
+    cap_runner = _FakeTrtRunner(_make_meta(max_batch=1), lambda _x: {"output0": big_logits})
+    cap_det = TrtDetector(imgsz=640, max_det=5, device="cpu", runner=cap_runner)
+    cap_res = cap_det.predict_batch([np.zeros((640, 640, 3), dtype=np.uint8)])
+    assert len(cap_res[0].xyxy) == 5
+    assert float(cap_res[0].conf[0]) == pytest.approx(0.99, abs=1e-4)
+
+
+def test_trt_detector_cpu_and_gpu_preprocess_parity() -> None:
+    """CPU and GPU letterbox preprocessing produce matching normalized NCHW inputs."""
+    import torch
+
+    from edge.detectors import TrtDetector
+
+    rng = np.random.default_rng(11)
+    frame = rng.integers(0, 256, size=(1071, 1904, 3), dtype=np.uint8)
+    meta = _make_meta(max_batch=2)
+
+    cpu_runner = _FakeTrtRunner(meta, lambda x: {"output0": torch.zeros((int(x.shape[0]), 84, 1))})
+    gpu_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    gpu_runner = _FakeTrtRunner(
+        meta,
+        lambda x: {"output0": torch.zeros((int(x.shape[0]), 84, 1), device=x.device)},
+        device=gpu_device,
+    )
+
+    det_cpu = TrtDetector(imgsz=640, device="cpu", preprocess_mode="cpu", runner=cpu_runner)
+    det_gpu = TrtDetector(imgsz=640, device=gpu_device, preprocess_mode="gpu", runner=gpu_runner)
+
+    det_cpu.predict_batch([frame])
+    det_gpu.predict_batch([frame])
+
+    t_cpu = cpu_runner.seen_tensors[0]
+    t_gpu = gpu_runner.seen_tensors[0]
+    assert t_cpu.shape == (1, 3, 640, 640)
+    assert t_gpu.shape == (1, 3, 640, 640)
+    assert t_cpu.dtype == torch.float32
+    assert t_gpu.dtype == torch.float32
+    # OpenCV INTER_LINEAR and PyTorch bilinear agree closely (mean abs diff well under 0.02)
+    assert float((t_cpu - t_gpu).abs().mean()) < 0.02
+
+
+def test_trt_reid_embedder_cpu_gpu_bgr_batching_cv_mtmc_001_and_factory(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify TrtReIDEmbedder heterogeneous crops, BGR parity, micro-batching, CV_MTMC_001, and factory."""
+    import torch
+
+    from tracking.reid import BaseReIDEmbedder, TrtReIDEmbedder, create_reid_embedder
+    from tracking.reid.embedder import normalize_and_validate_embeddings, preprocess_crops_nchw
+
+    rng = np.random.default_rng(17)
+    crops = [
+        rng.integers(0, 256, size=(48, 80, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(111, 53, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(77, 99, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(64, 40, 3), dtype=np.uint8),
+    ]
+
+    meta = _make_meta(
+        model_role="reid",
+        engine_sha256="d" * 64,
+        input_name="input",
+        output_names=["output"],
+        max_batch=3,
+        spatial_hw=(64, 64),
+    )
+
+    def _reid_infer(x: Any) -> dict[str, Any]:
+        # Deterministic linear projection of spatial channel averages -> (B, 512)
+        b = int(x.shape[0])
+        means = x.mean(dim=(2, 3))  # (B, 3)
+        out = torch.zeros((b, 512), dtype=torch.float16, device=x.device)
+        out[:, :3] = means.to(dtype=torch.float16)
+        out[:, 3] = 1.0
+        return {"output": out}
+
+    cpu_runner = _FakeTrtRunner(meta, _reid_infer, device="cpu")
+    gpu_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    gpu_runner = _FakeTrtRunner(meta, _reid_infer, device=gpu_device)
+
+    emb_cpu = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        embedding_dim=512,
+        input_size_hw=(64, 64),
+        max_batch_size=32,  # capped by runner.max_batch_size == 3
+        device="cpu",
+        preprocess_mode="cpu",
+        to_rgb=False,
+        runner=cpu_runner,
+    )
+    emb_gpu = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        embedding_dim=512,
+        input_size_hw=(64, 64),
+        max_batch_size=2,
+        device=gpu_device,
+        preprocess_mode="gpu",
+        to_rgb=False,
+        runner=gpu_runner,
+    )
+
+    assert isinstance(emb_cpu, BaseReIDEmbedder)
+    emb_cpu.warmup()
+    assert cpu_runner.warmup_calls == 1
+    assert emb_cpu.extract_batch([]).shape == (0, 512)
+
+    out_cpu = emb_cpu.extract_batch(crops)
+    out_gpu = emb_gpu.extract_batch(crops)
+
+    assert cpu_runner.seen_batch_sizes == [3, 2]
+    assert gpu_runner.seen_batch_sizes == [2, 2, 1]
+    assert out_cpu.shape == (5, 512)
+    assert out_gpu.shape == (5, 512)
+    assert np.allclose(np.linalg.norm(out_cpu, axis=1), 1.0, atol=1e-5)
+    assert np.allclose(np.linalg.norm(out_gpu, axis=1), 1.0, atol=1e-5)
+    # Cosine similarity between CPU BGR and GPU BGR paths should be > 0.999
+    cosines = np.sum(out_cpu * out_gpu, axis=1)
+    assert float(np.min(cosines)) > 0.999
+
+    # Verify BGR channel order parity directly against preprocess_crops_nchw(to_rgb=False)
+    ref_nchw = preprocess_crops_nchw(crops[:3], (64, 64), to_rgb=False)
+    assert np.allclose(cpu_runner.seen_tensors[0].numpy(), ref_nchw, atol=1e-5)
+
+    # CV_MTMC_001 norm-zero rejection
+    def _zero_infer(x: Any) -> dict[str, Any]:
+        b = int(x.shape[0])
+        out = torch.zeros((b, 512), dtype=torch.float32)
+        if b >= 2:
+            out[1, 0] = 3.0
+        return {"output": out}
+
+    zero_runner = _FakeTrtRunner(meta, _zero_infer, device="cpu")
+    zero_emb = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        input_size_hw=(64, 64),
+        device="cpu",
+        runner=zero_runner,
+    )
+    with caplog.at_level(logging.WARNING):
+        bad_out = zero_emb.extract_batch(crops[:2])
+    _, valid_mask = normalize_and_validate_embeddings(bad_out, expected_dim=512)
+    assert valid_mask.tolist() == [False, True]
+    assert np.all(bad_out[0] == 0.0)
+    assert ErrorCode.CV_MTMC_001.value in caplog.text
+
+    cmeta = emb_cpu.cache_metadata()
+    assert cmeta["backend"] == "trt"
+    assert cmeta["reid_model_hash"] == "d" * 64
+    assert cmeta["to_rgb"] is False
+    assert "reid_preprocess_version" in cmeta
+
+    # Factory tests: .engine extension inference, strict allowlist, mismatch rejection
+    captured_cfg: dict[str, Any] = {}
+
+    class _SpyTrtReID(TrtReIDEmbedder):
+        def __init__(self, **kwargs: Any) -> None:
+            captured_cfg.update(kwargs)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("tracking.reid.embedder.TrtReIDEmbedder", _SpyTrtReID)
+        _ = create_reid_embedder({"model_path": "x.engine", "preprocess_mode": "gpu"})
+        assert captured_cfg["model_path"] == "x.engine"
+        assert captured_cfg["preprocess_mode"] == "gpu"
+
+    with pytest.raises(ValueError):
+        create_reid_embedder({"backend": "trt", "model_path": "x.engine", "bad_key": 1})
+
+    with pytest.raises(ValueError):
+        create_reid_embedder({"model_path": "a.engine", "engine_path": "b.engine"})
+
+    with pytest.raises(ValueError, match="match"):
+        TrtReIDEmbedder(model_path="a.engine", engine_path="b.engine", runner=cpu_runner)
+
+
+def test_eval_resolve_detector_supports_trt_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_resolve_detector in both SCT and MTMC eval runners instantiates TrtDetector for type='trt'."""
+    from eval import run_mtmc_eval, run_sct_eval
+
+    sct_calls: list[dict[str, Any]] = []
+    mtmc_calls: list[dict[str, Any]] = []
+
+    class _DummyDet:
+        def cache_metadata(self) -> dict[str, Any]:
+            return {"backend": "trt", "engine_sha256": "e" * 64}
+
+        def cache_key(self) -> str:
+            return "0123456789abcdef"
+
+    def _fake_sct_trt(**kwargs: Any) -> _DummyDet:
+        sct_calls.append(kwargs)
+        return _DummyDet()
+
+    def _fake_mtmc_trt(**kwargs: Any) -> _DummyDet:
+        mtmc_calls.append(kwargs)
+        return _DummyDet()
+
+    monkeypatch.setattr(run_sct_eval, "TrtDetector", _fake_sct_trt)
+    monkeypatch.setattr(run_mtmc_eval, "TrtDetector", _fake_mtmc_trt)
+
+    cfg = {
+        "detector": {
+            "type": "trt",
+            "model_path": "models/yolo11s_fp16_b4.engine",
+            "imgsz": 640,
+            "conf_floor": 0.10,
+            "iou": 0.70,
+            "max_det": 500,
+            "agnostic_nms": True,
+            "device": "cuda:0",
+            "preprocess_mode": "gpu",
+        }
+    }
+
+    det_sct, meta_sct, key_sct = run_sct_eval._resolve_detector(cfg, None)
+    assert isinstance(det_sct, _DummyDet)
+    assert meta_sct["backend"] == "trt"
+    assert key_sct == "0123456789abcdef"
+    assert sct_calls[0]["model_path"] == "models/yolo11s_fp16_b4.engine"
+    assert sct_calls[0]["preprocess_mode"] == "gpu"
+
+    det_mtmc, meta_mtmc, key_mtmc = run_mtmc_eval._resolve_detector(cfg, None)
+    assert isinstance(det_mtmc, _DummyDet)
+    assert meta_mtmc["backend"] == "trt"
+    assert key_mtmc == "0123456789abcdef"
+    assert mtmc_calls[0]["model_path"] == "models/yolo11s_fp16_b4.engine"
+    assert mtmc_calls[0]["preprocess_mode"] == "gpu"
+
+    with pytest.raises(ValueError, match="Unsupported detector type"):
+        run_sct_eval._resolve_detector({"detector": {"type": "bogus"}}, None)
+    with pytest.raises(ValueError, match="Unsupported detector type"):
+        run_mtmc_eval._resolve_detector({"detector": {"type": "bogus"}}, None)
