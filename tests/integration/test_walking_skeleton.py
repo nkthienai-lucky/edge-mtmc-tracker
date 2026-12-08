@@ -139,6 +139,14 @@ def test_walking_skeleton_2cam_rtsp_nats_central_and_eviction(tmp_path: Path) ->
         worker_task: asyncio.Task[None] | None = None
         ffmpeg_procs: list[subprocess.Popen[bytes]] = []
 
+        async def _stop_task(task: asyncio.Task[None]) -> None:
+            with suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(task, timeout=5.0)
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(task, timeout=1.0)
+
         try:
             # Wait for Central server + NATS health == 200
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=2.0) as client:
@@ -215,22 +223,34 @@ def test_walking_skeleton_2cam_rtsp_nats_central_and_eviction(tmp_path: Path) ->
                     raise AssertionError(f"Tracks did not evict within 4s: {final_tracks}")
         finally:
             for proc in ffmpeg_procs:
-                _stop_process(proc)
+                with suppress(OSError, subprocess.SubprocessError):
+                    _stop_process(proc)
             worker_stop.set()
-            if worker_task is not None:
-                with suppress(asyncio.CancelledError):
-                    await asyncio.wait_for(worker_task, timeout=5.0)
-            server.should_exit = True
-            with suppress(asyncio.CancelledError):
-                await asyncio.wait_for(server_task, timeout=5.0)
-            with suppress(OSError):
-                sock.close()
-            with suppress(Exception):
-                nc = await nats.connect("nats://127.0.0.1:4222")
+            try:
+                if worker_task is not None:
+                    await _stop_task(worker_task)
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.wait_for(worker.stop(), timeout=2.0)
+            finally:
                 try:
-                    await nc.jetstream().delete_stream(stream_name)
+                    server.should_exit = True
+                    await _stop_task(server_task)
                 finally:
-                    await nc.close()
+                    with suppress(OSError):
+                        sock.close()
+                    with suppress(asyncio.CancelledError, Exception):
+                        nc = await asyncio.wait_for(
+                            nats.connect("nats://127.0.0.1:4222"),
+                            timeout=2.0,
+                        )
+                        try:
+                            await asyncio.wait_for(
+                                nc.jetstream().delete_stream(stream_name),
+                                timeout=2.0,
+                            )
+                        finally:
+                            with suppress(asyncio.CancelledError, Exception):
+                                await nc.close()
 
     asyncio.run(run_e2e())
 

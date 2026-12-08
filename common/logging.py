@@ -16,7 +16,8 @@ from common.errors import ErrorCode
 _URI_CREDS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 _KV_SECRET_RE = re.compile(
-    r"(?i)\b(api[-_]?key|authorization|token|password|passwd|secret|dsn)(\s*[:=]\s*)([^\s,;\"']+)"
+    r"""(?i)\b(api[-_]?key|authorization|token|password|passwd|secret|dsn)(["']?\s*[:=]\s*)"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
 )
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(password|passwd|secret|token|api[-_]?key|authorization|dsn)"

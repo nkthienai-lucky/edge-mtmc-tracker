@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import cv2
 import httpx
+import nats.errors
 import nats.js.errors as js_errors
 import numpy as np
 import pytest
@@ -456,3 +457,74 @@ def test_edge_worker_from_config_and_generated_clip_detectable(tmp_path: Path) -
     assert len(frames) == 15
     dets = ColorBoxDetector().predict_batch(frames)
     assert all(len(det.xyxy) == 1 and int(det.cls_id[0]) == 2 for det in dets)
+
+
+def test_publisher_connect_once_cancelled_during_setup_closes_nc_and_reraises(monkeypatch) -> None:
+    close_calls: list[str] = []
+
+    class FakeJS:
+        async def stream_info(self, name: str):
+            raise asyncio.CancelledError()
+
+    class FakeNC:
+        is_connected = True
+
+        def jetstream(self) -> FakeJS:
+            return FakeJS()
+
+        async def close(self) -> None:
+            close_calls.append("closed")
+            raise nats.errors.ConnectionClosedError()
+
+    async def fake_connect(**kwargs):
+        return FakeNC()
+
+    monkeypatch.setattr("edge.publisher.nats.connect", fake_connect)
+    pub = EdgeNATSPublisher()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(pub._connect_once())
+
+    assert close_calls == ["closed"]
+    assert pub.is_connected is False
+    assert pub._nc is None
+    assert pub._js is None
+
+
+def test_flush_updates_does_not_pop_surviving_item_if_deque_overflows_during_publish() -> None:
+    published_ids: list[int] = []
+    pub = EdgeNATSPublisher(publish_timeout_sec=1.0)
+    overflowed = [False]
+
+    class FakeJS:
+        async def publish(self, subject: str, payload: bytes):
+            data = json.loads(payload.decode("utf-8"))
+            lid = int(data["local_id"])
+            published_ids.append(lid)
+            if not overflowed[0]:
+                overflowed[0] = True
+                await asyncio.sleep(0)
+                # Append a new event while queue is full (maxlen=200), evicting local_id=1 at head.
+                pub.queue_closed(_make_closed(local_id=201))
+            return SimpleNamespace(seq=len(published_ids))
+
+    class FakeNC:
+        is_connected = True
+
+        def jetstream(self) -> FakeJS:
+            return FakeJS()
+
+        async def close(self) -> None:
+            return None
+
+    pub._nc = FakeNC()  # type: ignore[assignment]
+    pub._js = FakeJS()  # type: ignore[assignment]
+
+    for lid in range(1, 201):
+        pub.queue_closed(_make_closed(local_id=lid))
+    assert pub.pending_critical_count == 200
+
+    asyncio.run(pub.flush_updates())
+
+    assert pub.pending_critical_count == 0
+    assert published_ids == list(range(1, 202))

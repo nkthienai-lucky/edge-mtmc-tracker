@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any
 
 import nats
@@ -123,12 +124,15 @@ class CentralNATSConsumer:
         try:
             js = nc.jetstream()
             await self.ensure_stream(js)
-            self._nc = nc
-            self._sub = await self._subscribe_ordered(js)
-        except Exception:
+            sub = await self._subscribe_ordered(js)
+        except BaseException:
             self._nc = None
-            await nc.close()
+            self._sub = None
+            with suppress(OSError, nats.errors.Error):
+                await nc.close()
             raise
+        self._nc = nc
+        self._sub = sub
 
     async def _reconnect_loop(self) -> None:
         assert self._stop_event is not None

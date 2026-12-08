@@ -250,3 +250,79 @@ def test_rtsp_source_exponential_backoff_caps_at_30s(monkeypatch) -> None:
     assert wait_calls[:7] == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0]
     assert src.reconnect_count >= 7
     assert not src.is_connected
+
+
+def test_rtsp_source_close_preserves_alive_thread_on_timeout_and_blocks_overlapping_open(
+    monkeypatch,
+) -> None:
+    import edge.ingest as edge_ingest
+
+    reading_started = threading.Event()
+    allow_read_exit = threading.Event()
+    open_calls = 0
+
+    class SlowCapture:
+        def __init__(self, *args, **kwargs) -> None:
+            nonlocal open_calls
+            open_calls += 1
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            return 15.0
+
+        def read(self) -> tuple[bool, np.ndarray | None]:
+            reading_started.set()
+            allow_read_exit.wait(timeout=5.0)
+            return False, None
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", SlowCapture)
+    monkeypatch.setattr(edge_ingest, "_JOIN_TIMEOUT_SEC", 0.05)
+
+    buf = io.StringIO()
+    src = RTSPThreadedSource(
+        cam_id="cam_slow",
+        rtsp_url="rtsp://127.0.0.1:59999/slow",
+        read_timeout_ms=5000,
+        logger=get_logger("edge.ingest", stream=buf),
+    )
+    src.open()
+    try:
+        assert reading_started.wait(timeout=2.0)
+        first_thread = src._thread
+        assert first_thread is not None and first_thread.is_alive()
+
+        # Calling open() while already running (before close) remains idempotent
+        src.open()
+        assert src._thread is first_thread
+        assert open_calls == 1
+
+        # close() times out while capture thread is still blocked in read() -> must preserve _thread
+        src.close()
+        assert src._thread is first_thread
+        assert first_thread.is_alive()
+        assert "CV_INGEST_001" in buf.getvalue()
+
+        # Reopening while previous thread is still alive must NOT spawn a concurrent capture thread
+        with pytest.raises(RuntimeError):
+            src.open()
+        assert src._thread is first_thread
+        assert open_calls == 1
+
+        # Once stalled thread finishes, open() can cleanly start a new capture thread
+        allow_read_exit.set()
+        first_thread.join(timeout=2.0)
+        assert not first_thread.is_alive()
+        src.open()
+        second_thread = src._thread
+        assert second_thread is not None and second_thread is not first_thread
+        assert open_calls == 2
+    finally:
+        allow_read_exit.set()
+        src.close()
+
+    assert src._thread is None

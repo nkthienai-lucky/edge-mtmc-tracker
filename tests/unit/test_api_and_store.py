@@ -8,7 +8,9 @@ import json
 import time
 from types import SimpleNamespace
 
+import nats.errors
 import nats.js.errors as js_errors
+import pytest
 from fastapi.testclient import TestClient
 from nats.js.api import DeliverPolicy, StorageType
 
@@ -453,3 +455,107 @@ def test_api_lifespan_periodic_cleanup_evicts_expired_tracks() -> None:
         r = client.get("/api/v1/tracks/global")
         assert r.status_code == 200
         assert r.json()["tracks"] == []
+
+
+def test_api_lifespan_startup_failure_and_cancellation_cleanup_task_and_stops_consumer(
+    monkeypatch,
+) -> None:
+    import central.api as central_api
+
+    created_tasks: list[asyncio.Task[object]] = []
+    real_create_task = asyncio.create_task
+
+    def spy_create_task(coro, *args, **kwargs):
+        task = real_create_task(coro, *args, **kwargs)
+        created_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(central_api.asyncio, "create_task", spy_create_task)
+
+    # Case 1: consumer.start() raises RuntimeError
+    app_err = create_app(enable_nats=True, cleanup_interval_sec=10.0)
+    stop_calls: list[str] = []
+
+    async def failing_start() -> None:
+        raise RuntimeError("nats startup boom")
+
+    async def spy_stop() -> None:
+        stop_calls.append("stopped")
+
+    monkeypatch.setattr(app_err.state.consumer, "start", failing_start)
+    monkeypatch.setattr(app_err.state.consumer, "stop", spy_stop)
+
+    async def run_startup_error() -> None:
+        with pytest.raises(RuntimeError, match="nats startup boom"):
+            async with app_err.router.lifespan_context(app_err):
+                pass
+        assert len(created_tasks) == 1
+        assert created_tasks[0].done()
+        assert created_tasks[0].cancelled()
+        assert stop_calls == ["stopped"]
+
+    asyncio.run(run_startup_error())
+
+    # Case 2: lifespan task cancelled while awaiting consumer.start()
+    created_tasks.clear()
+    stop_calls.clear()
+    app_cancel = create_app(enable_nats=True, cleanup_interval_sec=10.0)
+
+    async def run_startup_cancelled() -> None:
+        entered_start = asyncio.Event()
+        never_set = asyncio.Event()
+
+        async def blocking_start() -> None:
+            entered_start.set()
+            await never_set.wait()
+
+        monkeypatch.setattr(app_cancel.state.consumer, "start", blocking_start)
+        monkeypatch.setattr(app_cancel.state.consumer, "stop", spy_stop)
+
+        async def enter_lifespan() -> None:
+            async with app_cancel.router.lifespan_context(app_cancel):
+                pass
+
+        task = real_create_task(enter_lifespan())
+        await entered_start.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(created_tasks) == 1
+        assert created_tasks[0].done()
+        assert created_tasks[0].cancelled()
+        assert stop_calls == ["stopped"]
+
+    asyncio.run(run_startup_cancelled())
+
+
+def test_consumer_connect_once_cancelled_during_setup_closes_nc_and_reraises(monkeypatch) -> None:
+    close_calls: list[str] = []
+
+    class FakeJS:
+        async def stream_info(self, name: str):
+            raise asyncio.CancelledError()
+
+    class FakeNC:
+        is_connected = True
+
+        def jetstream(self) -> FakeJS:
+            return FakeJS()
+
+        async def close(self) -> None:
+            close_calls.append("closed")
+            raise nats.errors.ConnectionClosedError()
+
+    async def fake_connect(**kwargs):
+        return FakeNC()
+
+    monkeypatch.setattr("central.consumer.nats.connect", fake_connect)
+    consumer = CentralNATSConsumer(store=TrackStore())
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(consumer._connect_once())
+
+    assert close_calls == ["closed"]
+    assert consumer.is_connected is False
+    assert consumer._nc is None
+    assert consumer._sub is None

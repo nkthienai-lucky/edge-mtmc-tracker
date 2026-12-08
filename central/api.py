@@ -111,19 +111,21 @@ def create_app(
                 active_global_tracks.set(store.active_count)
 
         cleanup_task = asyncio.create_task(_cleanup_loop())
-        if enable_nats:
-            await consumer.start()
         try:
+            if enable_nats:
+                await consumer.start()
             yield
         finally:
-            stop_event.set()
-            cleanup_task.cancel()
             try:
-                await cleanup_task
-            except asyncio.CancelledError:
-                pass
-            if enable_nats:
-                await consumer.stop()
+                stop_event.set()
+                cleanup_task.cancel()
+                try:
+                    await cleanup_task
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                if enable_nats:
+                    await consumer.stop()
 
     app_instance = FastAPI(title="Edge-MTMC Central Server", version="0.1.0", lifespan=lifespan)
     app_instance.state.store = store

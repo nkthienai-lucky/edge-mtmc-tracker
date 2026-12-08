@@ -104,3 +104,27 @@ def test_rate_limiter_scopes_by_cam_and_error_code_and_logs_schema_fields():
     assert first["service"] == "central-api"
     assert first["context"]["token"] == "[REDACTED]"
     assert first["context"]["attempt"] == 1
+
+
+def test_scrub_secrets_redacts_quoted_and_unquoted_inline_kv_secrets():
+    line = (
+        "connect user=alice password=\"my secret\" token='abc 123' "
+        'api_key="foo", authorization=\'short\' passwd="a \\"b\\" c" '
+        'secret="x,y;z" dsn="" password=unquoted_pw '
+        'payload={"token": "json_secret"} next=ok'
+    )
+    scrubbed = scrub_secrets(line)
+    for leaked in (
+        "my secret",
+        "abc 123",
+        "foo",
+        "short",
+        'a \\"b\\" c',
+        "x,y;z",
+        "unquoted_pw",
+        "json_secret",
+    ):
+        assert leaked not in scrubbed
+    assert "user=alice" in scrubbed
+    assert "next=ok" in scrubbed
+    assert scrubbed.count("[REDACTED]") == 9

@@ -115,7 +115,7 @@ class EdgeNATSPublisher:
             await self.ensure_stream(js)
             self._nc = nc
             self._js = js
-        except Exception:
+        except BaseException:
             self._nc = None
             self._js = None
             with suppress(OSError, nats.errors.Error):
@@ -242,11 +242,13 @@ class EdgeNATSPublisher:
             await self._publish_bytes(updates_subject, payload, context={"cam_id": cam_id})
 
         while self._critical_queue:
-            subject, payload = self._critical_queue[0]
+            item = self._critical_queue[0]
+            subject, payload = item
             ok = await self._publish_bytes(subject, payload)
             if not ok:
                 break
-            self._critical_queue.popleft()
+            if self._critical_queue and self._critical_queue[0] is item:
+                self._critical_queue.popleft()
 
         if self._pending_heartbeat is not None:
             hb = self._pending_heartbeat

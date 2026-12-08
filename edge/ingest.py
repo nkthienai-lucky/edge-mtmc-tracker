@@ -208,8 +208,16 @@ class RTSPThreadedSource(FrameSource):
 
     def open(self) -> None:
         """Start the background daemon capture thread."""
-        if self._thread is not None and self._thread.is_alive():
-            return
+        if self._thread is not None:
+            if self._thread.is_alive():
+                if not self._stop_event.is_set():
+                    return
+                self._thread.join(timeout=_JOIN_TIMEOUT_SEC)
+                if self._thread.is_alive():
+                    raise RuntimeError(
+                        f"Previous RTSP capture thread for {self._cam_id} is still shutting down"
+                    )
+            self._thread = None
         self._stop_event.clear()
         self._clear_latest_frame()
         self._thread = threading.Thread(
@@ -231,7 +239,14 @@ class RTSPThreadedSource(FrameSource):
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=_JOIN_TIMEOUT_SEC)
-            self._thread = None
+            if self._thread.is_alive():
+                self._log.warning(
+                    f"RTSP capture thread did not exit within {_JOIN_TIMEOUT_SEC:.1f}s",
+                    cam_id=self._cam_id,
+                    error_code=ErrorCode.CV_INGEST_001,
+                )
+            else:
+                self._thread = None
         self._clear_latest_frame()
 
     def _clear_latest_frame(self) -> None:
