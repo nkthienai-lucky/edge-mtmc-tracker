@@ -149,3 +149,36 @@ def test_visdrone_dataset_end_to_end_with_trackeval_evaluator(tmp_path: Path) ->
     assert np.isclose(float(combined["CLEAR"]["MOTA"]), 1.0)
     assert np.isclose(float(combined["Identity"]["IDF1"]), 1.0)
     assert int(combined["CLEAR"]["IDSW"]) == 0
+
+
+def test_visdrone_dataset_evaluates_zero_indexed_valid_gt_ids(tmp_path: Path) -> None:
+    te, _ = import_trackeval()
+    raw_visdrone_gt = [
+        "1,0,10,10,40,40,1,4,0,0",
+        "2,0,12,10,40,40,1,4,0,0",
+    ]
+    gt_lines = convert_visdrone_gt_lines(raw_visdrone_gt)
+    preds = [
+        "1,1,10,10,40,40,1,-1,-1,-1",
+        "2,1,12,10,40,40,1,-1,-1,-1",
+    ]
+    ds = _write_seq(tmp_path, "seq_zero", 2, gt_lines, preds)
+    evaluator = te.Evaluator(
+        {
+            "USE_PARALLEL": False,
+            "PLOT_CURVES": False,
+            "PRINT_RESULTS": False,
+            "PRINT_CONFIG": False,
+            "TIME_PROGRESS": False,
+            "OUTPUT_SUMMARY": False,
+            "OUTPUT_DETAILED": False,
+        }
+    )
+    output_res, output_msg = evaluator.evaluate(
+        [ds], [te.metrics.HOTA(), te.metrics.CLEAR(), te.metrics.Identity()]
+    )
+    assert output_msg["VisDroneMot2DBox"]["b0"] == "Success"
+    combined = output_res["VisDroneMot2DBox"]["b0"]["COMBINED_SEQ"]["pedestrian"]
+    assert np.isclose(float(np.mean(combined["HOTA"]["HOTA"])), 1.0)
+    assert np.isclose(float(combined["Identity"]["IDF1"]), 1.0)
+    assert int(combined["CLEAR"]["IDSW"]) == 0

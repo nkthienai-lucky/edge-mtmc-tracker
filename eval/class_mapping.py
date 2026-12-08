@@ -68,10 +68,10 @@ def _convert_visdrone_gt_row(raw_line: str, row_idx: int) -> str:
         return f"{frame},-1,{bbox},0,13,1"
 
     if category in VISDRONE_TO_CANONICAL and score > 0:
-        if target_id < 1:
+        if target_id < 0:
             raise ValueError(
                 f"Valid VisDrone GT row {row_idx} (category={category}, score={score}) "
-                f"must have target_id >= 1, got {target_id}."
+                f"must have target_id >= 0, got {target_id}."
             )
         return f"{frame},{target_id},{bbox},1,1,1"
 

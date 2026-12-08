@@ -64,12 +64,23 @@ def test_convert_visdrone_gt_lines_handles_all_valid_categories_and_score_zero()
     assert int(out[9].split(",")[1]) >= 10_000_000
 
 
+def test_convert_visdrone_gt_lines_accepts_zero_indexed_valid_target_id() -> None:
+    raw = [
+        "1,0,10,10,20,20,1,4,0,0",  # real VisDrone2019-MOT uses 0-indexed object IDs
+        "1,0,200,200,30,30,1,7,0,0",  # distractor with id=0 still gets distinct synthetic ID
+    ]
+    out = convert_visdrone_gt_lines(raw)
+    assert out[0] == "1,0,10,10,20,20,1,1,1"
+    assert out[1].endswith(",0,8,1")
+    assert int(out[1].split(",")[1]) >= 10_000_000
+
+
 def test_convert_visdrone_gt_lines_rejects_invalid_id_or_category() -> None:
     with pytest.raises(ValueError):
-        convert_visdrone_gt_lines(["1,0,10,10,20,20,1,4,0,0"])
+        convert_visdrone_gt_lines(["1,-1,10,10,20,20,1,1,0,0"])
 
     with pytest.raises(ValueError):
-        convert_visdrone_gt_lines(["1,-1,10,10,20,20,1,1,0,0"])
+        convert_visdrone_gt_lines(["1,-5,10,10,20,20,1,4,0,0"])
 
     with pytest.raises(ValueError):
         convert_visdrone_gt_lines(["1,1,10,10,20,20,1,99,0,0"])
