@@ -2,30 +2,33 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M2 — Improved SCT Engine (E1–E2+CMC & MOD Gate) Complete (M3–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` + Ablation `E1–E2+CMC` & Go/No-Go Diagnostic trên `VisDrone2019-MOT-val` với `IDSW -74.8%` (`238 → 60`), và luồng 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → FastAPI`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
+> **Trạng thái:** `M3 — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5 & Synthehicle) Complete (M4–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), đường ống 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → Qdrant → FastAPI`, và Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.08 ms` / `6.28 ms` (`gallery>=100`) trên `Synthehicle` với `-95.86%` Re-ID forward passes & `8.40 KB/s/cam`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
 
 ---
 
-## Quickstart (M1–M2)
+## Quickstart (M1–M3)
 
 ```bash
 # 1. Cài đặt môi trường Python 3.12 qua uv & chạy unit tests
 uv sync
 .venv/bin/pytest tests/unit -v
 
-# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream (Docker CPU)
-docker compose -f ops/docker-compose.yml up -d mediamtx nats
+# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream + Qdrant (Docker CPU)
+docker compose -f ops/docker-compose.yml --profile mtmc up -d mediamtx nats qdrant
 
 # 3. Đẩy 2 luồng demo RTSP -> EdgeWorker -> Central Server
 ./ops/stream_demo.sh
 .venv/bin/uvicorn central.api:app --host 0.0.0.0 --port 8000
 .venv/bin/python -m edge.main --config configs/edge/walking_skeleton_2cam.yaml
 
-# 4. Chạy lại Baseline B0 và M2 Improved SCT (E2+CMC trên VisDrone2019-MOT-val)
-.venv/bin/python -m eval.run_sct_eval --config configs/trackers/b0_bytetrack_visdrone.yaml
+# 4. Chạy lại SCT Eval (M1-M2) & MTMC Synthehicle Ablation (M3: M-Base -> E5 + Online Qdrant)
 .venv/bin/python -m eval.run_sct_eval --config configs/trackers/e2_cmc_visdrone.yaml
+.venv/bin/python -m eval.prepare_synthehicle --config configs/datasets/synthehicle_val.yaml --download
+.venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/m_base_synthehicle.yaml
+.venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/e5_rerank_hac_synthehicle.yaml
+.venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/e4_st_graph_synthehicle.yaml --mode online_sliding_window
 ```
 
 ---

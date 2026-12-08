@@ -1,0 +1,99 @@
+experiment_id: E4_st_graph_synthehicle
+dataset_config: configs/datasets/synthehicle_val.yaml
+eval_scope: "Synthehicle Town01-N-day + Town01-O-day, VEHICLE_CANONICAL_CLS_IDS={2,3,4,5}, E3 + Spatio-Temporal Camera Graph"
+
+detector:
+  model_path: models/yolo11s.pt
+  imgsz: 640
+  conf_floor: 0.10
+  iou: 0.70
+  max_det: 500
+  agnostic_nms: true
+  device: cuda:0
+  use_half: true
+  batch_size: 4
+
+tracker:
+  type: improved
+  conf_low: 0.15
+  track_activation_threshold: 0.55
+  high_conf_det_threshold: 0.55
+  minimum_consecutive_frames: 3
+  frame_rate: 10.0
+  buffer_seconds: 2.0
+  cbiou_beta1: 0.50
+  cbiou_beta2: 0.85
+  size_ratio_max: 2.5
+  stage1_iou_threshold: 0.20
+  stage2_iou_threshold: 0.15
+  stage3_iou_threshold: 0.20
+  tentative_iou_threshold: 0.20
+  occlusion_iou_threshold: 0.35
+  use_nsa_kalman: true
+  nsa_alpha_min: 0.15
+  nsa_alpha_max: 4.0
+  coasting_velocity_damping: 0.5
+  use_cmc: false
+
+reid:
+  backend: onnx
+  model_path: models/resnet34_veri776.onnx
+  embedding_dim: 512
+  input_size_hw: [256, 256]
+  max_batch_size: 32
+  to_rgb: false
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+quality_gate:
+  enabled: true
+  min_quality: 0.45
+  min_area_px: 400.0
+  max_occlusion_iou: 0.45
+  weights: [0.40, 0.35, 0.25, 0.00]
+  occlusion_high_iou: 0.35
+  occlusion_clear_iou: 0.15
+  quality_improve_delta: 0.10
+  refresh_interval_ms: 2000
+  max_keyframes_per_track: 8
+
+pooling:
+  mode: quality_weighted
+  gamma: 3.0
+  expected_dim: 512
+  max_samples: null
+
+st_graph:
+  use_cross_cam_st: true
+  allow_same_cam_relink: false
+  same_cam_max_gap_ms: 2000
+  max_sync_diff_ms: 500
+  d_max_nominal_m: 2.5
+  d_max_occluded_m: 4.5
+  overlap_tolerance_ms: 500
+  vehicle_group_compatible: true
+  reject_unconnected_cameras: true
+
+mtmc:
+  mode: offline_hac
+  offline:
+    use_spatio_temporal: true
+    use_reranking: false
+    rerank_k1: 20
+    rerank_k2: 6
+    rerank_lambda: 0.30
+    alpha_st: 0.25
+    tau_cluster: 0.55
+    m_block: 10000.0
+  online:
+    tau_online: 0.55
+    alpha_st: 0.25
+    top_k: 50
+    delta_window_ms: 120000
+    qdrant_url: http://127.0.0.1:6333
+    collection_name: eval_synthehicle_mtmc
+    seed_min_gallery_size: 100
+
+cache_dir: eval/cache
+output_dir: eval/tmp
+results_dir: eval/results

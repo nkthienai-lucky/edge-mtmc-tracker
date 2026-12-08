@@ -599,6 +599,15 @@ def _stream_download_file(url: str, dest_path: Path) -> Path:
         part_path.unlink(missing_ok=True)
 
 
+def _calibration_remote_path(scene_name: str, cam_num: int) -> str:
+    parts = scene_name.split("-")
+    town = parts[0] if parts else scene_name
+    overlap_kind = (
+        "overlapping" if len(parts) >= 2 and parts[1].strip().upper() == "O" else "non_overlapping"
+    )
+    return f"calibration/{overlap_kind}/{town}/camera_info/camera_{cam_num}.txt"
+
+
 def download_synthehicle_scene(
     hf_repo_url: str,
     split: str,
@@ -622,13 +631,16 @@ def download_synthehicle_scene(
                 scene_dir / cam_id / "out_rgb" / "video.mp4",
             ),
             (
-                f"seqinfos/{scene_name}/{cam_id}/seqinfo.ini",
+                f"seqinfos/{scene_name}/{scene_name}-{cam_id}/seqinfo.ini",
                 seqinfo_root / cam_id / "seqinfo.ini",
             ),
         ]
         if cam_num is not None:
             rel_targets.append(
-                (f"calibration/{scene_name}/camera_{cam_num}.txt", calib_dir / f"camera_{cam_num}.txt")
+                (
+                    _calibration_remote_path(scene_name, cam_num),
+                    calib_dir / f"camera_{cam_num}.txt",
+                )
             )
 
         for rel_path, dst_path in rel_targets:
