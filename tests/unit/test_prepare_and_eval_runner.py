@@ -876,6 +876,7 @@ def test_run_sct_eval_cmc_timing_cache_and_sequence_reset(
     assert "cmc_ms=0.0" in cli_out
     assert "sct_ms=" in cli_out
     assert "cmc_cache_hit=True" in cli_out
+    assert f"cmc_cache_key={res1['cmc_cache_key']}" in cli_out
 
     # Invalid tracker/CMC config must fail fast before touching detector warmup.
     bad_cmc_cfg = {
@@ -911,3 +912,46 @@ def test_run_sct_eval_cmc_timing_cache_and_sequence_reset(
         assert block["cmc_ms"] == 0.0
         assert block["sct_ms"] == pytest.approx(block["tracker_ms"])
 
+    _ = capsys.readouterr()
+    assert eval_main(["--config", str(nocmc_cfg_path), "--dataset-dir", str(prepared_dir)]) == 0
+    cli_out_nocmc = capsys.readouterr().out
+    assert "cmc_cache_key=None" in cli_out_nocmc
+
+    # Per-sequence cmc_cache_key stays tied to each sequence's detector key when warmup refreshes mid-run.
+    from edge.detectors.cached_detector import CachedDetector
+
+    split_cache_dir = tmp_path / "split_eval" / "cache"
+    split_cfg = {
+        **cmc_cfg,
+        "experiment_id": "E2_cmc_split_key",
+        "cache_dir": str(split_cache_dir),
+        "output_dir": str(tmp_path / "split_eval" / "tmp"),
+        "results_dir": str(tmp_path / "split_eval" / "results"),
+    }
+    split_cfg_path = tmp_path / "e2_cmc_split.yaml"
+    split_cfg_path.write_text(yaml.safe_dump(split_cfg, sort_keys=False), encoding="utf-8")
+
+    det_split = _UnhashedRefreshDetector()
+    pre_meta_split = det_split.cache_metadata()
+    pre_det_key_split = compute_cache_key(pre_meta_split)
+    pre_cmc_key_split = compute_cmc_cache_key(
+        SparseOpticalFlowCMC.from_config(cmc_params).meta_dict(pre_det_key_split)
+    )
+    CachedDetector(
+        cache_dir=split_cache_dir / "synth_cmc_val",
+        cache_key=pre_det_key_split,
+        expected_meta=pre_meta_split,
+    ).save_sequence(
+        "seq_a",
+        det_split.predict_batch([np.zeros((1, 1, 3), dtype=np.uint8)] * 6),
+        pre_meta_split,
+    )
+
+    res_split = run_sct_eval(split_cfg_path, detector=det_split, dataset_dir=prepared_dir)
+    post_det_key_split = compute_cache_key(det_split.cache_metadata())
+    post_cmc_key_split = compute_cmc_cache_key(
+        SparseOpticalFlowCMC.from_config(cmc_params).meta_dict(post_det_key_split)
+    )
+    assert pre_cmc_key_split != post_cmc_key_split
+    assert res_split["sequences"]["seq_a"]["cmc_cache_key"] == pre_cmc_key_split
+    assert res_split["sequences"]["seq_b"]["cmc_cache_key"] == post_cmc_key_split

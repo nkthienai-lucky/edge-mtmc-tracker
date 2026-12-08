@@ -1049,7 +1049,7 @@ def test_edge_worker_preserves_3arg_mock_tracker_and_forwards_frame_bgr_for_cmc(
         [FramePacket(cam_id="cam_01", frame_id=4, ts_ms=300, fps=15.0, image_bgr=f4)]
     )
 
-    assert received_frames == [f1, f2, f3, f4]
+    assert [id(f) for f in received_frames] == [id(f1), id(f2), id(f3), id(f4)]
     assert received_frames[0] is f1
     log_records = [json.loads(line) for line in log_buf.getvalue().strip().splitlines()]
     assert len(log_records) == 2

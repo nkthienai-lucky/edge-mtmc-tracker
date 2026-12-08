@@ -592,6 +592,10 @@ def test_fps_invariant_buffer_and_factory_validation() -> None:
     _, closed_15_exp = trk_15.update(_empty_det(), frame_id=32, ts_ms=32 * 66)
     assert len(closed_15_exp) == 1 and trk_15.alive_track_count == 0
 
+    # Extreme finite buffer_seconds * frame_rate product overflowing float -> ValueError (not OverflowError).
+    with pytest.raises(ValueError):
+        ImprovedSCTTracker(buffer_seconds=1e300, frame_rate=1e20)
+
     # 2. create_tracker() constructs VanillaByteTrackAdapter & ImprovedSCTTracker (+ aliases) cleanly.
     bt = create_tracker(None, fps=30.0)
     assert isinstance(bt, VanillaByteTrackAdapter)

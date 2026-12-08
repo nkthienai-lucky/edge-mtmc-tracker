@@ -301,8 +301,14 @@ class ImprovedSCTTracker(BaseTracker):
                     buffer_seconds, "buffer_seconds", min_value=0.0, min_inclusive=False
                 )
             )
+            buf_frames_raw = buf_sec * self._frame_rate
+            if not math.isfinite(buf_frames_raw):
+                raise ValueError(
+                    "buffer_seconds * frame_rate must be finite, got "
+                    f"{buf_sec!r} * {self._frame_rate!r}"
+                )
             self._buffer_seconds = buf_sec
-            self._lost_track_buffer = max(5, round(buf_sec * self._frame_rate))
+            self._lost_track_buffer = max(5, round(buf_frames_raw))
 
         self._cbiou_beta1 = _validate_float(
             cbiou_beta1, "cbiou_beta1", min_value=0.0, min_inclusive=True

@@ -69,8 +69,12 @@ def _validate_float(value: Any, name: str) -> float:
 
 
 def _is_valid_gate_frame(frame_bgr: Any) -> bool:
-    """Return True if ``frame_bgr`` is a non-empty 2D/3D array suitable for MOG2."""
-    if not isinstance(frame_bgr, np.ndarray) or frame_bgr.size == 0:
+    """Return True if ``frame_bgr`` is a non-empty uint8 2D/3D array suitable for MOG2."""
+    if (
+        not isinstance(frame_bgr, np.ndarray)
+        or frame_bgr.dtype != np.uint8
+        or frame_bgr.size == 0
+    ):
         return False
     if frame_bgr.ndim == 2:
         return frame_bgr.shape[0] > 0 and frame_bgr.shape[1] > 0

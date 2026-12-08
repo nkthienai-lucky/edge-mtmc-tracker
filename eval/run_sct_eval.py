@@ -468,10 +468,12 @@ def run_sct_eval(
                 cmc_cache=cmc_cache,
                 cmc_meta=cmc_meta,
             )
+            seq_cmc_cache_key: str | None = cmc_cache.cache_key
         else:
             warps = None
             seq_cmc_cache_hit = False
             seq_cmc_ms = 0.0
+            seq_cmc_cache_key = None
 
         seq_sct_ms, n_frames = _track_sequence(
             detections=detections,
@@ -491,6 +493,7 @@ def run_sct_eval(
             "num_frames": n_frames,
             "cache_hit": seq_cache_hit,
             "cmc_cache_hit": seq_cmc_cache_hit,
+            "cmc_cache_key": seq_cmc_cache_key,
             "detector_ms": seq_det_ms,
             "cmc_ms": seq_cmc_ms,
             "sct_ms": seq_sct_ms,
@@ -548,7 +551,7 @@ def run_sct_eval(
             cmc_ms=stats["cmc_ms"],
             sct_ms=stats["sct_ms"],
             cmc_cache_hit=stats["cmc_cache_hit"],
-            cmc_cache_key=cmc_cache_key,
+            cmc_cache_key=stats["cmc_cache_key"],
         )
         seq_metrics["num_frames"] = stats["num_frames"]
         seq_metrics["cache_hit"] = stats["cache_hit"]
@@ -629,7 +632,8 @@ def main(argv: list[str] | None = None) -> int:
         f"cmc_ms={combined['cmc_ms']:.1f} sct_ms={combined['sct_ms']:.1f} "
         f"trk_ms={combined['tracker_ms']:.1f} "
         f"det_cache_hit={result['cache_hit']} "
-        f"cmc_cache_hit={result['cmc_cache_hit']}) "
+        f"cmc_cache_hit={result['cmc_cache_hit']} "
+        f"cmc_cache_key={result['cmc_cache_key']}) "
         f"-> {result['result_path']}"
     )
     return 0

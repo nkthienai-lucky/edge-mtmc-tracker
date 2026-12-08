@@ -328,6 +328,27 @@ def test_cmc_handles_odd_dims_bad_frame_and_empty_pyrlk(
         assert np.allclose(out_aff_nan, identity)
         assert cmc.last_fallback_reason == "invalid_affine"
 
+    # 7b-2. estimateAffinePartial2D returning finite matrix with det <= 1e-6 -> "invalid_affine".
+    for bad_det_matrix in (
+        np.array([[1e-3, 0.0, 0.0], [0.0, 1e-3, 0.0]], dtype=np.float64),  # det == 1e-6
+        np.array([[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64),  # det == -1.0
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                cv2,
+                "estimateAffinePartial2D",
+                lambda *args, mat=bad_det_matrix, **kwargs: (
+                    mat.copy(),
+                    np.ones((20, 1), dtype=np.uint8),
+                ),
+            )
+            next_fid = 6 if bad_det_matrix[0, 0] > 0 else 7
+            next_ts = 165 if next_fid == 6 else 198
+            next_img = small_1 if next_fid == 6 else small_0
+            out_det = cmc.estimate(next_img, frame_id=next_fid, ts_ms=next_ts)
+            assert np.allclose(out_det, identity)
+            assert cmc.last_fallback_reason == "invalid_affine"
+
     # 7c. 2D (H, W) uint8 grayscale and 4-channel BGRA uint8 frames are accepted cleanly.
     cmc_gray = SparseOpticalFlowCMC(downscale=1)
     g0 = cv2.cvtColor(small_0, cv2.COLOR_BGR2GRAY)
@@ -736,6 +757,13 @@ def test_mod_gate_warmup_quiet_skip_safety_refresh_and_disabled(
     # Empty frame while enabled returns (True, 1.0) safely.
     assert gate.should_detect(np.zeros((0, 0, 3), dtype=np.uint8), live_track_count=0) == (True, 1.0)
 
+    # Non-uint8 frames (both W <= downscale_width and W > downscale_width) fail safe to (True, 1.0).
+    for bad_dtype in (np.float64, np.int32, np.float16, np.bool_):
+        for shape in ((240, 320, 3), (480, 640, 3)):
+            bad_frame = np.zeros(shape, dtype=bad_dtype)
+            assert gate.should_detect(bad_frame, live_track_count=0) == (True, 1.0)
+            assert gate.in_warmup is False
+
     # reset() restores warmup & counters.
     gate.reset()
     assert gate.in_warmup is True
@@ -747,7 +775,7 @@ def test_mod_gate_warmup_quiet_skip_safety_refresh_and_disabled(
 
 
 def test_cmc_and_mod_gate_lazy_import_cv2_and_isolation() -> None:
-    forbidden = {"eval", "ultralytics", "nats", "fastapi", "common"}
+    forbidden = {"eval", "ultralytics", "nats", "fastapi", "common", "supervision"}
     for rel_path in ("tracking/sct/cmc.py", "tracking/sct/mod_gate.py"):
         source = (_REPO_ROOT / rel_path).read_text(encoding="utf-8")
         tree = ast.parse(source)
