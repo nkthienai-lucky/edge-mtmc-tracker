@@ -53,6 +53,21 @@ class VanillaByteTrackAdapter(BaseTracker):
         self._track_meta: dict[tuple[int, int], _TrackMeta] = {}
         self._prev_alive_ids: dict[int, set[int]] = {cls_id: set() for cls_id in CANONICAL_ID_TO_NAME}
 
+    @property
+    def alive_track_count(self) -> int:
+        """Number of confirmed tracks currently alive (tracked + lost)."""
+        return len(self._track_meta)
+
+    @property
+    def pending_track_count(self) -> int:
+        """Number of unconfirmed tentative tracks awaiting confirmation."""
+        return sum(
+            1
+            for tracker in self._trackers.values()
+            for trk in getattr(tracker, "tracks", ())
+            if int(trk.tracker_id) < 0
+        )
+
     def _create_tracker(self) -> ByteTrackTracker:
         return ByteTrackTracker(
             lost_track_buffer=self._lost_track_buffer,
@@ -99,9 +114,12 @@ class VanillaByteTrackAdapter(BaseTracker):
         detections: Detection,
         frame_id: int,
         ts_ms: int,
+        *,
+        frame_bgr: np.ndarray | None = None,
+        warp_matrix: np.ndarray | None = None,
     ) -> tuple[list[TrackState], list[ClosedTrackEvent]]:
         """Update all per-class trackers in fixed-rate mode and emit closed tracks."""
-        del frame_id  # Fixed-rate ByteTrack mode uses sequential update calls.
+        del frame_id, frame_bgr, warp_matrix  # Fixed-rate ByteTrack mode uses sequential update calls.
         n_boxes = len(detections.xyxy)
         if len(detections.conf) != n_boxes or len(detections.cls_id) != n_boxes:
             raise ValueError(
