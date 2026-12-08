@@ -23,7 +23,7 @@ htmlcov/
 
 # Datasets, Videos & Calibration Caches
 data/
-datasets/
+/datasets/
 videos/
 samples/
 samples/*.mp4

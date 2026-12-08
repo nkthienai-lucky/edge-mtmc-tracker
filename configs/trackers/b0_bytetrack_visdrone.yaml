@@ -1,0 +1,27 @@
+experiment_id: B0_visdrone_val
+dataset_config: configs/datasets/visdrone_mot_val.yaml
+eval_scope: "6 mapped VisDrone classes, class-agnostic MOT, IoA>0.5 ignored_regions + distractor masked"
+
+detector:
+  model_path: models/yolo11s.pt
+  imgsz: 640
+  conf_floor: 0.10
+  iou: 0.70
+  max_det: 500
+  agnostic_nms: true
+  device: cuda:0
+  use_half: true
+  batch_size: 4
+
+tracker:
+  conf_low: 0.15
+  track_activation_threshold: 0.55
+  high_conf_det_threshold: 0.55
+  minimum_iou_threshold: 0.20
+  lost_track_buffer: 60
+  frame_rate: 30.0
+  minimum_consecutive_frames: 3
+
+cache_dir: eval/cache
+output_dir: eval/tmp
+results_dir: eval/results

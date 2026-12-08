@@ -1,0 +1,16 @@
+dataset_name: visdrone_mot_val
+split: val
+frame_rate: 30
+prepared_dir: data/prepared/visdrone_mot/val
+raw_archive_name: VisDrone2019-MOT-val.zip
+gdrive_id: ""
+hf_mirror_url: https://huggingface.co/datasets/vanthanh/VisDrone2019-MOT
+official_repo_url: https://github.com/VisDrone/VisDrone-Dataset
+sequences:
+  - uav0000086_00000_v
+  - uav0000117_02622_v
+  - uav0000137_00458_v
+  - uav0000182_00000_v
+  - uav0000268_05773_v
+  - uav0000305_00000_v
+  - uav0000339_00001_v
