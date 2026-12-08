@@ -1,0 +1,53 @@
+experiment_id: E2_cmc_visdrone_val
+dataset_config: configs/datasets/visdrone_mot_val.yaml
+eval_scope: "6 mapped VisDrone classes, class-agnostic MOT, IoA>0.5 ignored_regions + distractor masked"
+
+detector:
+  model_path: models/yolo11s.pt
+  imgsz: 640
+  conf_floor: 0.10
+  iou: 0.70
+  max_det: 500
+  agnostic_nms: true
+  device: cuda:0
+  use_half: true
+  batch_size: 4
+
+tracker:
+  type: improved
+  conf_low: 0.15
+  track_activation_threshold: 0.55
+  high_conf_det_threshold: 0.55
+  minimum_consecutive_frames: 3
+  buffer_seconds: 2.0
+  cbiou_beta1: 0.50
+  cbiou_beta2: 0.85
+  size_ratio_max: 2.5
+  stage1_iou_threshold: 0.20
+  stage2_iou_threshold: 0.15
+  stage3_iou_threshold: 0.20
+  tentative_iou_threshold: 0.20
+  use_nsa_kalman: true
+  nsa_alpha_min: 0.15
+  nsa_alpha_max: 4.0
+  coasting_velocity_damping: 0.5
+  use_cmc: true
+  cmc:
+    downscale: 2
+    max_corners: 100
+    quality_level: 0.01
+    min_distance: 10
+    block_size: 3
+    mask_margin_px: 8
+    mask_conf_threshold: 0.15
+    min_features: 10
+    min_inliers: 8
+    ransac_reproj_threshold: 3.0
+    min_scale: 0.85
+    max_scale: 1.15
+    max_translation_ratio: 0.15
+    max_gap_ms: 1000
+
+cache_dir: eval/cache
+output_dir: eval/tmp
+results_dir: eval/results

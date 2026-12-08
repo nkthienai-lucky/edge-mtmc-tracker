@@ -9,6 +9,7 @@ import json
 import math
 import subprocess
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,12 @@ from edge.ingest import ImageSequenceSource
 from eval.class_mapping import CLASS_MAP_VERSION
 from eval.trackeval_shim import import_trackeval
 from eval.visdrone_dataset import VisDroneMot2DBox
-from tracking.sct.bytetrack_adapter import VanillaByteTrackAdapter
+from tracking.sct.cmc import (
+    SparseOpticalFlowCMC,
+    SparseOpticalFlowCMCCache,
+    filter_cmc_mask_boxes,
+)
+from tracking.sct.factory import create_tracker
 from tracking.types import Detection
 
 _DEFAULT_TRACKER_CONFIG = Path("configs/trackers/b0_bytetrack_visdrone.yaml")
@@ -177,30 +183,151 @@ def _detect_sequence(
     return detections, timings, det_sec * 1000.0
 
 
+def _resolve_tracker_fps(trk_cfg: Any, fallback_fps: float) -> float:
+    """Resolve authoritative tracker fps from config ``frame_rate`` or sequence fallback."""
+    if not isinstance(trk_cfg, Mapping):
+        return float(fallback_fps)
+    raw_fr = trk_cfg.get("frame_rate")
+    if raw_fr is None:
+        return float(fallback_fps)
+    if isinstance(raw_fr, (bool, np.bool_)) or not isinstance(
+        raw_fr, (int, float, np.integer, np.floating)
+    ):
+        return float(fallback_fps)
+    fr_val = float(raw_fr)
+    if not math.isfinite(fr_val) or fr_val <= 0.0:
+        return float(fallback_fps)
+    return fr_val
+
+
+def _validate_tracker_config(
+    tracker_cfg: dict[str, Any],
+) -> tuple[bool, SparseOpticalFlowCMC | None]:
+    """Fail-fast validate tracker config and lazily build CMC estimator when enabled."""
+    raw_trk_cfg = tracker_cfg.get("tracker")
+    create_tracker(raw_trk_cfg, fps=_resolve_tracker_fps(raw_trk_cfg, 30.0))
+    use_cmc = bool(isinstance(raw_trk_cfg, Mapping) and raw_trk_cfg.get("use_cmc", False))
+    if not use_cmc:
+        return False, None
+    assert isinstance(raw_trk_cfg, Mapping)
+    return True, SparseOpticalFlowCMC.from_config(raw_trk_cfg.get("cmc"))
+
+
+def _compute_sequence_cmc_warps(
+    seq_dir: Path,
+    seq_name: str,
+    seq_length: int,
+    detections: list[Detection],
+    timings: list[tuple[int, int]],
+    cmc_estimator: SparseOpticalFlowCMC,
+) -> tuple[np.ndarray, float]:
+    """Compute per-frame (N, 2, 3) float32 CMC warps, timing strictly ``estimate()``."""
+    if len(detections) != seq_length or len(timings) != seq_length:
+        raise ValueError(
+            f"Detection/timing count ({len(detections)}/{len(timings)}) does not match "
+            f"seqLength ({seq_length}) for sequence {seq_name!r}"
+        )
+
+    cmc_estimator.reset()
+    warps_list: list[np.ndarray] = []
+    cmc_sec = 0.0
+    min_mask_conf = cmc_estimator.config.mask_conf_threshold
+
+    with ImageSequenceSource(seq_dir=seq_dir, cam_id=seq_name) as source:
+        while (pkt := source.read()) is not None:
+            idx = len(warps_list)
+            if idx >= seq_length:
+                raise ValueError(
+                    f"Sequence {seq_name!r} frame count exceeds seqLength {seq_length}"
+                )
+            if pkt.frame_id != timings[idx][0]:
+                raise ValueError(
+                    f"Frame alignment mismatch in {seq_name!r}: expected frame_id "
+                    f"{timings[idx][0]}, got {pkt.frame_id}"
+                )
+            mask_boxes = filter_cmc_mask_boxes(detections[idx], min_conf=min_mask_conf)
+            t0 = time.perf_counter()
+            warp = cmc_estimator.estimate(
+                pkt.image_bgr,
+                mask_boxes,
+                frame_id=pkt.frame_id,
+                ts_ms=pkt.ts_ms,
+            )
+            cmc_sec += time.perf_counter() - t0
+            warps_list.append(warp)
+
+    if len(warps_list) != len(detections) or len(warps_list) != seq_length:
+        raise ValueError(
+            f"CMC warp count ({len(warps_list)}) does not match detections "
+            f"({len(detections)}) / seqLength ({seq_length}) for {seq_name!r}"
+        )
+
+    warps = np.asarray(np.stack(warps_list, axis=0), dtype=np.float32)
+    return warps, cmc_sec * 1000.0
+
+
+def _resolve_sequence_cmc(
+    seq_dir: Path,
+    seq: str,
+    seq_length: int,
+    detections: list[Detection],
+    timings: list[tuple[int, int]],
+    cmc_estimator: SparseOpticalFlowCMC,
+    cmc_cache: SparseOpticalFlowCMCCache,
+    cmc_meta: dict[str, Any],
+) -> tuple[np.ndarray, bool, float]:
+    """Load cached CMC warps on valid hit or compute & save on miss/length-mismatch."""
+    if cmc_cache.exists(seq):
+        try:
+            warps = cmc_cache.load_sequence(seq, expected_seq_length=seq_length)
+            return warps, True, 0.0
+        except ValueError as exc:
+            if "Cached CMC length" not in str(exc):
+                raise
+
+    warps, seq_cmc_ms = _compute_sequence_cmc_warps(
+        seq_dir=seq_dir,
+        seq_name=seq,
+        seq_length=seq_length,
+        detections=detections,
+        timings=timings,
+        cmc_estimator=cmc_estimator,
+    )
+    cmc_cache.save_sequence(seq, warps, cmc_meta)
+    return warps, False, seq_cmc_ms
+
+
 def _track_sequence(
     detections: list[Detection],
     timings: list[tuple[int, int]],
     tracker_cfg: dict[str, Any],
     out_txt_path: Path,
     default_fps: float = 30.0,
+    warps: np.ndarray | None = None,
 ) -> tuple[float, int]:
-    """Run VanillaByteTrackAdapter over sequence detections and write MOTChallenge output."""
-    trk_params = dict(tracker_cfg.get("tracker", {}))
-    tracker = VanillaByteTrackAdapter(
-        conf_low=float(trk_params.get("conf_low", 0.15)),
-        track_activation_threshold=float(trk_params.get("track_activation_threshold", 0.55)),
-        high_conf_det_threshold=float(trk_params.get("high_conf_det_threshold", 0.55)),
-        minimum_iou_threshold=float(trk_params.get("minimum_iou_threshold", 0.20)),
-        lost_track_buffer=int(trk_params.get("lost_track_buffer", 60)),
-        frame_rate=float(trk_params.get("frame_rate", default_fps)),
-        minimum_consecutive_frames=int(trk_params.get("minimum_consecutive_frames", 3)),
-    )
+    """Run configured SCT tracker over sequence detections and write MOTChallenge output."""
+    raw_trk = tracker_cfg.get("tracker")
+    trk_params = dict(raw_trk) if isinstance(raw_trk, Mapping) else raw_trk
+    tracker = create_tracker(trk_params, fps=_resolve_tracker_fps(trk_params, default_fps))
+
+    if warps is not None and len(warps) != len(detections):
+        raise ValueError(
+            f"CMC warp count ({len(warps)}) does not match detections ({len(detections)})"
+        )
 
     lines: list[str] = []
     trk_sec = 0.0
-    for det, (frame_id, ts_ms) in zip(detections, timings, strict=True):
+    for idx, (det, (frame_id, ts_ms)) in enumerate(zip(detections, timings, strict=True)):
         t0 = time.perf_counter()
-        active_tracks, _ = tracker.update(det, frame_id=frame_id, ts_ms=ts_ms)
+        if warps is not None:
+            active_tracks, _ = tracker.update(
+                det,
+                frame_id=frame_id,
+                ts_ms=ts_ms,
+                warp_matrix=warps[idx],
+            )
+        else:
+            active_tracks, _ = tracker.update(det, frame_id=frame_id, ts_ms=ts_ms)
         trk_sec += time.perf_counter() - t0
         for tr in active_tracks:
             x, y, w, h = tr.bbox_xywh
@@ -218,9 +345,16 @@ def _extract_metric_block(
     num_frames: int,
     detector_ms: float,
     tracker_ms: float,
+    *,
+    cmc_ms: float = 0.0,
+    sct_ms: float | None = None,
+    cmc_cache_hit: bool = False,
+    cmc_cache_key: str | None = None,
 ) -> dict[str, Any]:
-    total_sec = max((detector_ms + tracker_ms) / 1000.0, 1e-9)
-    tracker_sec = max(tracker_ms / 1000.0, 1e-9)
+    resolved_sct_ms = float(tracker_ms - cmc_ms) if sct_ms is None else float(sct_ms)
+    resolved_tracker_ms = float(cmc_ms) + resolved_sct_ms
+    total_sec = max((detector_ms + resolved_tracker_ms) / 1000.0, 1e-9)
+    tracker_sec = max(resolved_tracker_ms / 1000.0, 1e-9)
     return {
         "HOTA": float(np.mean(raw_block["HOTA"]["HOTA"])),
         "DetA": float(np.mean(raw_block["HOTA"]["DetA"])),
@@ -232,7 +366,11 @@ def _extract_metric_block(
         "effective_fps": float(num_frames / total_sec),
         "tracker_fps": float(num_frames / tracker_sec),
         "detector_ms": float(detector_ms),
-        "tracker_ms": float(tracker_ms),
+        "cmc_ms": float(cmc_ms),
+        "sct_ms": resolved_sct_ms,
+        "tracker_ms": resolved_tracker_ms,
+        "cmc_cache_hit": bool(cmc_cache_hit),
+        "cmc_cache_key": cmc_cache_key,
     }
 
 
@@ -241,9 +379,10 @@ def run_sct_eval(
     detector: BaseDetector | None = None,
     dataset_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Run single-camera detection + ByteTrack evaluation with caching and TrackEval."""
+    """Run single-camera detection + configured SCT evaluation with caching and TrackEval."""
     cfg_path = Path(config_path)
     tracker_cfg: dict[str, Any] = dict(yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {})
+    use_cmc, cmc_estimator = _validate_tracker_config(tracker_cfg)
     dataset_path, dataset_cfg, seqs = _resolve_dataset_and_sequences(tracker_cfg, dataset_dir)
 
     experiment_id = str(tracker_cfg.get("experiment_id", "B0_visdrone_val"))
@@ -260,6 +399,10 @@ def run_sct_eval(
         expected_meta=cache_meta,
     )
 
+    cmc_cache: SparseOpticalFlowCMCCache | None = None
+    cmc_meta: dict[str, Any] | None = None
+    cmc_cache_det_key: str | None = None
+
     output_dir = Path(tracker_cfg.get("output_dir", "eval/tmp"))
     results_dir = Path(tracker_cfg.get("results_dir", "eval/results"))
     tracker_out_dir = output_dir / tracker_name
@@ -268,6 +411,8 @@ def run_sct_eval(
     seq_stats: dict[str, dict[str, Any]] = {}
     total_frames = 0
     total_det_ms = 0.0
+    total_cmc_ms = 0.0
+    total_sct_ms = 0.0
     total_trk_ms = 0.0
 
     for seq in seqs:
@@ -306,20 +451,49 @@ def run_sct_eval(
             )
             cached_detector.save_sequence(seq, detections, cache_meta)
 
-        seq_trk_ms, n_frames = _track_sequence(
+        if use_cmc:
+            assert cmc_estimator is not None
+            if cmc_cache is None or cmc_cache_det_key != cache_key:
+                cmc_meta = cmc_estimator.meta_dict(cache_key)
+                cmc_cache = SparseOpticalFlowCMCCache(cache_root, expected_meta=cmc_meta)
+                cmc_cache_det_key = cache_key
+            assert cmc_meta is not None
+            warps, seq_cmc_cache_hit, seq_cmc_ms = _resolve_sequence_cmc(
+                seq_dir=seq_dir,
+                seq=seq,
+                seq_length=seq_length,
+                detections=detections,
+                timings=timings,
+                cmc_estimator=cmc_estimator,
+                cmc_cache=cmc_cache,
+                cmc_meta=cmc_meta,
+            )
+        else:
+            warps = None
+            seq_cmc_cache_hit = False
+            seq_cmc_ms = 0.0
+
+        seq_sct_ms, n_frames = _track_sequence(
             detections=detections,
             timings=timings,
             tracker_cfg=tracker_cfg,
             out_txt_path=tracker_out_dir / f"{seq}.txt",
             default_fps=seq_fps,
+            warps=warps,
         )
+        seq_trk_ms = seq_cmc_ms + seq_sct_ms
         total_frames += n_frames
         total_det_ms += seq_det_ms
+        total_cmc_ms += seq_cmc_ms
+        total_sct_ms += seq_sct_ms
         total_trk_ms += seq_trk_ms
         seq_stats[seq] = {
             "num_frames": n_frames,
             "cache_hit": seq_cache_hit,
+            "cmc_cache_hit": seq_cmc_cache_hit,
             "detector_ms": seq_det_ms,
+            "cmc_ms": seq_cmc_ms,
+            "sct_ms": seq_sct_ms,
             "tracker_ms": seq_trk_ms,
         }
 
@@ -359,6 +533,9 @@ def run_sct_eval(
     if status != "Success":
         raise RuntimeError(f"TrackEval evaluation failed for {tracker_name}: {status}")
 
+    cmc_cache_key = cmc_cache.cache_key if cmc_cache is not None else None
+    overall_cmc_cache_hit = bool(use_cmc and all(seq_stats[s]["cmc_cache_hit"] for s in seqs))
+
     tracker_res = output_res["VisDroneMot2DBox"][tracker_name]
     sequences_summary: dict[str, dict[str, Any]] = {}
     for seq in seqs:
@@ -368,6 +545,10 @@ def run_sct_eval(
             num_frames=stats["num_frames"],
             detector_ms=stats["detector_ms"],
             tracker_ms=stats["tracker_ms"],
+            cmc_ms=stats["cmc_ms"],
+            sct_ms=stats["sct_ms"],
+            cmc_cache_hit=stats["cmc_cache_hit"],
+            cmc_cache_key=cmc_cache_key,
         )
         seq_metrics["num_frames"] = stats["num_frames"]
         seq_metrics["cache_hit"] = stats["cache_hit"]
@@ -378,6 +559,10 @@ def run_sct_eval(
         num_frames=total_frames,
         detector_ms=total_det_ms,
         tracker_ms=total_trk_ms,
+        cmc_ms=total_cmc_ms,
+        sct_ms=total_sct_ms,
+        cmc_cache_hit=overall_cmc_cache_hit,
+        cmc_cache_key=cmc_cache_key,
     )
 
     now = datetime.now(UTC)
@@ -392,9 +577,15 @@ def run_sct_eval(
         "eval_scope": eval_scope,
         "cache_hit": all(seq_stats[s]["cache_hit"] for s in seqs),
         "cache_key": cache_key,
+        "cmc_cache_hit": overall_cmc_cache_hit,
+        "cmc_cache_key": cmc_cache_key,
         "total_frames": total_frames,
         "detector_ms": total_det_ms,
+        "cmc_ms": total_cmc_ms,
+        "sct_ms": total_sct_ms,
         "tracker_ms": total_trk_ms,
+        "tracker_fps": combined_summary["tracker_fps"],
+        "effective_fps": combined_summary["effective_fps"],
         "sequences": sequences_summary,
         "COMBINED_SEQ": combined_summary,
     }
@@ -411,7 +602,7 @@ def run_sct_eval(
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for running single-camera tracking evaluation."""
-    parser = argparse.ArgumentParser(description="Run B0/SCT evaluation with TrackEval.")
+    parser = argparse.ArgumentParser(description="Run SCT evaluation with TrackEval.")
     parser.add_argument(
         "--config",
         type=Path,
@@ -433,6 +624,12 @@ def main(argv: list[str] | None = None) -> int:
         f"HOTA={combined['HOTA']:.4f} IDF1={combined['IDF1']:.4f} "
         f"MOTA={combined['MOTA']:.4f} IDSW={combined['IDSW']} "
         f"Frag={combined['Frag']} FPS={combined['effective_fps']:.2f} "
+        f"tracker_FPS={combined['tracker_fps']:.2f} "
+        f"(det_ms={combined['detector_ms']:.1f} "
+        f"cmc_ms={combined['cmc_ms']:.1f} sct_ms={combined['sct_ms']:.1f} "
+        f"trk_ms={combined['tracker_ms']:.1f} "
+        f"det_cache_hit={result['cache_hit']} "
+        f"cmc_cache_hit={result['cmc_cache_hit']}) "
         f"-> {result['result_path']}"
     )
     return 0
