@@ -294,6 +294,7 @@ class QdrantVectorGallery(VectorGallery):
         logger: StructuredLogger | None = None,
         client: Any | None = None,
         auto_connect: bool = False,
+        upsert_wait: bool = False,
     ) -> None:
         self._url = url
         self._host = host
@@ -303,6 +304,7 @@ class QdrantVectorGallery(VectorGallery):
         self._timeout = _validate_positive_float(timeout, "timeout")
         self._logger = logger
         self._client = client
+        self._upsert_wait = bool(upsert_wait)
         self._shadow = InMemoryVectorGallery(embedding_dim=self.embedding_dim)
         self._pending_deletes: set[str] = set()
         self._pending_clear: bool = False
@@ -419,7 +421,7 @@ class QdrantVectorGallery(VectorGallery):
                 self._client.upsert(
                     collection_name=self._collection_name,
                     points=[point],
-                    wait=True,
+                    wait=self._upsert_wait,
                 )
             except Exception as exc:  # noqa: BLE001
                 self._is_healthy = False
