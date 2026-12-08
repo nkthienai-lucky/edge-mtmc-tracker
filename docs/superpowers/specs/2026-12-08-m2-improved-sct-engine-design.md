@@ -1,7 +1,7 @@
 # Design Spec — Milestone M2: Improved Single-Camera Tracking Engine (`E1`–`E2+CMC` & `MOD Gate`)
 
-- **Ngày lập:** `2026-12-08` *(Đã qua Round-1 & Round-2 Adversarial Audit — 0 Critical, 0 Major, 0 Minor)*
-- **Trạng thái:** `Ready for User Approval (Passed Round-2 Adversarial Audit — 0 Critical, 0 Major)`
+- **Ngày lập:** `2026-12-08` *(Đã qua Round-1, Round-2 & Round-3 Adversarial Audit — 0 Critical, 0 Major, 0 Minor)*
+- **Trạng thái:** `Approved & Audited (Passed Round-3 Final Skeptical Audit — 0 Critical, 0 Major, 0 Minor)`
 - **Phạm vi:** Milestone `M2` (Tuần 3–4 theo [08 — Evaluation, Testing & Roadmap](../../08-EVALUATION-TESTING-AND-ROADMAP.md))
 - **Tài liệu nền tảng:** [01 — PRD & Scope](../../01-PRD-AND-SCOPE.md) · [02 — Architecture](../../02-ARCHITECTURE.md) · [04 — Tracking Algorithms](../../04-TRACKING-ALGORITHMS-AND-IMPROVEMENTS.md) · [06 — Data Contracts & API](../../06-DATA-CONTRACTS-AND-API-SPEC.md) · [08 — Evaluation & Roadmap](../../08-EVALUATION-TESTING-AND-ROADMAP.md) · [09 — Error Conventions](../../09-ERROR-CONVENTIONS-LOGGING-AND-RUNBOOKS.md) · [ADR-002](../../adr/ADR-002-tracker-core-cbiou-nsa-kalman.md) · [M1 Design Spec](./2026-12-08-m1-walking-skeleton-and-b0-design.md)
 
@@ -95,7 +95,7 @@ class BaseTracker(ABC):
 ```
 
 - **Tương thích ngược M1:**
-  - `VanillaByteTrackAdapter` giữ nguyên 3 tham số vị trí, chấp nhận và bỏ qua `*, frame_bgr=None, warp_matrix=None`, đồng thời cài đặt `alive_track_count` trả về số track còn sống (`len(self._track_meta)`).
+  - `VanillaByteTrackAdapter` giữ nguyên 3 tham số vị trí, chấp nhận và bỏ qua `*, frame_bgr=None, warp_matrix=None`, cài đặt `alive_track_count` (`len(self._track_meta)`) và `pending_track_count` (`sum(1 for t in self._trackers.values() for trk in t.tracks if trk.tracker_id < 0)`).
   - Các caller (`EdgeWorker._process_batch_sync()` và `eval/run_sct_eval.py`) chỉ truyền `frame_bgr=pkt.image_bgr` khi `getattr(tracker, "requires_frame_bgr", False)` là `True`, và chỉ truyền `warp_matrix=warp` khi `warp is not None`. Mọi `BaseTracker` 3-arg trong test M1 (`ThreadRecordingTracker`, `CancelFlushTracker`) tiếp tục hoạt động mà không vỡ `TypeError`.
 - **Thứ tự phân giải ma trận CMC trong `ImprovedSCTTracker`:**
   1. Nếu `warp_matrix is not None`: kiểm tra shape `(2, 3)`, `np.isfinite`, và `det(warp_matrix[:, :2]) > 1e-6` (`raise ValueError` nếu sai shape, không hữu hạn, suy biến hoặc phản xạ); dùng trực tiếp bất kể `frame_bgr` có mặt hay không.
@@ -201,27 +201,28 @@ Trong `update(z, conf)`:
 ### 3.4. Camera Motion Compensation (`tracking/sct/cmc.py`)
 
 #### Thiết kế `SparseOpticalFlowCMC`
+- **Khởi tạo & Kiểm tra biên (`__init__`, `from_config`):**
+  - Mọi tham số đều được validate hữu hạn và đúng miền: `downscale >= 1` (`int`), `max_corners >= 2`, `0.0 < quality_level < 1.0`, `min_distance >= 0.0`, `block_size >= 1`, `mask_margin_px >= 0`, `0.0 <= mask_conf_threshold <= 1.0`, `min_features >= 2`, `min_inliers >= 2`, `ransac_reproj_threshold > 0.0`, `0.0 < min_scale <= max_scale`, `max_translation_ratio > 0.0`, `max_gap_ms >= 0`. Cung cấp `SparseOpticalFlowCMC.from_config(cmc_cfg)` dùng chung giữa `ImprovedSCTTracker` và `eval/run_sct_eval.py`.
 - **Phương thức public:**
   - `estimate(frame_bgr: np.ndarray, dets_xyxy: np.ndarray | None = None, *, frame_id: int | None = None, ts_ms: int | None = None) -> np.ndarray` (luôn trả về `np.ndarray` shape `(2, 3)` `float32`).
   - `reset() -> None`: xóa `prev_gray`, `prev_bg_mask`, `prev_shape`, `prev_frame_id`, `prev_ts_ms`, `last_fallback_reason`.
   - Property `last_fallback_reason: str | None`: `None` khi ước lượng thành công hoặc frame khởi tạo đầu tiên; gán chuỗi lý do (`"empty_frame"`, `"resolution_changed"`, `"non_monotonic_frame"`, `"timestamp_gap"`, `"insufficient_features"`, `"insufficient_inliers"`, `"invalid_affine"`) khi fallback về $I_{2\times 3}$, được chuyển tiếp qua `ImprovedSCTTracker.last_cmc_fallback_reason` để `EdgeWorker` log `CV_TRACK_003` rate-limited mà không kéo `common/` vào `tracking/`.
 
 - **Thuật toán chính xác cho mỗi frame $(I_t, \text{dets}_t)$:**
-  1. Kiểm tra `frame_bgr` hợp lệ (`ndim in (2, 3)`, `H > 0, W > 0`); chuyển sang grayscale $I_t^{\text{gray}}$, tính kích thước scale `new_w = max(1, W // downscale)`, `new_h = max(1, H // downscale)` (với `downscale >= 1`, xử lý chuẩn kích thước lẻ `1904×1071` của `VisDrone`), resize nếu `downscale > 1` để thu được `curr_small`.
-  2. Xây dựng `curr_bg_mask` kích thước `(new_h, new_w)` (`uint8`, giá trị `255`), bỏ qua các box suy biến `x2 <= x1` hoặc `y2 <= y1`, vẽ `0` vào các box hợp lệ trong `dets_xyxy` đã quy đổi theo tỷ lệ `(new_w / W, new_h / H)` cộng lề `margin_small = max(0, round(mask_margin_px / downscale))` (mặc định `mask_margin_px = 8` ở hệ ảnh gốc).
+  1. Kiểm tra `frame_bgr` hợp lệ (`isinstance(frame_bgr, np.ndarray)`, `dtype == np.uint8`, `ndim == 2` hoặc `(ndim == 3 and shape[2] in (3, 4))`, `H > 0, W > 0` — sai định dạng/kênh/dtype trả về `I_{2x3}` kèm `last_fallback_reason = "empty_frame"` không crash `cv2.error`); chuyển sang grayscale $I_t^{\text{gray}}$, tính kích thước scale `new_w = max(1, W // downscale)`, `new_h = max(1, H // downscale)`, resize nếu `downscale > 1` để thu được `curr_small`.
+  2. Xây dựng `curr_bg_mask` kích thước `(new_h, new_w)` (`uint8`, giá trị `255`): với mỗi box trong `dets_xyxy`, kiểm tra hữu hạn (`np.isfinite`), bỏ qua box suy biến `x2 <= x1` hoặc `y2 <= y1`, quy đổi theo `(new_w / W, new_h / H)`, cộng lề `margin_small = max(0, round(mask_margin_px / downscale))` rồi **kẹp chặt `[0, new_w] × [0, new_h]`** trước khi gán `0` (tránh wrap-around âm trong NumPy slicing).
   3. **Kiểm tra điều kiện reset trước Optical Flow:**
-     - Nếu `prev_gray is None` *(frame đầu tiên)*, hoặc `prev_shape != (H, W)` / `curr_small.shape != prev_gray.shape` *(`"resolution_changed"`, bắt cả thay đổi `1 px` như `1904→1905` khi `downscale >= 2`)*, hoặc `frame_id is not None and prev_frame_id is not None and frame_id <= prev_frame_id` *(`"non_monotonic_frame"`)*, hoặc `ts_ms is not None and prev_ts_ms is not None and (ts_ms < prev_ts_ms or (ts_ms - prev_ts_ms) > max_gap_ms)` *(`"timestamp_gap"`, mặc định `max_gap_ms = 1000`, bảo vệ pha reconnect RTSP hoặc lùi clock)*: cập nhật `prev_gray = curr_small`, `prev_bg_mask = curr_bg_mask`, `prev_shape = (H, W)`, `prev_frame_id`, `prev_ts_ms` và trả về $I_{2\times 3}$.
+     - Nếu `prev_gray is None` *(frame đầu tiên)*, hoặc `prev_shape != (H, W)` / `curr_small.shape != prev_gray.shape` *(`"resolution_changed"`, bắt cả thay đổi `1 px` như `1904→1905`)*, hoặc `frame_id is not None and prev_frame_id is not None and frame_id <= prev_frame_id` *(`"non_monotonic_frame"`)*, hoặc `ts_ms is not None and prev_ts_ms is not None and (ts_ms < prev_ts_ms or (ts_ms - prev_ts_ms) > max_gap_ms)` *(`"timestamp_gap"`, mặc định `max_gap_ms = 1000`)*: cập nhật `prev_gray = curr_small`, `prev_bg_mask = curr_bg_mask`, `prev_shape = (H, W)`, `prev_frame_id`, `prev_ts_ms` và trả về $I_{2\times 3}$.
   4. **Trích xuất góc trên `prev_gray` với **`mask=prev_bg_mask`** (đồng bộ không-thời gian $t-1$!):**
-     `pts_prev = cv2.goodFeaturesToTrack(prev_gray, maxCorners=max_corners, qualityLevel=quality_level, minDistance=min_distance, blockSize=block_size, mask=prev_bg_mask)` (`100, 0.01, 10, 3`). Nếu `pts_prev is None` hoặc `len(pts_prev) < min_features` (`10`): cập nhật `prev_*` sang frame $t$ và trả về $I_{2\times 3}$.
+     `pts_prev = cv2.goodFeaturesToTrack(prev_gray, maxCorners=max_corners, qualityLevel=quality_level, minDistance=min_distance, blockSize=block_size, mask=prev_bg_mask)` (`100, 0.01, 10, 3`). Nếu `pts_prev is None` hoặc `len(pts_prev) < self._min_features`: cập nhật `prev_*` sang frame $t$ và trả về $I_{2\times 3}$ (`"insufficient_features"`).
   5. **Theo dõi Lucas-Kanade & Lọc điểm đích trên `curr_bg_mask`:**
      `pts_curr, status, _ = cv2.calcOpticalFlowPyrLK(prev_gray, curr_small, pts_prev, None)`
-     Giữ các cặp `(p0, p1)` có `status == 1`, tọa độ hữu hạn, `0 <= round(p1.x) < new_w`, `0 <= round(p1.y) < new_h`, và `curr_bg_mask[round(p1.y), round(p1.x)] > 0`. Nếu số cặp `< min_inliers` (`8`): cập nhật `prev_*` và trả về $I_{2\times 3}$.
-  6. **RANSAC 4-DoF & Quy đổi chính xác sang hệ pixel gốc:**
-     `M_small, inliers = cv2.estimateAffinePartial2D(valid_prev, valid_curr, method=cv2.RANSAC, ransacReprojThreshold=ransac_reproj_threshold)` (`3.0`).
-     Nếu `M_small is None` hoặc `inliers is None` hoặc `np.count_nonzero(inliers) < min_inliers` hoặc `not np.isfinite(M_small).all()`: cập nhật `prev_*` và trả về $I_{2\times 3}$.
-     Quy đổi về hệ pixel gốc $(W, H)$ bằng hệ số tỉ lệ thực `sx = W / new_w`, `sy = H / new_h`:
-     - Với $(x', y')_{\text{orig}} = (s_x x'_{\text{small}}, s_y y'_{\text{small}})$ và `estimateAffinePartial2D` tuyến tính tỉ lệ đẳng hướng ($A$ chia chung góc quay $\theta$ và scale $s$): chuyển đổi ma trận sang hệ gốc qua $S_{\text{up}} = \text{diag}(s_x, s_y)$: $A_{\text{orig}} = S_{\text{up}} A_{\text{small}} S_{\text{up}}^{-1}$, $\mathbf{t}_{\text{orig}} = S_{\text{up}} \mathbf{t}_{\text{small}}$ (chặt chẽ ngay cả khi `W` chẵn còn `H` lẻ như `1904×1071`!).
-  7. **Sanity Gate:** Tính `det_A = det(A_orig)`. Từ chối nếu `det_A <= 1e-6` *(chặn ma trận suy biến hoặc phản xạ)*, `s = sqrt(det_A) not in [min_scale, max_scale]` (`[0.85, 1.15]`), hoặc `hypot(tx, ty) > max_translation_ratio * max(W, H)` (`0.15`). Cuối cùng **luôn cập nhật `prev_*` sang frame $t$** trước khi return.
+     Kiểm tra `if pts_curr is None or status is None:` → cập nhật `prev_*` và trả về $I_{2\times 3}$ (`"insufficient_inliers"`). Giữ các cặp `(p0, p1)` có `status == 1`, **`np.isfinite(p1).all()` trước khi `round()`**, `0 <= round(p1.x) < new_w`, `0 <= round(p1.y) < new_h`, và `curr_bg_mask[round(p1.y), round(p1.x)] > 0`. Nếu số cặp `< max(2, self._min_inliers)`: cập nhật `prev_*` và trả về $I_{2\times 3}$ (`"insufficient_inliers"`).
+  6. **Scale điểm về hệ gốc & RANSAC 4-DoF (không méo shear trên ảnh lẻ `1904×1071`):**
+     Quy đổi `valid_prev_orig = valid_prev * [sx, sy]`, `valid_curr_orig = valid_curr * [sx, sy]` với `sx = W / new_w`, `sy = H / new_h` **trước** khi gọi RANSAC, rồi chạy:
+     `M_orig, inliers = cv2.estimateAffinePartial2D(valid_prev_orig, valid_curr_orig, method=cv2.RANSAC, ransacReprojThreshold=ransac_reproj_threshold * 0.5 * (sx + sy))`.
+     Nhờ khớp trực tiếp trong hệ pixel gốc, $A_{\text{orig}}$ luôn là similarity 4-DoF đẳng hướng thuần (không sinh méo shear khi `sx != sy`). Nếu `M_orig is None` hoặc `inliers is None` hoặc `np.count_nonzero(inliers) < max(2, self._min_inliers)` hoặc `not np.isfinite(M_orig).all()`: cập nhật `prev_*` và trả về $I_{2\times 3}$ (`"insufficient_inliers"` / `"invalid_affine"`).
+  7. **Sanity Gate:** Tính `det_A = det(A_orig)`. Từ chối (`"invalid_affine"`) nếu `det_A <= 1e-6`, `s = sqrt(det_A) not in [min_scale, max_scale]` (`[0.85, 1.15]`), hoặc `hypot(tx, ty) > max_translation_ratio * max(W, H)` (`0.15`). Cuối cùng **luôn cập nhật `prev_*` sang frame $t$** trước khi return.
 
 #### Biến đổi Kalman State & Covariance (`warp_kalman_state(mean, cov, M_t)`)
 Với $M_t = [A \mid \mathbf{t}]$ ($\det(A) > 10^{-6}$), $s = \sqrt{\det(A)}$:
@@ -232,21 +233,22 @@ $$\mathbf{x}' = G \mathbf{x} + \mathbf{b}, \quad P' = \frac{1}{2}\big(G P G^T + 
 Sau warp, kẹp nhất quán nếu $w' \le 1.0$ (`w' = 1.0`, triệt $\dot{w}' < 0$) và tương tự cho $h'$. Nếu $\|M_t - I_{2\times 3}\|_\infty < 10^{-7}$, bỏ qua bước nhân ma trận.
 
 #### `SparseOpticalFlowCMCCache` & Giao thức Eval (`eval/run_sct_eval.py`)
-- Đường dẫn cache: `eval/cache/<dataset_name>/cmc_<cmc_cache_key>/<seq>.npz` (`allow_pickle=False`).
+- Đường dẫn cache: `<cache_root>/cmc_<cmc_cache_key>/<seq>.npz` (`allow_pickle=False`), với `cache_root = Path(tracker_cfg.get("cache_dir", "eval/cache")) / dataset_name`.
 - `meta_json` & `cmc_cache_key` băm SHA-256 trên **tất cả** trường: `cmc_version: 1`, `detector_cache_key`, `downscale`, `max_corners`, `quality_level`, `min_distance`, `block_size`, `mask_margin_px`, `mask_conf_threshold`, `min_features`, `min_inliers`, `ransac_reproj_threshold`, `min_scale`, `max_scale`, `max_translation_ratio`, `max_gap_ms`.
 - Khi `load_sequence(seq)`: bắt buộc kiểm tra `stored_meta == expected_meta`, `warps.ndim == 3`, `warps.shape == (seq_length, 2, 3)`, `warps.dtype == np.float32`, `np.isfinite(warps).all()`; sai khác xem như cache miss hoặc raise `ValueError`.
 - Trong `eval/run_sct_eval.py`:
-  - Khởi tạo (hoặc làm mới) `SparseOpticalFlowCMCCache` **sau** mọi lần cập nhật `cache_key` hậu-`warmup()` khi `weights_sha256_prefix == "unhashed"`, đảm bảo `detector_cache_key` luôn là hash thật.
-  - Khi `use_cmc=True`: giữa mỗi sequence bắt buộc gọi `cmc.reset()` để frame 1 của sequence kế tiếp không kích hoạt `"non_monotonic_frame"` giả. Nếu CMC cache hit (và khớp `seq_length`) thì lấy `warps` và đặt `seq_cmc_ms = 0.0`, `seq_cmc_cache_hit = True`; nếu miss thì mở `ImageSequenceSource`, gọi `cmc.estimate(pkt.image_bgr, filter_cmc_mask_boxes(det, min_conf=cmc.mask_conf_threshold), frame_id=pkt.frame_id, ts_ms=pkt.ts_ms)`, **chỉ cộng `time.perf_counter()` quanh `cmc.estimate(...)` vào `seq_cmc_ms`** (không tính thời gian giải mã JPEG từ ổ đĩa), rồi `save_sequence()`.
+  - Khởi tạo (hoặc làm mới) `SparseOpticalFlowCMCCache` dưới `cache_root` **sau** mọi lần cập nhật `cache_key` hậu-`warmup()` khi `weights_sha256_prefix == "unhashed"`, đảm bảo `detector_cache_key` luôn là hash thật.
+  - Khi `use_cmc=True`: giữa mỗi sequence bắt buộc gọi `cmc.reset()` để frame 1 của sequence kế tiếp không kích hoạt `"non_monotonic_frame"` giả. Nếu CMC cache hit (và khớp `seq_length`) thì lấy `warps` và đặt `seq_cmc_ms = 0.0`, `seq_cmc_cache_hit = True`; nếu miss thì mở `ImageSequenceSource`, gọi `cmc.estimate(pkt.image_bgr, filter_cmc_mask_boxes(det, min_conf=cmc.mask_conf_threshold), frame_id=pkt.frame_id, ts_ms=pkt.ts_ms)`, **chỉ cộng `time.perf_counter()` quanh `cmc.estimate(...)` vào `seq_cmc_ms`** (không tính thời gian giải mã JPEG từ ổ đĩa), bắt buộc kiểm tra `len(warps) == len(detections) == seq_length`, rồi `save_sequence()`.
   - Khi gọi `_track_sequence()`: truyền `warps` để `tracker.update(det, frame_id=fid, ts_ms=ts_ms, warp_matrix=warps[i])` (**không truyền `frame_bgr`**, tránh tính lại CMC lần 2!).
-  - Kết quả JSON (cho từng sequence và `COMBINED_SEQ`) & stdout CLI ghi rõ cả: `cmc_cache_hit`, `cmc_cache_key`, `cmc_ms`, `sct_ms`, `tracker_ms` (`cmc_ms + sct_ms`), `tracker_fps`, `effective_fps`.
+  - Kết quả JSON (từng sequence, top-level, và `COMBINED_SEQ`) & stdout CLI ghi rõ: `cmc_cache_hit`, `cmc_cache_key`, `cmc_ms`, `sct_ms`, `tracker_ms` (`cmc_ms + sct_ms`), `tracker_fps`, `effective_fps` (khi `use_cmc=False`: `cmc_cache_hit=False`, `cmc_cache_key=None`, `cmc_ms=0.0`, `sct_ms=tracker_ms`).
 
 ---
 
 ### 3.5. `MOG2MotionGate` (`tracking/sct/mod_gate.py`) & Tích hợp `EdgeWorker` (`edge/main.py`)
 
 #### `MOG2MotionGate`
-- Tham số khởi tạo: `enabled: bool = True`, `downscale_width: int = 320`, `history: int = 500`, `var_threshold: float = 16.0`, `detect_shadows: bool = True`, `learning_rate: float = -1.0`, `motion_ratio_threshold: float = 0.005`, `warmup_frames: int = 30`, `min_quiet_frames: int = 5`, `max_skip_frames: int = 15` (validate các ngưỡng hữu hạn, `warmup_frames >= 0`, `min_quiet_frames >= 1`, `max_skip_frames >= 0`, `downscale_width >= 16`).
+- Tham số khởi tạo: `enabled: bool = True`, `downscale_width: int = 320`, `history: int = 500`, `var_threshold: float = 16.0`, `detect_shadows: bool = True`, `learning_rate: float = -1.0`, `motion_ratio_threshold: float = 0.005`, `warmup_frames: int = 30`, `min_quiet_frames: int = 5`, `max_skip_frames: int = 15` (validate hữu hạn toàn bộ tham số: `downscale_width >= 16`, `history >= 1`, `var_threshold > 0.0`, `learning_rate == -1.0 or 0.0 <= learning_rate <= 1.0`, `0.0 <= motion_ratio_threshold <= 1.0`, `warmup_frames >= 0`, `min_quiet_frames >= 1`, `max_skip_frames >= 0`).
+- Properties công khai: `enabled -> bool` (`return self._enabled`), `in_warmup -> bool` (`self._frame_count <= self._warmup_frames`), và `motion_ratio_threshold -> float` (`return self._motion_ratio_threshold`).
 - `should_detect(frame_bgr: np.ndarray, *, live_track_count: int) -> tuple[bool, float]`:
   1. Nếu `not self._enabled`: **short-circuit ngay**, trả về `(True, 1.0)`.
   2. Nếu `frame_bgr is None` hoặc `frame_bgr.size == 0`: trả về `(True, 1.0)`.
@@ -254,7 +256,7 @@ Sau warp, kẹp nhất quán nếu $w' \le 1.0$ (`w' = 1.0`, triệt $\dot{w}' <
   4. `fg_mask = self._subtractor.apply(small_bgr, learningRate=self._learning_rate)`. Nếu `detect_shadows=True`, chỉ đếm pixel `fg_mask == 255` (`motion_ratio = np.count_nonzero(fg_mask == 255) / fg_mask.size`).
   5. Nếu `frame_count <= warmup_frames`: `quiet_streak = 0`, `skipped_streak = 0`, trả về `(True, motion_ratio)`.
   6. Nếu `motion_ratio >= motion_ratio_threshold` hoặc `live_track_count > 0`: `quiet_streak = 0`, `skipped_streak = 0`, trả về `(True, motion_ratio)`.
-  7. Ngược lại (`motion_ratio < threshold` và `live_track_count == 0`): tăng `quiet_streak += 1`. Nếu `quiet_streak < min_quiet_frames`: trả về `(True, motion_ratio)`. Nếu `skipped_streak >= max_skip_frames`: reset `skipped_streak = 0` và trả về `(True, motion_ratio)` *(safety refresh)*; ngược lại `skipped_streak += 1`, trả về `(False, motion_ratio)`.
+  7. Ngược lại (`motion_ratio < threshold` và `live_track_count == 0`): tăng `quiet_streak += 1`. Nếu `quiet_streak < min_quiet_frames`: trả về `(True, motion_ratio)`. Nếu `skipped_streak >= max_skip_frames`: reset `skipped_streak = 0` và trả về `(True, motion_ratio)` *(safety refresh — không làm `motion_active` nhấp nháy `True` giả)*; ngược lại `skipped_streak += 1`, trả về `(False, motion_ratio)`.
 - Cài `reset() -> None` khởi tạo lại subtractor và bộ đếm.
 - *Ghi nhận đánh đổi thiết kế:* Khi có xe đỗ tĩnh trong khung hình (`TRACKED`), `live_track_count > 0` giữ detector bật để tránh đánh rơi/chuyển nhầm ID xe đỗ (bắt buộc cho bài toán Illegal Parking ở M5). Đối tượng mới đi vào ở frame safety refresh tạo track `TENTATIVE` (`pending_track_count >= 1`) sẽ tự động giữ gate mở ở các frame kế tiếp để đủ `minimum_consecutive_frames` xác nhận mà không bị bỏ đói.
 
@@ -273,12 +275,12 @@ Sau warp, kẹp nhất quán nếu $w' \le 1.0$ (`w' = 1.0`, triệt $\dot{w}' <
     min_quiet_frames: 5
     max_skip_frames: 15
   ```
-- `EdgeWorker.__init__` khởi tạo `self._last_motion_active: bool = True` (tránh lỗi trước tick đầu tiên), bổ sung `mod_gate_factory: Callable[[str], MOG2MotionGate] | None = None`, và kiểm tra xung đột ngay trong **cả `from_config()` lẫn `__init__()`**: **fail-fast `ValueError`** nếu có bất kỳ camera nào bật cả `mod_gate.enabled=True` lẫn `tracker.requires_frame_bgr=True` (`tracker.use_cmc=True`).
+- `EdgeWorker.__init__` khởi tạo `self._last_motion_active: bool = True` (tránh lỗi trước tick đầu tiên), bổ sung `mod_gate_factory: Callable[[str], MOG2MotionGate] | None = None`, và kiểm tra xung đột ngay trong **cả `from_config()` lẫn `__init__()`**: **fail-fast `ValueError`** nếu có bất kỳ camera nào bật cả `getattr(gate, "enabled", True)` lẫn `getattr(tracker, "requires_frame_bgr", False)`.
 - Bên trong `EdgeWorker._process_batch_sync(packets)` (chạy trên `_gpu_executor` single thread — mọi state `MOG2MotionGate` và `SparseOpticalFlowCMC` gắn theo từng `cam_id` và chỉ chạm trên thread này):
-  1. Nếu `mod_gates` được bật: với mỗi chỉ số `idx, pkt` trong `packets`, đọc `live_tracks = tracker.alive_track_count + tracker.pending_track_count`, gọi `should_det, _ = mod_gate.should_detect(pkt.image_bgr, live_track_count=live_tracks)`.
+  1. Khởi tạo `any_motion_triggered = self._mod_gates is None` (khi tắt `MODGate`, mọi tick hợp lệ đều coi là `motion_active=True`). Nếu `mod_gates` được bật: với mỗi chỉ số `idx, pkt` trong `packets`, đọc `live_tracks = tracker.alive_track_count + tracker.pending_track_count`, gọi `should_det, motion_ratio = mod_gate.should_detect(pkt.image_bgr, live_track_count=live_tracks)`. Ghi nhận `motion_triggered = (not mod_gate.enabled) or mod_gate.in_warmup or (motion_ratio >= mod_gate.motion_ratio_threshold)` và gộp `any_motion_triggered |= motion_triggered` **(tách bạch với frame safety-refresh để frame tĩnh hoàn toàn không nhấp nháy `motion_active=True` định kỳ)**.
   2. Xây dựng danh sách `(idx, pkt)` cần detect khi `should_det == True`. Nếu rỗng → **bỏ qua hoàn toàn** lời gọi `self._detector.predict_batch(...)`; ngược lại gọi đúng 1 batch và ánh xạ kết quả theo **vị trí `idx` trong batch** (`detections_by_idx[idx]`, không ghi đè theo `cam_id`), còn packet bị skip nhận `empty_detection()` và tăng counter `edge_mod_gate_skipped_frames_total{cam_id}` (đăng ký trên `CollectorRegistry` cô lập của `EdgeWorker`).
-  3. Cập nhật `self._last_motion_active = bool(any_should_det or any(t.alive_track_count > 0 for t in self._trackers.values()))` và truyền vào `EdgeHeartbeatEvent(..., motion_active=self._last_motion_active)` thay cho giá trị hardcode `True` ở `edge/main.py:566`.
-  4. Khi gọi `tracker.update(...)` cho từng packet: truyền `frame_bgr=pkt.image_bgr` **chỉ khi** `getattr(tracker, "requires_frame_bgr", False)` là `True`; đọc `reason = getattr(tracker, "last_cmc_fallback_reason", None)` và nếu khác `None` thì log cảnh báo rate-limited với mã `CV_TRACK_003`.
+  3. Gọi `tracker.update(...)` cho từng packet (truyền `frame_bgr=pkt.image_bgr` **chỉ khi** `getattr(tracker, "requires_frame_bgr", False)` là `True`; đọc `reason = getattr(tracker, "last_cmc_fallback_reason", None)` và nếu khác `None` thì log cảnh báo rate-limited với mã `CV_TRACK_003`).
+  4. **Sau** khi cập nhật `tracker.update()`, gán `self._last_motion_active = bool(any_motion_triggered or any(getattr(t, "alive_track_count", 0) + getattr(t, "pending_track_count", 0) > 0 for t in self._trackers.values()))` và truyền vào `EdgeHeartbeatEvent(..., motion_active=self._last_motion_active)` thay cho giá trị hardcode `True` ở `edge/main.py:566`.
 
 ---
 
@@ -301,10 +303,12 @@ $$N_{\text{buffer}} = \begin{cases} \text{int}(\text{lost\_track\_buffer}) & \te
 ```python
 def create_tracker(tracker_cfg: Mapping[str, Any] | None, *, fps: float) -> BaseTracker:
 ```
-- **Quyền ưu tiên `fps`:** `fps` là tham số bắt buộc (authoritative).
+- **Quyền ưu tiên `fps` & Kiểm tra chặt khóa YAML:** `fps` là tham số bắt buộc (authoritative).
+  - Nếu `tracker_cfg` chứa `"frame_rate"`, validate `math.isclose(float(tracker_cfg["frame_rate"]), float(fps), rel_tol=0.0, abs_tol=1e-6)` (raise `ValueError` nếu xung đột giữa `frame_rate` và `fps`).
   - Trong `eval/run_sct_eval.py`: gọi `create_tracker(trk_params, fps=float(trk_params.get("frame_rate", seq_fps)))`.
-  - Trong `edge/main.py`: `EdgeWorker.from_config()` gọi `create_tracker(trk_cfg, fps=target_fps)` (raise `ValueError` nếu `trk_cfg.get("frame_rate")` được đặt khác `target_fps`).
-- **`type` hỗ trợ:** `"bytetrack"` (mặc định khi thiếu `type` → `VanillaByteTrackAdapter`) hoặc `"improved"` (alias `"cbiou"` / `"nsa_kalman"` → `ImprovedSCTTracker`). Mọi `type` lạ raise `ValueError`.
+  - Trong `edge/main.py`: `EdgeWorker.from_config()` gọi `create_tracker(trk_cfg, fps=target_fps)`.
+  - Kiểm tra allowlist khóa hợp lệ theo từng `type` (từ chối khóa gõ sai hoặc xung đột như `buffer_seconds` trên `"bytetrack"`, hay `minimum_iou_threshold` còn sót trên `"improved"`), và dựng `cmc` qua `SparseOpticalFlowCMC.from_config(trk_cfg.get("cmc"))`.
+- **`type` hỗ trợ:** `"bytetrack"` (mặc định khi thiếu `type` → lazy-import `VanillaByteTrackAdapter`) hoặc `"improved"` (alias `"cbiou"` / `"nsa_kalman"` → `ImprovedSCTTracker`). Mọi `type` lạ raise `ValueError`.
 - *Ghi chú đồng bộ từ vựng với [08 — Evaluation](../../08-EVALUATION-TESTING-AND-ROADMAP.md#L50-L57):* YAML production/eval dùng khóa `tracker:` (`use_nsa_kalman`, `use_cmc`, `cbiou_beta1`, `cbiou_beta2`, `size_ratio_max`, `buffer_seconds`) giữ liền mạch với `b0_bytetrack_visdrone.yaml` & `walking_skeleton_2cam.yaml` từ M1.
 
 ---
