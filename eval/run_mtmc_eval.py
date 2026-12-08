@@ -57,7 +57,13 @@ from tracking.reid.embedder import (
     extract_bbox_crop,
     normalize_and_validate_embeddings,
 )
-from tracking.reid.quality_gate import LazyQualityGate, QualityGateConfig
+from tracking.reid.quality_gate import (
+    FallbackKeyframeCandidate,
+    KeyframeCandidate,
+    LazyQualityGate,
+    QualityGateConfig,
+    TriggerReason,
+)
 from tracking.sct.factory import create_tracker
 from tracking.types import CANONICAL_ID_TO_NAME, ClosedTrackEvent, Detection, TrackState
 
@@ -74,12 +80,38 @@ class _CommittedKeyframe:
     cls_name: str
     frame_id: int
     ts_ms: int
-    trigger_reason: str
+    trigger_reason: TriggerReason
     quality_score: float
     occlusion_iou: float
     world_xy: tuple[float, float] | None
     embedding: np.ndarray
     is_fallback: bool
+
+
+def _make_committed_keyframe(
+    *,
+    cam_id: str,
+    candidate: KeyframeCandidate | FallbackKeyframeCandidate,
+    embedding: np.ndarray,
+    topology: CameraTopology,
+    has_homog: bool,
+    is_fallback: bool,
+) -> _CommittedKeyframe:
+    world_xy = topology.project_foot_to_world(cam_id, candidate.foot_xy) if has_homog else None
+    return _CommittedKeyframe(
+        cam_id=cam_id,
+        local_id=candidate.local_id,
+        cls_id=candidate.cls_id,
+        cls_name=candidate.cls_name,
+        frame_id=candidate.frame_id,
+        ts_ms=candidate.ts_ms,
+        trigger_reason=candidate.trigger_reason,
+        quality_score=candidate.quality_score,
+        occlusion_iou=candidate.occlusion_iou,
+        world_xy=world_xy,
+        embedding=embedding,
+        is_fallback=is_fallback,
+    )
 
 
 @dataclass(slots=True)
@@ -419,20 +451,13 @@ def _extract_and_commit_streaming(
             if fb_track_lids is not None:
                 fallback_crops.pop(cand.local_id, None)
             forward_passes += 1
-            world_xy = topology.project_foot_to_world(cam_id, cand.foot_xy) if has_homog else None
             committed.append(
-                _CommittedKeyframe(
+                _make_committed_keyframe(
                     cam_id=cam_id,
-                    local_id=cand.local_id,
-                    cls_id=cand.cls_id,
-                    cls_name=cand.cls_name,
-                    frame_id=cand.frame_id,
-                    ts_ms=cand.ts_ms,
-                    trigger_reason=cand.trigger_reason,
-                    quality_score=cand.quality_score,
-                    occlusion_iou=cand.occlusion_iou,
-                    world_xy=world_xy,
+                    candidate=cand,
                     embedding=emb,
+                    topology=topology,
+                    has_homog=has_homog,
                     is_fallback=is_fb,
                 )
             )
@@ -457,20 +482,13 @@ def _extract_and_commit_streaming(
             if emb is not None:
                 forward_passes += 1
                 closed_sent_counts[fb.local_id] = closed_sent_counts.get(fb.local_id, 0) + 1
-                world_xy = topology.project_foot_to_world(cam_id, fb.foot_xy) if has_homog else None
                 committed.append(
-                    _CommittedKeyframe(
+                    _make_committed_keyframe(
                         cam_id=cam_id,
-                        local_id=fb.local_id,
-                        cls_id=fb.cls_id,
-                        cls_name=fb.cls_name,
-                        frame_id=fb.frame_id,
-                        ts_ms=fb.ts_ms,
-                        trigger_reason=fb.trigger_reason,
-                        quality_score=fb.quality_score,
-                        occlusion_iou=fb.occlusion_iou,
-                        world_xy=world_xy,
+                        candidate=fb,
                         embedding=emb,
+                        topology=topology,
+                        has_homog=has_homog,
                         is_fallback=True,
                     )
                 )
@@ -513,22 +531,13 @@ def _extract_and_commit_streaming(
                         trigger_reason=cand.trigger_reason,
                     )
                     forward_passes += 1
-                    world_xy = (
-                        topology.project_foot_to_world(cam_id, cand.foot_xy) if has_homog else None
-                    )
                     committed.append(
-                        _CommittedKeyframe(
+                        _make_committed_keyframe(
                             cam_id=cam_id,
-                            local_id=cand.local_id,
-                            cls_id=cand.cls_id,
-                            cls_name=cand.cls_name,
-                            frame_id=cand.frame_id,
-                            ts_ms=cand.ts_ms,
-                            trigger_reason=cand.trigger_reason,
-                            quality_score=cand.quality_score,
-                            occlusion_iou=cand.occlusion_iou,
-                            world_xy=world_xy,
+                            candidate=cand,
                             embedding=emb,
+                            topology=topology,
+                            has_homog=has_homog,
                             is_fallback=False,
                         )
                     )
@@ -581,6 +590,10 @@ def _simulate_gate_with_embeddings(
     dict[int, list[tuple[int, tuple[float, float, float, float]]]],
 ]:
     """Run LazyQualityGate over SCT frames; returns keyframes, passes, skips, closed sent counts, missing."""
+    if gate_cfg.weights[3] > 0.0:
+        raise ValueError(
+            "weights[3] (w_sharp) > 0.0 is unsupported in cached simulation where frame_bgr is None"
+        )
     gate = LazyQualityGate(gate_cfg)
     committed: list[_CommittedKeyframe] = []
     forward_passes = 0
@@ -609,20 +622,13 @@ def _simulate_gate_with_embeddings(
                 continue
             forward_passes += 1
             closed_sent_counts[fb.local_id] = closed_sent_counts.get(fb.local_id, 0) + 1
-            world_xy = topology.project_foot_to_world(cam_id, fb.foot_xy) if has_homog else None
             committed.append(
-                _CommittedKeyframe(
+                _make_committed_keyframe(
                     cam_id=cam_id,
-                    local_id=fb.local_id,
-                    cls_id=fb.cls_id,
-                    cls_name=fb.cls_name,
-                    frame_id=fb.frame_id,
-                    ts_ms=fb.ts_ms,
-                    trigger_reason=fb.trigger_reason,
-                    quality_score=fb.quality_score,
-                    occlusion_iou=fb.occlusion_iou,
-                    world_xy=world_xy,
+                    candidate=fb,
                     embedding=emb,
+                    topology=topology,
+                    has_homog=has_homog,
                     is_fallback=True,
                 )
             )
@@ -656,20 +662,13 @@ def _simulate_gate_with_embeddings(
                 trigger_reason=cand.trigger_reason,
             )
             forward_passes += 1
-            world_xy = topology.project_foot_to_world(cam_id, cand.foot_xy) if has_homog else None
             committed.append(
-                _CommittedKeyframe(
+                _make_committed_keyframe(
                     cam_id=cam_id,
-                    local_id=cand.local_id,
-                    cls_id=cand.cls_id,
-                    cls_name=cand.cls_name,
-                    frame_id=cand.frame_id,
-                    ts_ms=cand.ts_ms,
-                    trigger_reason=cand.trigger_reason,
-                    quality_score=cand.quality_score,
-                    occlusion_iou=cand.occlusion_iou,
-                    world_xy=world_xy,
+                    candidate=cand,
                     embedding=emb,
+                    topology=topology,
+                    has_homog=has_homog,
                     is_fallback=False,
                 )
             )
@@ -743,7 +742,7 @@ def _compute_wire_bytes(
             cls_name=kf.cls_name,
             frame_id=kf.frame_id,
             ts_ms=kf.ts_ms,
-            trigger_reason=kf.trigger_reason,  # type: ignore[arg-type]
+            trigger_reason=kf.trigger_reason,
             quality_score=kf.quality_score,
             occlusion_iou=kf.occlusion_iou,
             world_xy=list(kf.world_xy) if kf.world_xy is not None else None,
@@ -1190,6 +1189,10 @@ def _replay_online_chronological(
                 encode_embedding_f16_b64(kf.embedding, expected_dim=pooler.expected_dim),
                 expected_dim=pooler.expected_dim,
             )
+            prior_summary = associator.snapshot_tracklet_summary(kf.cam_id, kf.local_id)
+            is_occ = (
+                bool(prior_summary.is_occluded) if prior_summary is not None else False
+            ) or (kf.occlusion_iou > 0.3)
             t0 = time.perf_counter()
             gid = associator.process_keyframe(
                 cam_id=kf.cam_id,
@@ -1198,7 +1201,7 @@ def _replay_online_chronological(
                 ts_ms=ts_ms,
                 embedding=emb_f16,
                 quality_score=kf.quality_score,
-                is_occluded=False,
+                is_occluded=is_occ,
                 world_xy=kf.world_xy,
                 cls_id=kf.cls_id,
                 received_ms=ts_ms,
@@ -1244,30 +1247,31 @@ def _run_online_scene(
     temp_collection: str | None = None
     qdrant_gallery: QdrantVectorGallery | None = None
 
-    if gallery_override is not None:
-        gallery: VectorGallery = gallery_override
-    elif online_raw_cfg.get("qdrant_url") or online_raw_cfg.get("qdrant_host"):
-        base_col = str(online_raw_cfg.get("collection_name", "eval_mtmc"))
-        temp_collection = f"{base_col}_{uuid.uuid4().hex[:8]}"
-        qdrant_gallery = QdrantVectorGallery(
-            url=online_raw_cfg.get("qdrant_url"),
-            host=str(online_raw_cfg.get("qdrant_host", "127.0.0.1")),
-            port=int(online_raw_cfg.get("qdrant_port", 6333)),
-            collection_name=temp_collection,
-            embedding_dim=pooler.expected_dim,
-            timeout=float(online_raw_cfg.get("qdrant_timeout", 2.0)),
-            auto_connect=True,
-            upsert_wait=bool(online_raw_cfg.get("upsert_wait", False)),
-        )
-        if not qdrant_gallery.is_healthy:
-            raise RuntimeError(
-                f"Failed to connect to live Qdrant for online MTMC benchmark ({temp_collection})."
-            )
-        gallery = qdrant_gallery
-    else:
-        gallery = InMemoryVectorGallery(embedding_dim=pooler.expected_dim)
-
     try:
+        if gallery_override is not None:
+            gallery: VectorGallery = gallery_override
+        elif online_raw_cfg.get("qdrant_url") or online_raw_cfg.get("qdrant_host"):
+            base_col = str(online_raw_cfg.get("collection_name", "eval_mtmc"))
+            temp_collection = f"{base_col}_{uuid.uuid4().hex[:8]}"
+            qdrant_gallery = QdrantVectorGallery(
+                url=online_raw_cfg.get("qdrant_url"),
+                host=str(online_raw_cfg.get("qdrant_host", "127.0.0.1")),
+                port=int(online_raw_cfg.get("qdrant_port", 6333)),
+                collection_name=temp_collection,
+                embedding_dim=pooler.expected_dim,
+                timeout=float(online_raw_cfg.get("qdrant_timeout", 2.0)),
+                ddl_timeout=float(online_raw_cfg.get("qdrant_ddl_timeout", 30.0)),
+                auto_connect=True,
+                upsert_wait=bool(online_raw_cfg.get("upsert_wait", False)),
+            )
+            if not qdrant_gallery.is_healthy:
+                raise RuntimeError(
+                    f"Failed to connect to live Qdrant for online MTMC benchmark ({temp_collection})."
+                )
+            gallery = qdrant_gallery
+        else:
+            gallery = InMemoryVectorGallery(embedding_dim=pooler.expected_dim)
+
         uid_to_gid, overall_lat, ge_100_lat = _replay_online_chronological(
             cam_outputs=cam_outputs,
             topology=topology,
@@ -1306,23 +1310,24 @@ def _run_online_scene(
 
         return uid_to_gid, overall_lat, ge_100_lat
     finally:
-        if qdrant_gallery is not None and temp_collection is not None:
-            with suppress(Exception):
-                qdrant_gallery.close()
+        if temp_collection is not None:
+            if qdrant_gallery is not None:
+                with suppress(Exception):
+                    qdrant_gallery.close()
             with suppress(Exception):
                 from qdrant_client import QdrantClient
 
                 if online_raw_cfg.get("qdrant_url"):
                     c = QdrantClient(
                         url=str(online_raw_cfg["qdrant_url"]),
-                        timeout=5.0,
+                        timeout=30.0,
                         check_compatibility=False,
                     )
                 else:
                     c = QdrantClient(
                         host=str(online_raw_cfg.get("qdrant_host", "127.0.0.1")),
                         port=int(online_raw_cfg.get("qdrant_port", 6333)),
-                        timeout=5.0,
+                        timeout=30.0,
                         check_compatibility=False,
                     )
                 try:

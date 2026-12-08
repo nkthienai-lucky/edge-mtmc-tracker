@@ -2,7 +2,7 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M3 — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5 & Synthehicle) Complete (M4–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), đường ống 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → Qdrant → FastAPI`, và Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.08 ms` / `6.28 ms` (`gallery>=100`) trên `Synthehicle` với `-95.86%` Re-ID forward passes & `8.40 KB/s/cam`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
+> **Trạng thái:** `M3 — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5 & Synthehicle) Complete (M4–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), đường ống 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → Qdrant → FastAPI`, và Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.31 ms` / `6.52 ms` (`gallery>=100`) trên `Synthehicle` với `-95.86%` Re-ID forward passes & `8.40 KB/s/cam`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
 

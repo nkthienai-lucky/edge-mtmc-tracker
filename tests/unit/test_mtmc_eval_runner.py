@@ -527,3 +527,303 @@ def test_four_synthehicle_yaml_configs_share_identical_detector_and_tracker() ->
         assert cfg["detector"] == base_det
         assert cfg["tracker"] == base_trk
         assert cfg["reid"] == loaded[0]["reid"]
+
+
+def test_replay_online_chronological_preserves_is_occluded_on_keyframe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eval.run_mtmc_eval import (
+        _CameraPipelineOutput,
+        _CommittedKeyframe,
+        _replay_online_chronological,
+    )
+    from tracking.mtmc.online_associator import OnlineAssociatorConfig, OnlineMTMCAssociator
+    from tracking.mtmc.pooling import QualityWeightedPooler
+    from tracking.mtmc.topology import CameraTopology, SpatioTemporalGraph
+    from tracking.types import TrackState
+
+    eye3 = np.eye(3, dtype=float).tolist()
+    topology = CameraTopology.from_dict(
+        {
+            "cameras": {"C01": {"homography_3x3": eye3}},
+            "overlap_pairs": [],
+            "transition_edges": [],
+        }
+    )
+    st_graph = SpatioTemporalGraph(topology=topology, use_cross_cam_st=False)
+    pooler = QualityWeightedPooler(expected_dim=512)
+    gallery = InMemoryVectorGallery(embedding_dim=512)
+
+    emb1 = np.zeros(512, dtype=np.float32)
+    emb1[0] = 1.0
+    emb2 = np.zeros(512, dtype=np.float32)
+    emb2[1] = 1.0
+    emb3 = np.zeros(512, dtype=np.float32)
+    emb3[2] = 1.0
+
+    # Track 1: update has is_occluded=True, keyframe has occlusion_iou=0.05 (<= 0.3) -> must preserve True
+    # Track 2: update has is_occluded=False, keyframe has occlusion_iou=0.35 (> 0.3) -> must set True
+    # Track 3: update has is_occluded=False, keyframe has occlusion_iou=0.05 (<= 0.3) -> must stay False
+    tracks = [
+        TrackState(
+            local_id=1,
+            bbox_xywh=(10.0, 10.0, 40.0, 30.0),
+            foot_xy=(30.0, 40.0),
+            conf=0.9,
+            cls_id=2,
+            cls_name="car",
+            is_occluded=True,
+        ),
+        TrackState(
+            local_id=2,
+            bbox_xywh=(100.0, 10.0, 40.0, 30.0),
+            foot_xy=(120.0, 40.0),
+            conf=0.9,
+            cls_id=2,
+            cls_name="car",
+            is_occluded=False,
+        ),
+        TrackState(
+            local_id=3,
+            bbox_xywh=(200.0, 10.0, 40.0, 30.0),
+            foot_xy=(220.0, 40.0),
+            conf=0.9,
+            cls_id=2,
+            cls_name="car",
+            is_occluded=False,
+        ),
+    ]
+    kfs = [
+        _CommittedKeyframe(
+            cam_id="C01",
+            local_id=1,
+            cls_id=2,
+            cls_name="car",
+            frame_id=1,
+            ts_ms=0,
+            trigger_reason="TRACK_BIRTH",
+            quality_score=0.85,
+            occlusion_iou=0.05,
+            world_xy=(30.0, 40.0),
+            embedding=emb1,
+            is_fallback=False,
+        ),
+        _CommittedKeyframe(
+            cam_id="C01",
+            local_id=2,
+            cls_id=2,
+            cls_name="car",
+            frame_id=1,
+            ts_ms=0,
+            trigger_reason="TRACK_BIRTH",
+            quality_score=0.85,
+            occlusion_iou=0.35,
+            world_xy=(120.0, 40.0),
+            embedding=emb2,
+            is_fallback=False,
+        ),
+        _CommittedKeyframe(
+            cam_id="C01",
+            local_id=3,
+            cls_id=2,
+            cls_name="car",
+            frame_id=1,
+            ts_ms=0,
+            trigger_reason="TRACK_BIRTH",
+            quality_score=0.85,
+            occlusion_iou=0.05,
+            world_xy=(220.0, 40.0),
+            embedding=emb3,
+            is_fallback=False,
+        ),
+    ]
+    cam_out = _CameraPipelineOutput(
+        cam_id="C01",
+        fps=10.0,
+        seq_length=1,
+        frame_wh=(320, 240),
+        det_cache_hit=True,
+        reid_cache_hit=True,
+        reid_forward_passes=3,
+        reid_skipped_boxes=0,
+        wire_bytes=0,
+        frame_tracks=[(1, 0, tracks, [])],
+        flushed_closed=[],
+        keyframes=kfs,
+        tracklet_summaries=[],
+        unembedded_local_ids=[],
+    )
+
+    recorded_occ: dict[int, bool] = {}
+    orig_process = OnlineMTMCAssociator.process_keyframe
+
+    def _spy_process(self: Any, **kwargs: Any) -> str:
+        recorded_occ[int(kwargs["local_id"])] = bool(kwargs["is_occluded"])
+        return orig_process(self, **kwargs)
+
+    monkeypatch.setattr(OnlineMTMCAssociator, "process_keyframe", _spy_process)
+
+    _replay_online_chronological(
+        cam_outputs={"C01": cam_out},
+        topology=topology,
+        st_graph=st_graph,
+        pooler=pooler,
+        gallery=gallery,
+        online_cfg=OnlineAssociatorConfig(use_cross_cam_st=False),
+        record_ge_100=False,
+    )
+
+    assert recorded_occ == {1: True, 2: True, 3: False}
+    by_local = {e.local_id: e.is_occluded for e in gallery.entries()}
+    assert by_local == {1: True, 2: True, 3: False}
+
+
+def test_qdrant_gallery_close_and_run_online_scene_cleanup_on_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    import qdrant_client
+
+    from eval.run_mtmc_eval import _CameraPipelineOutput, _run_online_scene
+    from tracking.mtmc.gallery import QdrantVectorGallery
+    from tracking.mtmc.pooling import QualityWeightedPooler
+    from tracking.mtmc.topology import CameraTopology, SpatioTemporalGraph
+
+    # 1. Direct QdrantVectorGallery.close() contract
+    injected = MagicMock()
+    injected.close = MagicMock()
+    gal = QdrantVectorGallery(collection_name="test_close", embedding_dim=512, client=injected)
+    assert gal.is_healthy is True
+    gal.close()
+    assert gal.is_healthy is False
+    assert gal._client is None
+    injected.close.assert_called_once_with()
+    gal.close()
+    assert injected.close.call_count == 1
+
+    # 2. _run_online_scene cleanup when (a) health check fails after collection creation,
+    #    and (b) _replay_online_chronological raises after collection creation.
+    eye3 = np.eye(3, dtype=float).tolist()
+    topology = CameraTopology.from_dict(
+        {
+            "cameras": {"C01": {"homography_3x3": eye3}},
+            "overlap_pairs": [],
+            "transition_edges": [],
+        }
+    )
+    st_graph = SpatioTemporalGraph(topology=topology, use_cross_cam_st=False)
+    pooler = QualityWeightedPooler(expected_dim=512)
+    cam_outputs = {
+        "C01": _CameraPipelineOutput(
+            cam_id="C01",
+            fps=10.0,
+            seq_length=1,
+            frame_wh=(320, 240),
+            det_cache_hit=True,
+            reid_cache_hit=True,
+            reid_forward_passes=0,
+            reid_skipped_boxes=0,
+            wire_bytes=0,
+            frame_tracks=[],
+            flushed_closed=[],
+            keyframes=[],
+            tracklet_summaries=[],
+            unembedded_local_ids=[],
+        )
+    }
+
+    created_cols: list[str] = []
+    deleted_cols: list[str] = []
+    closed_clients: list[Any] = []
+    fail_on_index = True
+
+    class _FakeQdrantClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        def collection_exists(self, collection_name: str) -> bool:
+            return collection_name in created_cols
+
+        def create_collection(self, *, collection_name: str, **kwargs: Any) -> None:
+            created_cols.append(collection_name)
+
+        def create_payload_index(self, *, collection_name: str, **kwargs: Any) -> None:
+            if fail_on_index:
+                raise RuntimeError("boom during create_payload_index")
+
+        def delete_collection(self, collection_name: str) -> None:
+            deleted_cols.append(collection_name)
+
+        def close(self) -> None:
+            closed_clients.append(self)
+
+    monkeypatch.setattr(qdrant_client, "QdrantClient", _FakeQdrantClient)
+    close_calls: list[str] = []
+    orig_gallery_close = QdrantVectorGallery.close
+
+    def _spy_gallery_close(self: QdrantVectorGallery) -> None:
+        close_calls.append(self.collection_name)
+        orig_gallery_close(self)
+
+    monkeypatch.setattr(QdrantVectorGallery, "close", _spy_gallery_close)
+
+    # Case (a): create_payload_index fails -> is_healthy=False -> RuntimeError, must still cleanup
+    with pytest.raises(RuntimeError, match="Failed to connect to live Qdrant"):
+        _run_online_scene(
+            cam_outputs=cam_outputs,
+            topology=topology,
+            st_graph=st_graph,
+            pooler=pooler,
+            online_raw_cfg={"qdrant_url": "http://127.0.0.1:6333", "collection_name": "eval_test"},
+            gallery_override=None,
+        )
+    assert len(created_cols) == 1
+    assert deleted_cols == created_cols
+    assert close_calls == created_cols
+    assert len(closed_clients) >= 2
+
+    # Case (b): healthy Qdrant, but _replay_online_chronological raises -> must still cleanup
+    created_cols.clear()
+    deleted_cols.clear()
+    close_calls.clear()
+    closed_clients.clear()
+    fail_on_index = False
+
+    def _boom_replay(**kwargs: Any) -> Any:
+        raise RuntimeError("boom during online replay")
+
+    monkeypatch.setattr("eval.run_mtmc_eval._replay_online_chronological", _boom_replay)
+    with pytest.raises(RuntimeError, match="boom during online replay"):
+        _run_online_scene(
+            cam_outputs=cam_outputs,
+            topology=topology,
+            st_graph=st_graph,
+            pooler=pooler,
+            online_raw_cfg={"qdrant_url": "http://127.0.0.1:6333", "collection_name": "eval_test"},
+            gallery_override=None,
+        )
+    assert len(created_cols) == 1
+    assert deleted_cols == created_cols
+    assert close_calls == created_cols
+    assert len(closed_clients) >= 2
+
+
+def test_simulate_gate_fails_fast_when_sharpness_weight_nonzero() -> None:
+    from eval.run_mtmc_eval import _simulate_gate_with_embeddings
+    from tracking.mtmc.topology import CameraTopology
+    from tracking.reid.quality_gate import QualityGateConfig
+
+    topology = CameraTopology.from_dict({"cameras": {"C01": {}}, "overlap_pairs": [], "transition_edges": []})
+    gate_cfg = QualityGateConfig(weights=(0.3, 0.3, 0.2, 0.2))
+    with pytest.raises(ValueError, match="weights\\[3\\]"):
+        _simulate_gate_with_embeddings(
+            cam_id="C01",
+            frame_records=[],
+            flushed_closed=[],
+            frame_wh=(320, 240),
+            gate_cfg=gate_cfg,
+            topology=topology,
+            available_embeddings={},
+            collect_missing_from_gate=True,
+        )

@@ -414,6 +414,18 @@ class QdrantVectorGallery(VectorGallery):
         """Connect to Qdrant and ensure collection/indexes non-fatally."""
         return self.ensure_collection()
 
+    def close(self) -> None:
+        """Close the underlying Qdrant client if open and mark gallery unhealthy."""
+        with self._lock:
+            client = self._client
+            self._client = None
+            self._is_healthy = False
+        if client is not None:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
+
     def ensure_collection(self) -> bool:
         """Ensure Qdrant collection and payload indexes exist (non-fatal on failure)."""
         with self._lock:
