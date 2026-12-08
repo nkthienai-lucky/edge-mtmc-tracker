@@ -25,9 +25,11 @@ htmlcov/
 data/
 datasets/
 videos/
+samples/
 samples/*.mp4
 samples/*.avi
 samples/*.mkv
+*.npz
 *.zip
 *.tar
 *.tar.gz
@@ -55,6 +57,7 @@ outputs/
 logs/
 mlruns/
 wandb/
+eval/cache/
 eval/results/
 eval/tmp/
 
