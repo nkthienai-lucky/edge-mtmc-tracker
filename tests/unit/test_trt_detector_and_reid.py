@@ -210,14 +210,14 @@ def test_trt_detector_decoding_mapping_nms_and_scale_boxes() -> None:
     bw = lb_x2 - lb_x1
     bh = lb_y2 - lb_y1
 
-    # 8 anchors, 84 channels:
+    # 9 anchors (0..8), 84 channels:
     # 0: COCO car (2 -> canonical 2) conf=0.85 at target box
     # 1: overlapping COCO truck (7 -> canonical 3) conf=0.75 at nearly identical box (tests agnostic vs class-aware NMS)
     # 2: overlapping COCO car (2 -> canonical 2) conf=0.65 at nearly identical box (suppressed by NMS)
     # 3: strict > conf_floor boundary: conf == 0.10 -> MUST be excluded
     # 4: strict > conf_floor boundary: conf == 0.105 (person 0 -> 0) -> included
     # 5: out-of-scope COCO class 16 (dog) conf=0.95 -> MUST be excluded
-    # 6..7: remaining target classes bicycle(1->1), bus(5->4), motorcycle(3->5)
+    # 6..8: remaining target classes bicycle(1->1), bus(5->4), motorcycle(3->5)
     logits = torch.zeros((1, 84, 9), dtype=torch.float16)
     entries = [
         (0, cx, cy, bw, bh, 2, 0.85),
@@ -579,3 +579,189 @@ def test_eval_resolve_detector_supports_trt_backend(monkeypatch: pytest.MonkeyPa
         run_sct_eval._resolve_detector({"detector": {"type": "bogus"}}, None)
     with pytest.raises(ValueError, match="Unsupported detector type"):
         run_mtmc_eval._resolve_detector({"detector": {"type": "bogus"}}, None)
+
+    # conf_floor: null -> fallback to conf_thres -> 0.10, and explicit 0.0 is preserved
+    sct_calls.clear()
+    mtmc_calls.clear()
+    cfg_null_thres = {
+        "detector": {
+            "type": "trt",
+            "model_path": "models/yolo11s_fp16_b4.engine",
+            "conf_floor": None,
+            "conf_thres": 0.25,
+        }
+    }
+    run_sct_eval._resolve_detector(cfg_null_thres, None)
+    run_mtmc_eval._resolve_detector(cfg_null_thres, None)
+    assert sct_calls[-1]["conf_floor"] == pytest.approx(0.25)
+    assert mtmc_calls[-1]["conf_floor"] == pytest.approx(0.25)
+
+    cfg_both_null = {
+        "detector": {
+            "type": "trt",
+            "model_path": "models/yolo11s_fp16_b4.engine",
+            "conf_floor": None,
+            "conf_thres": None,
+        }
+    }
+    run_sct_eval._resolve_detector(cfg_both_null, None)
+    run_mtmc_eval._resolve_detector(cfg_both_null, None)
+    assert sct_calls[-1]["conf_floor"] == pytest.approx(0.10)
+    assert mtmc_calls[-1]["conf_floor"] == pytest.approx(0.10)
+
+    cfg_zero = {
+        "detector": {
+            "type": "trt",
+            "model_path": "models/yolo11s_fp16_b4.engine",
+            "conf_floor": 0.0,
+            "conf_thres": 0.25,
+        }
+    }
+    run_sct_eval._resolve_detector(cfg_zero, None)
+    assert sct_calls[-1]["conf_floor"] == pytest.approx(0.0)
+
+
+def test_eval_detector_resolver_shared_helper() -> None:
+    """resolve_eval_detector handles lazy dispatch, common kwargs, and null conf_floor."""
+    from eval.detector_resolver import resolve_eval_detector
+
+    calls: list[dict[str, Any]] = []
+
+    class _FakeDet:
+        def cache_metadata(self) -> dict[str, Any]:
+            return {"backend": "fake"}
+
+        def cache_key(self) -> str:
+            return "fedcba9876543210"
+
+    def _fake_cls(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return _FakeDet()
+
+    det, meta, key = resolve_eval_detector(
+        {"detector": {"type": "trt", "engine_path": "e.engine", "conf_floor": None, "conf_thres": 0.2}},
+        None,
+        trt_cls=_fake_cls,
+    )
+    assert isinstance(det, _FakeDet)
+    assert meta == {"backend": "fake"}
+    assert key == "fedcba9876543210"
+    assert calls[0]["conf_floor"] == pytest.approx(0.2)
+    assert calls[0]["engine_path"] == "e.engine"
+
+
+def test_trt_binding_mismatch_and_reid_all_invalid_and_cpu_chunking(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify explicit KeyError/ValueError on output binding mismatch, all-NaN ReID rows, CPU chunking, and device=''."""
+    import torch
+
+    from edge.detectors import TrtDetector
+    from tracking.reid import TrtReIDEmbedder, create_reid_embedder
+    from tracking.reid.embedder import normalize_and_validate_embeddings, preprocess_crops_nchw
+
+    # 1. Binding mismatch raises KeyError in both TrtDetector and TrtReIDEmbedder
+    det_meta = _make_meta(output_names=["output0"], max_batch=2)
+    bad_det_runner = _FakeTrtRunner(
+        det_meta, lambda x: {"wrong_binding": torch.zeros((int(x.shape[0]), 84, 1))}
+    )
+    det = TrtDetector(imgsz=640, device="cpu", preprocess_mode="cpu", runner=bad_det_runner)
+    with pytest.raises(KeyError, match="output0"):
+        det.predict_batch([np.zeros((64, 64, 3), dtype=np.uint8)])
+
+    reid_meta = _make_meta(
+        model_role="reid",
+        input_name="input",
+        output_names=["output"],
+        max_batch=2,
+        spatial_hw=(64, 64),
+    )
+    bad_reid_runner = _FakeTrtRunner(
+        reid_meta, lambda x: {"wrong_output": torch.ones((int(x.shape[0]), 512))}
+    )
+    reid_emb = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        input_size_hw=(64, 64),
+        device="cpu",
+        runner=bad_reid_runner,
+    )
+    crops = [np.full((32, 32, 3), 128, dtype=np.uint8) for _ in range(5)]
+    with pytest.raises(KeyError, match="output"):
+        reid_emb.extract_batch(crops[:1])
+
+    # 2. All-rows invalid / NaN rows on TrtReIDEmbedder.extract_batch
+    def _all_nan_infer(x: Any) -> dict[str, Any]:
+        b = int(x.shape[0])
+        out = torch.full((b, 512), float("nan"), dtype=torch.float32)
+        return {"output": out}
+
+    nan_runner = _FakeTrtRunner(reid_meta, _all_nan_infer, device="cpu")
+    nan_emb = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        input_size_hw=(64, 64),
+        device="cpu",
+        runner=nan_runner,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        nan_out = nan_emb.extract_batch(crops[:3])
+    assert nan_out.shape == (3, 512)
+    assert np.all(nan_out == 0.0)
+    _, valid_mask = normalize_and_validate_embeddings(nan_out, expected_dim=512)
+    assert valid_mask.tolist() == [False, False, False]
+    assert ErrorCode.CV_MTMC_001.value in caplog.text
+
+    # 3. CPU path slices crops_bgr into micro-batches <= effective_max_batch BEFORE preprocess_crops_nchw
+    seen_chunk_lens: list[int] = []
+
+    def _spy_preprocess(chunk_crops: Any, *args: Any, **kwargs: Any) -> np.ndarray:
+        seen_chunk_lens.append(len(chunk_crops))
+        return preprocess_crops_nchw(chunk_crops, *args, **kwargs)
+
+    ok_runner = _FakeTrtRunner(
+        reid_meta, lambda x: {"output": torch.ones((int(x.shape[0]), 512), dtype=torch.float32)}
+    )
+    chunk_emb = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        input_size_hw=(64, 64),
+        max_batch_size=2,
+        device="cpu",
+        preprocess_mode="cpu",
+        runner=ok_runner,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr("tracking.reid.embedder.preprocess_crops_nchw", _spy_preprocess)
+        chunk_out = chunk_emb.extract_batch(crops)
+    assert chunk_out.shape == (5, 512)
+    assert seen_chunk_lens == [2, 2, 1]
+
+    # Invalid crop raises ValueError in both cpu and gpu modes
+    bad_crop = np.zeros((10, 10, 4), dtype=np.uint8)
+    with pytest.raises(ValueError, match="Crop at index 0"):
+        chunk_emb.extract_batch([bad_crop])
+    gpu_emb = TrtReIDEmbedder(
+        engine_path="models/reid.engine",
+        input_size_hw=(64, 64),
+        max_batch_size=2,
+        device="cpu",
+        preprocess_mode="gpu",
+        runner=ok_runner,
+    )
+    with pytest.raises(ValueError, match="Crop at index 0"):
+        gpu_emb.extract_batch([bad_crop])
+
+    # 4. create_reid_embedder preserves empty-string device="" instead of rewriting to "cuda:0"
+    captured_cfg: dict[str, Any] = {}
+
+    class _SpyTrt(TrtReIDEmbedder):
+        def __init__(self, **kwargs: Any) -> None:
+            captured_cfg.update(kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("tracking.reid.embedder.TrtReIDEmbedder", _SpyTrt)
+        create_reid_embedder({"model_path": "x.engine", "device": ""})
+        assert captured_cfg["device"] == ""
+        captured_cfg.clear()
+        create_reid_embedder({"model_path": "x.engine", "device": None})
+        assert captured_cfg["device"] == "cuda:0"

@@ -29,15 +29,15 @@ from common.schemas import (
     TrackletUpdateEvent,
 )
 from edge.detectors.base import BaseDetector
-from edge.detectors.cached_detector import CachedDetector, compute_cache_key
+from edge.detectors.cached_detector import CachedDetector
 from edge.detectors.trt_detector import TrtDetector
 from edge.detectors.ultralytics_detector import UltralyticsDetector
 from edge.ingest import VideoFileSource
 from eval.class_mapping import (
-    CLASS_MAP_VERSION,
     VEHICLE_CANONICAL_CLS_IDS,
     filter_detections_by_class,
 )
+from eval.detector_resolver import resolve_eval_detector
 from eval.mtmc_metrics import MTMCBox, MTMCEvalResult, evaluate_mtmc
 from tracking.mtmc.gallery import (
     GalleryEntry,
@@ -190,50 +190,12 @@ def _resolve_detector(
     cfg: Mapping[str, Any],
     detector: BaseDetector | None,
 ) -> tuple[BaseDetector, dict[str, Any], str]:
-    det_cfg = dict(cfg.get("detector", {}))
-    if detector is None:
-        det_type = str(det_cfg.get("type", "ultralytics")).strip().lower()
-        conf_floor = float(det_cfg.get("conf_floor", det_cfg.get("conf_thres", 0.10)))
-        if det_type == "ultralytics":
-            detector = UltralyticsDetector(
-                model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
-                imgsz=int(det_cfg.get("imgsz", 640)),
-                conf_floor=conf_floor,
-                iou=float(det_cfg.get("iou", 0.70)),
-                max_det=int(det_cfg.get("max_det", 500)),
-                agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
-                device=str(det_cfg.get("device", "cuda:0")),
-                use_half=bool(det_cfg.get("use_half", True)),
-            )
-        elif det_type == "trt":
-            detector = TrtDetector(
-                model_path=det_cfg.get("model_path"),
-                engine_path=det_cfg.get("engine_path"),
-                imgsz=int(det_cfg.get("imgsz", 640)),
-                conf_floor=conf_floor,
-                iou=float(det_cfg.get("iou", 0.70)),
-                max_det=int(det_cfg.get("max_det", 500)),
-                agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
-                device=str(det_cfg.get("device", "cuda:0")),
-                preprocess_mode=det_cfg.get("preprocess_mode", "cpu"),
-            )
-        else:
-            raise ValueError(f"Unsupported detector type: {det_type!r}")
-
-    if callable(getattr(detector, "cache_metadata", None)):
-        cache_meta = dict(detector.cache_metadata())  # type: ignore[attr-defined]
-    else:
-        cache_meta = {
-            **det_cfg,
-            "detector_class": type(detector).__name__,
-            "class_map_version": CLASS_MAP_VERSION,
-        }
-
-    if callable(getattr(detector, "cache_key", None)):
-        cache_key = str(detector.cache_key())  # type: ignore[attr-defined]
-    else:
-        cache_key = compute_cache_key(cache_meta)
-    return detector, cache_meta, cache_key
+    return resolve_eval_detector(
+        cfg,
+        detector,
+        ultralytics_cls=UltralyticsDetector,
+        trt_cls=TrtDetector,
+    )
 
 
 def _resolve_reid_embedder(

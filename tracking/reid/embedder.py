@@ -150,6 +150,22 @@ def extract_bbox_crop(
     return np.ascontiguousarray(frame_bgr[y1:y2, x1:x2].copy())
 
 
+def _validate_crop_bgr(crop: np.ndarray, idx: int) -> None:
+    """Validate that a crop is a non-empty 3-channel uint8 BGR ndarray."""
+    if (
+        not isinstance(crop, np.ndarray)
+        or crop.dtype != np.uint8
+        or crop.ndim != 3
+        or crop.shape[2] != 3
+        or crop.shape[0] < 1
+        or crop.shape[1] < 1
+    ):
+        raise ValueError(
+            f"Crop at index {idx} must be a non-empty 3-channel uint8 ndarray, "
+            f"got {type(crop).__name__}"
+        )
+
+
 def preprocess_crops_nchw(
     crops_bgr: Sequence[np.ndarray],
     input_size_hw: tuple[int, int],
@@ -174,18 +190,7 @@ def preprocess_crops_nchw(
     batch = np.empty((len(crops_bgr), 3, target_h, target_w), dtype=np.float32)
 
     for idx, crop in enumerate(crops_bgr):
-        if (
-            not isinstance(crop, np.ndarray)
-            or crop.dtype != np.uint8
-            or crop.ndim != 3
-            or crop.shape[2] != 3
-            or crop.shape[0] < 1
-            or crop.shape[1] < 1
-        ):
-            raise ValueError(
-                f"Crop at index {idx} must be a non-empty 3-channel uint8 ndarray, "
-                f"got {type(crop).__name__}"
-            )
+        _validate_crop_bgr(crop, idx)
         resized = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         if use_rgb:
             resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
@@ -751,18 +756,7 @@ class TrtReIDEmbedder(BaseReIDEmbedder):
         ).view(1, 3, 1, 1)
 
         for idx, crop in enumerate(crops_chunk):
-            if (
-                not isinstance(crop, np.ndarray)
-                or crop.dtype != np.uint8
-                or crop.ndim != 3
-                or crop.shape[2] != 3
-                or crop.shape[0] < 1
-                or crop.shape[1] < 1
-            ):
-                raise ValueError(
-                    f"Crop at index {idx} must be a non-empty 3-channel uint8 ndarray, "
-                    f"got {type(crop).__name__}"
-                )
+            _validate_crop_bgr(crop, idx)
             t = torch_mod.from_numpy(np.ascontiguousarray(crop)).to(device=target_device)
             if self._to_rgb:
                 t = t.flip(-1)
@@ -779,9 +773,17 @@ class TrtReIDEmbedder(BaseReIDEmbedder):
         return batch_t
 
     def _infer_and_validate_chunk(self, chunk_tensor: Any, torch_mod: Any) -> np.ndarray:
-        output_name = self._runner.meta.output_names[0]
+        output_names = self._runner.meta.output_names
+        if not output_names:
+            raise ValueError("TensorRT Re-ID runner metadata has empty output_names")
+        output_name = output_names[0]
         outputs = self._runner.infer(chunk_tensor)
-        raw_out = outputs[output_name] if output_name in outputs else next(iter(outputs.values()))
+        if output_name not in outputs:
+            raise KeyError(
+                f"Expected TensorRT output binding {output_name!r} in runner outputs, "
+                f"got {sorted(outputs.keys())}"
+            )
+        raw_out = outputs[output_name]
         raw_np = raw_out.detach().to(dtype=torch_mod.float32, device="cpu").numpy()
         normed, valid_mask = normalize_and_validate_embeddings(
             raw_np, expected_dim=self._embedding_dim
@@ -806,15 +808,15 @@ class TrtReIDEmbedder(BaseReIDEmbedder):
         parts: list[np.ndarray] = []
 
         if self._preprocess_mode == "cpu":
-            tensor_np = preprocess_crops_nchw(
-                crops_bgr,
-                self._input_size_hw,
-                to_rgb=self._to_rgb,
-                mean=self._mean,
-                std=self._std,
-            )
-            for start in range(0, len(tensor_np), step):
-                chunk_np = np.ascontiguousarray(tensor_np[start : start + step])
+            for start in range(0, len(crops_bgr), step):
+                chunk_crops = crops_bgr[start : start + step]
+                chunk_np = preprocess_crops_nchw(
+                    chunk_crops,
+                    self._input_size_hw,
+                    to_rgb=self._to_rgb,
+                    mean=self._mean,
+                    std=self._std,
+                )
                 parts.append(self._infer_and_validate_chunk(torch.from_numpy(chunk_np), torch))
         else:
             import torch.nn.functional as F
@@ -912,15 +914,15 @@ def create_reid_embedder(cfg: Mapping[str, Any]) -> BaseReIDEmbedder:
         unknown = set(cfg.keys()) - _TRT_FACTORY_KEYS
         if unknown:
             raise ValueError(f"Unknown config keys for TRT Re-ID embedder: {sorted(unknown)}")
-        _resolve_trt_engine_path(model_path, engine_path, runner=None)
         hw_val = cfg.get("input_size_hw", (256, 256))
+        raw_device = cfg["device"] if "device" in cfg and cfg["device"] is not None else "cuda:0"
         return TrtReIDEmbedder(
             model_path=model_path,
             engine_path=engine_path,
             embedding_dim=cfg.get("embedding_dim", 512),
             input_size_hw=(hw_val[0], hw_val[1]) if isinstance(hw_val, Sequence) else hw_val,
             max_batch_size=cfg.get("max_batch_size", 32),
-            device=str(cfg.get("device") or "cuda:0"),
+            device=str(raw_device),
             preprocess_mode=cfg.get("preprocess_mode", "cpu"),
             to_rgb=cfg.get("to_rgb", True),
             mean=tuple(cfg.get("mean", (0.485, 0.456, 0.406))),

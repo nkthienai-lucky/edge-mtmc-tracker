@@ -366,14 +366,20 @@ class TrtDetector(BaseDetector):
         import torch
         import torchvision.ops as tv_ops
 
-        output_name = self._runner.meta.output_names[0]
+        output_names = self._runner.meta.output_names
+        if not output_names:
+            raise ValueError("TensorRT detector runner metadata has empty output_names")
+        output_name = output_names[0]
         results: list[Detection] = []
         for start in range(0, len(frames), self._max_batch):
             chunk = frames[start : start + self._max_batch]
             batch_tensor, geom_list = self._preprocess_chunk(chunk, torch)
             outputs = self._runner.infer(batch_tensor)
-            raw_out = (
-                outputs[output_name] if output_name in outputs else next(iter(outputs.values()))
-            )
+            if output_name not in outputs:
+                raise KeyError(
+                    f"Expected TensorRT output binding {output_name!r} in runner outputs, "
+                    f"got {sorted(outputs.keys())}"
+                )
+            raw_out = outputs[output_name]
             results.extend(self._postprocess_chunk(raw_out, geom_list, torch, tv_ops))
         return results
