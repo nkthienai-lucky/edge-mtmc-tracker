@@ -25,11 +25,48 @@ services:
 
   qdrant:
     image: qdrant/qdrant:v1.13.4
-    profiles: ["mtmc"]
+    profiles: ["mtmc", "central"]
     ports:
       - "6333:6333"
       - "6334:6334"
     volumes:
       - ./data/qdrant:/qdrant/storage
+    restart: unless-stopped
+    logging: *default-logging
+
+  central-mtmc:
+    build:
+      context: ..
+      dockerfile: ops/Dockerfile.central
+    profiles: ["central"]
+    depends_on:
+      - nats
+      - qdrant
+    ports:
+      - "8000:8000"
+    volumes:
+      - ${CENTRAL_TOPOLOGY_HOST_PATH:-../data/prepared/synthehicle/Town01-O-day/topology.yaml}:/app/config/topology.yaml:ro
+    environment:
+      NATS_URL: nats://nats:4222
+      QDRANT_URL: http://qdrant:6333
+      ENABLE_MTMC: "true"
+      TOPOLOGY_PATH: /app/config/topology.yaml
+      ST_D_MAX_NOMINAL_M: "4.5"
+      ST_D_MAX_OCCLUDED_M: "6.5"
+      MTMC_TAU_ONLINE: "0.55"
+      TRACK_TTL_MS: "60000"
+    mem_limit: 2g
+    restart: unless-stopped
+    logging: *default-logging
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["observability"]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     logging: *default-logging

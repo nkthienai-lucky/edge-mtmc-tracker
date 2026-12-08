@@ -51,6 +51,7 @@ class CentralNATSConsumer:
         active_tracks_gauge: Gauge | None = None,
         consumed_counter: Counter | None = None,
         offload_blocking: bool = False,
+        keyframe_process_duration_hist: Histogram | None = None,
     ) -> None:
         self._store = store
         self._nats_url = nats_url
@@ -62,6 +63,7 @@ class CentralNATSConsumer:
         self._active_tracks_gauge = active_tracks_gauge
         self._consumed_counter = consumed_counter
         self._offload_blocking = bool(offload_blocking)
+        self._keyframe_process_duration_hist = keyframe_process_duration_hist
 
         self._nc: NATSClient | None = None
         self._sub: Any = None
@@ -281,9 +283,14 @@ class CentralNATSConsumer:
                 self._store.apply_update(ev_update)
                 return True
             if event_type == "tracklet.keyframe":
-                ev_kf = TrackletKeyframeEvent.model_validate(payload)
-                self._store.apply_keyframe(ev_kf, recv_ts_ms=recv_ts_ms)
-                return True
+                kf_t0 = time.perf_counter()
+                try:
+                    ev_kf = TrackletKeyframeEvent.model_validate(payload)
+                    self._store.apply_keyframe(ev_kf, recv_ts_ms=recv_ts_ms)
+                    return True
+                finally:
+                    if self._keyframe_process_duration_hist is not None:
+                        self._keyframe_process_duration_hist.observe(time.perf_counter() - kf_t0)
             if event_type == "tracklet.closed":
                 ev_closed = TrackletClosedEvent.model_validate(payload)
                 self._store.apply_closed(ev_closed)
