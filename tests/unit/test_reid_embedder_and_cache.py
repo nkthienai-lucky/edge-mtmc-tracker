@@ -458,3 +458,43 @@ def test_reid_embedder_has_no_eager_heavy_imports() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"Subprocess failed: {proc.stderr or proc.stdout}"
+
+
+def test_torch_reid_embedder_loads_state_dict_deploy_checkpoint(tmp_path: Path) -> None:
+    """Verify TorchReIDEmbedder reconstructs torchvision ResNet state_dict deploy checkpoints."""
+    torch = pytest.importorskip("torch")
+    tv_models = pytest.importorskip("torchvision.models")
+
+    from tracking.reid.embedder import TorchReIDEmbedder
+
+    backbone = tv_models.resnet34(weights=None)
+    backbone.fc = torch.nn.Identity()
+    ckpt_path = tmp_path / "resnet34_deploy.pt"
+    torch.save(
+        {
+            "model_name": "resnet34",
+            "feat_dim": 512,
+            "state_dict": backbone.state_dict(),
+        },
+        ckpt_path,
+    )
+
+    emb = TorchReIDEmbedder(
+        model_path=ckpt_path,
+        embedding_dim=512,
+        input_size_hw=(256, 256),
+        device="cpu",
+        use_fp16=False,
+        to_rgb=False,
+    )
+    emb.warmup()
+    crop = np.full((64, 48, 3), 127, dtype=np.uint8)
+    out = emb.extract_batch([crop])
+    assert out.shape == (1, 512)
+    assert out.dtype == np.float32
+    assert np.isclose(np.linalg.norm(out[0]), 1.0, atol=1e-5)
+
+    bad_path = tmp_path / "bad_dict.pt"
+    torch.save({"foo": "bar"}, bad_path)
+    with pytest.raises(TypeError, match="Unsupported PyTorch checkpoint"):
+        TorchReIDEmbedder(model_path=bad_path, device="cpu", use_fp16=False)

@@ -503,6 +503,48 @@ class OnnxReIDEmbedder(BaseReIDEmbedder):
         }
 
 
+_SUPPORTED_TORCHVISION_RESNETS = frozenset({"resnet18", "resnet34", "resnet50", "resnet101", "resnet152"})
+
+
+def _build_torch_model_from_state_dict(
+    ckpt: dict[str, Any],
+    *,
+    embedding_dim: int,
+    model_path: Path,
+    jit_exc: Exception,
+) -> Any:
+    """Reconstruct a backbone nn.Module from a deploy state_dict checkpoint."""
+    import torch
+    import torchvision.models as tv_models
+
+    model_name = ckpt.get("model_name")
+    state_dict = ckpt.get("state_dict")
+    if not isinstance(model_name, str) or model_name not in _SUPPORTED_TORCHVISION_RESNETS:
+        raise TypeError(
+            f"Unsupported PyTorch checkpoint at {model_path}: expected TorchScript, "
+            f"nn.Module, or supported state_dict checkpoint (got model_name={model_name!r})"
+        ) from jit_exc
+    if not isinstance(state_dict, dict):
+        raise TypeError(
+            f"Unsupported PyTorch checkpoint at {model_path}: missing dict state_dict"
+        ) from jit_exc
+    feat_dim = ckpt.get("feat_dim")
+    if feat_dim is not None and int(feat_dim) != embedding_dim:
+        raise ValueError(
+            f"Checkpoint feat_dim={feat_dim} does not match embedding_dim={embedding_dim}"
+        )
+
+    builder = getattr(tv_models, model_name)
+    model = builder(weights=None)
+    model.fc = torch.nn.Identity()
+    cleaned_sd = {
+        k.removeprefix("module."): v
+        for k, v in state_dict.items()
+    }
+    model.load_state_dict(cleaned_sd, strict=True)
+    return model
+
+
 class TorchReIDEmbedder(BaseReIDEmbedder):
     """PyTorch Re-ID embedder with CUDA FP16 autocast support (e.g. RTX 5060 sm_120)."""
 
@@ -546,12 +588,20 @@ class TorchReIDEmbedder(BaseReIDEmbedder):
                 loaded_model = torch.jit.load(str(self._model_path), map_location="cpu")
             except RuntimeError as jit_exc:
                 obj = torch.load(str(self._model_path), map_location="cpu", weights_only=False)
-                if not isinstance(obj, torch.nn.Module):
+                if isinstance(obj, torch.nn.Module):
+                    loaded_model = obj
+                elif isinstance(obj, dict):
+                    loaded_model = _build_torch_model_from_state_dict(
+                        obj,
+                        embedding_dim=self._embedding_dim,
+                        model_path=self._model_path,
+                        jit_exc=jit_exc,
+                    )
+                else:
                     raise TypeError(
                         f"Unsupported PyTorch checkpoint at {self._model_path}: expected "
                         "TorchScript or nn.Module"
                     ) from jit_exc
-                loaded_model = obj
 
         resolved_device = (
             device if device is not None else ("cuda:0" if torch.cuda.is_available() else "cpu")
