@@ -222,10 +222,11 @@ def test_qdrant_gallery_cv_mtmc_002_falls_back_to_shadow_and_reconciles() -> Non
         uid="C02:2#1", global_id="G000002", cam_id="C02", local_id=2, emb=v2
     )
 
-    # Initial healthy upsert
+    # Initial healthy upsert (default upsert_wait=False)
     gallery.upsert(e1)
     assert gallery.size() == 1
     mock_client.upsert.assert_called_once()
+    assert mock_client.upsert.call_args.kwargs["wait"] is False
 
     # Simulate Qdrant outage with UnexpectedResponse on upsert
     mock_client.upsert.side_effect = UnexpectedResponse(
@@ -296,6 +297,69 @@ def test_qdrant_gallery_cv_mtmc_002_falls_back_to_shadow_and_reconciles() -> Non
     q_hits = gallery.search(v2, top_k=5)
     assert [h.tracklet_instance_uid for h in q_hits] == ["C02:2#1"]
     mock_client.query_points.assert_called_once()
+
+
+def test_qdrant_gallery_upsert_wait_and_ddl_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    import qdrant_client
+
+    v1 = _unit_vec(11)
+    entry = _make_entry(uid="C01:1#1", global_id="G000001", cam_id="C01", local_id=1, emb=v1)
+
+    # 1) Explicit upsert_wait=True passes wait=True while default passes wait=False
+    mock_default = MagicMock()
+    mock_default.collection_exists.return_value = True
+    g_default = QdrantVectorGallery(collection_name="test_wait_false", client=mock_default)
+    g_default.upsert(entry)
+    assert mock_default.upsert.call_args.kwargs["wait"] is False
+
+    mock_wait = MagicMock()
+    mock_wait.collection_exists.return_value = True
+    g_wait = QdrantVectorGallery(
+        collection_name="test_wait_true", client=mock_wait, upsert_wait=True
+    )
+    g_wait.upsert(entry)
+    assert mock_wait.upsert.call_args.kwargs["wait"] is True
+
+    # 2) ddl_timeout validation
+    with pytest.raises(ValueError):
+        QdrantVectorGallery(ddl_timeout=0.0)
+    with pytest.raises(TypeError):
+        QdrantVectorGallery(ddl_timeout=True)  # type: ignore[arg-type]
+
+    # 3) Cold DDL uses temporary client with ddl_timeout=15.0 and closes it,
+    #    while runtime client keeps timeout=1.0 for upsert/search.
+    created_clients: list[tuple[dict[str, object], MagicMock]] = []
+
+    def _fake_qdrant_client(**kwargs: object) -> MagicMock:
+        cli = MagicMock()
+        cli.collection_exists.return_value = False
+        created_clients.append((dict(kwargs), cli))
+        return cli
+
+    monkeypatch.setattr(qdrant_client, "QdrantClient", _fake_qdrant_client)
+
+    g_live = QdrantVectorGallery(
+        url="http://127.0.0.1:6333",
+        collection_name="test_ddl_timeout",
+        timeout=1.0,
+        ddl_timeout=15.0,
+        auto_connect=True,
+    )
+    assert g_live.is_healthy is True
+    assert len(created_clients) == 2
+
+    runtime_kwargs, runtime_cli = created_clients[0]
+    ddl_kwargs, ddl_cli = created_clients[1]
+    assert runtime_kwargs["timeout"] == pytest.approx(1.0)
+    assert ddl_kwargs["timeout"] == pytest.approx(15.0)
+    ddl_cli.create_collection.assert_called_once()
+    assert ddl_cli.create_payload_index.call_count == 6
+    ddl_cli.close.assert_called_once()
+    runtime_cli.create_collection.assert_not_called()
+
+    g_live.upsert(entry)
+    runtime_cli.upsert.assert_called_once()
+    assert runtime_cli.upsert.call_args.kwargs["wait"] is False
 
 
 def test_online_associator_merges_valid_cross_cam_and_isolates_local_id_reuse() -> None:

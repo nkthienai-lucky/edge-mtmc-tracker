@@ -6,8 +6,9 @@ import math
 import threading
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -291,6 +292,7 @@ class QdrantVectorGallery(VectorGallery):
         collection_name: str = "mtmc_tracklets",
         embedding_dim: int = 512,
         timeout: float = 1.0,
+        ddl_timeout: float = 15.0,
         logger: StructuredLogger | None = None,
         client: Any | None = None,
         auto_connect: bool = False,
@@ -302,8 +304,10 @@ class QdrantVectorGallery(VectorGallery):
         self._collection_name = collection_name
         self.embedding_dim = _validate_positive_int(embedding_dim, "embedding_dim")
         self._timeout = _validate_positive_float(timeout, "timeout")
+        self._ddl_timeout = _validate_positive_float(ddl_timeout, "ddl_timeout")
         self._logger = logger
         self._client = client
+        self._injected_client = client is not None
         self._upsert_wait = bool(upsert_wait)
         self._shadow = InMemoryVectorGallery(embedding_dim=self.embedding_dim)
         self._pending_deletes: set[str] = set()
@@ -333,15 +337,35 @@ class QdrantVectorGallery(VectorGallery):
                 context={"operation": operation, "collection": self._collection_name},
             )
 
+    def _build_client(self, *, timeout: float) -> Any:
+        from qdrant_client import QdrantClient
+
+        if self._url:
+            return QdrantClient(url=self._url, timeout=timeout, check_compatibility=False)
+        return QdrantClient(
+            host=self._host,
+            port=self._port,
+            timeout=timeout,
+            check_compatibility=False,
+        )
+
     def _get_or_create_client(self) -> Any:
         if self._client is None:
-            from qdrant_client import QdrantClient
-
-            if self._url:
-                self._client = QdrantClient(url=self._url, timeout=self._timeout)
-            else:
-                self._client = QdrantClient(host=self._host, port=self._port, timeout=self._timeout)
+            self._client = self._build_client(timeout=self._timeout)
         return self._client
+
+    def _run_ddl(self, fn: Callable[[Any], None]) -> None:
+        if self._injected_client and self._client is not None:
+            fn(self._client)
+            return
+        ddl_client = self._build_client(timeout=self._ddl_timeout)
+        try:
+            fn(ddl_client)
+        finally:
+            close_fn = getattr(ddl_client, "close", None)
+            if callable(close_fn):
+                with suppress(Exception):
+                    close_fn()
 
     def _ensure_collection_unlocked(self, client: Any) -> None:
         from qdrant_client import models
@@ -394,8 +418,8 @@ class QdrantVectorGallery(VectorGallery):
         """Ensure Qdrant collection and payload indexes exist (non-fatal on failure)."""
         with self._lock:
             try:
-                client = self._get_or_create_client()
-                self._ensure_collection_unlocked(client)
+                self._get_or_create_client()
+                self._run_ddl(self._ensure_collection_unlocked)
                 self._is_healthy = True
                 return True
             except Exception as exc:  # noqa: BLE001
@@ -574,12 +598,15 @@ class QdrantVectorGallery(VectorGallery):
         with self._lock:
             try:
                 client = self._get_or_create_client()
-                if self._pending_clear:
-                    if client.collection_exists(self._collection_name):
-                        client.delete_collection(collection_name=self._collection_name)
-                    self._pending_clear = False
 
-                self._ensure_collection_unlocked(client)
+                def _reconcile_ddl(ddl_client: Any) -> None:
+                    if self._pending_clear:
+                        if ddl_client.collection_exists(self._collection_name):
+                            ddl_client.delete_collection(collection_name=self._collection_name)
+                        self._pending_clear = False
+                    self._ensure_collection_unlocked(ddl_client)
+
+                self._run_ddl(_reconcile_ddl)
 
                 if self._pending_deletes:
                     from qdrant_client import models
@@ -622,9 +649,12 @@ class QdrantVectorGallery(VectorGallery):
                 self._pending_clear = True
                 return
             try:
-                if self._client.collection_exists(self._collection_name):
-                    self._client.delete_collection(collection_name=self._collection_name)
-                self._ensure_collection_unlocked(self._client)
+                def _clear_ddl(ddl_client: Any) -> None:
+                    if ddl_client.collection_exists(self._collection_name):
+                        ddl_client.delete_collection(collection_name=self._collection_name)
+                    self._ensure_collection_unlocked(ddl_client)
+
+                self._run_ddl(_clear_ddl)
                 self._pending_clear = False
             except Exception as exc:  # noqa: BLE001
                 self._pending_clear = True

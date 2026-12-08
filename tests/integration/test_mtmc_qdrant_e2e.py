@@ -92,19 +92,10 @@ def test_mtmc_nats_qdrant_e2e_association_search_and_latency() -> None:
     veh_vecs = {idx: _make_unit_embedding(seed=1000 + idx) for idx in range(1, 5)}
 
     async def run_e2e() -> None:
-        from qdrant_client import QdrantClient
-
-        qdrant_client = QdrantClient(
-            url="http://127.0.0.1:6333",
-            timeout=15.0,
-            check_compatibility=False,
-        )
         gallery = QdrantVectorGallery(
             url="http://127.0.0.1:6333",
             collection_name=collection_name,
             embedding_dim=512,
-            timeout=15.0,
-            client=qdrant_client,
             auto_connect=False,
         )
         st_graph = SpatioTemporalGraph(topology=topology)
@@ -376,6 +367,16 @@ def test_mtmc_nats_qdrant_e2e_association_search_and_latency() -> None:
                             await nc.close()
                 # Clean up Qdrant collection
                 with suppress(Exception):
-                    qdrant_client.delete_collection(collection_name=collection_name)
+                    from qdrant_client import QdrantClient
+
+                    cleanup_client = QdrantClient(
+                        url="http://127.0.0.1:6333",
+                        timeout=15.0,
+                        check_compatibility=False,
+                    )
+                    try:
+                        cleanup_client.delete_collection(collection_name=collection_name)
+                    finally:
+                        cleanup_client.close()
 
     asyncio.run(run_e2e())
