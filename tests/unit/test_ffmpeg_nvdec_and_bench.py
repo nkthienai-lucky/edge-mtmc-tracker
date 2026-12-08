@@ -10,6 +10,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Self
 
 import cv2
 import numpy as np
@@ -1308,8 +1309,15 @@ payload_bytes_total 327680
         }
 
     # 8 samples: warmup 20s, 4 cams, 8 KB/s/cam = 32768 B/s total
+    zero_buckets = [
+        (0.005, 0.0),
+        (0.01, 0.0),
+        (0.02, 0.0),
+        (0.05, 0.0),
+        (float("inf"), 0.0),
+    ]
     healthy_samples = [
-        _make_sample(0.0, fps=10.0, payload_bytes=0.0, rss_mb=160.0, active_tracks=4, gallery_size=5),
+        _make_sample(0.0, fps=10.0, payload_bytes=0.0, rss_mb=160.0, active_tracks=4, gallery_size=5, kf_buckets=zero_buckets),
         _make_sample(10.0, fps=20.0, payload_bytes=327680.0, rss_mb=175.0, active_tracks=10, gallery_size=12),
         _make_sample(20.0, fps=29.8, payload_bytes=655360.0, rss_mb=180.0, active_tracks=14, gallery_size=20),
         _make_sample(30.0, fps=30.0, payload_bytes=983040.0, rss_mb=181.2, active_tracks=15, gallery_size=24),
@@ -1326,6 +1334,7 @@ payload_bytes_total 327680
     assert ok_res["peak_total_gpu_used_mb"] < 6656.0
     assert ok_res["avg_wire_kbps_per_cam"] == pytest.approx(8.0)
     assert ok_res["central_keyframe_p95_ms"] == pytest.approx(16.25)
+    assert ok_res["central_keyframe_delta"] == 100
     assert ok_res["rss_stable"] is True
 
     # Failure 1: avg_fps_per_stream < 25.0 (post-warmup)
@@ -1362,7 +1371,8 @@ mtmc_keyframe_process_duration_seconds_bucket{le="+Inf"} 100
         "mtmc_keyframe_process_duration_seconds"
     ]
     slow_central = [dict(s) for s in healthy_samples]
-    for s in slow_central:
+    slow_central[0]["keyframe_latency_buckets"] = [(0.02, 0.0), (0.05, 0.0), (0.075, 0.0), (float("inf"), 0.0)]
+    for s in slow_central[1:]:
         s["keyframe_latency_buckets"] = slow_buckets
     res_p95 = bench_edge.evaluate_soak_gates(slow_central, num_cams=4, warmup_sec=20.0)
     assert res_p95["passed"] is False
@@ -1386,4 +1396,490 @@ mtmc_keyframe_process_duration_seconds_bucket{le="+Inf"} 100
     assert res_tracks["passed"] is False
     assert res_tracks["tracks_stable"] is False
     assert "tracks_stable" in res_tracks["failed_gates"]
+
+
+def test_bench_histogram_quantile_zero_delta_and_counter_reset() -> None:
+    from eval import bench_edge
+
+    warm_buckets = [
+        (0.005, 70.0),
+        (0.01, 90.0),
+        (0.02, 98.0),
+        (0.05, 100.0),
+        (float("inf"), 100.0),
+    ]
+    # Zero-delta against warm Central MUST return 0.0 rather than falling back to warm counts
+    assert (
+        bench_edge.compute_histogram_quantile_ms(
+            warm_buckets, 0.95, baseline_buckets=warm_buckets
+        )
+        == 0.0
+    )
+
+    # Counter reset (last_total < base_total) MUST fall back to cumulative last_buckets
+    reset_buckets = [
+        (0.005, 10.0),
+        (0.01, 18.0),
+        (0.02, 20.0),
+        (0.05, 20.0),
+        (float("inf"), 20.0),
+    ]
+    reset_p95 = bench_edge.compute_histogram_quantile_ms(
+        reset_buckets, 0.95, baseline_buckets=warm_buckets
+    )
+    assert reset_p95 == pytest.approx(15.0)
+
+    # evaluate_soak_gates flags zero-delta soak as failed with central_keyframe_delta == 0
+    zero_delta_samples = [
+        {
+            "elapsed_sec": float(i * 10),
+            "edge_fps_by_cam": {"C01": 30.0},
+            "avg_fps_per_stream": 30.0,
+            "total_gpu_used_mb": 2000.0,
+            "payload_bytes_total": float(i * 10 * 1024),
+            "central_rss_mb": 180.0,
+            "active_global_tracks": 2,
+            "gallery_size": 2,
+            "keyframe_latency_buckets": warm_buckets,
+        }
+        for i in range(4)
+    ]
+    gate_res = bench_edge.evaluate_soak_gates(zero_delta_samples, num_cams=1, warmup_sec=10.0)
+    assert gate_res["central_keyframe_delta"] == 0
+    assert gate_res["central_keyframe_p95_ms"] == 0.0
+    assert gate_res["passed"] is False
+    assert "central_keyframe_delta" in gate_res["failed_gates"]
+
+
+def test_bench_collect_sample_vehicle_crops_parses_frame_id_and_vehicle_class(tmp_path: Path) -> None:
+    from eval import bench_edge
+
+    scene_dir = tmp_path / "Town01-O-day"
+    cam_dir = scene_dir / "C01"
+    cam_dir.mkdir(parents=True)
+    video_path = cam_dir / "video.mp4"
+
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64))
+    assert writer.isOpened()
+    try:
+        for fid in range(1, 6):
+            frame = np.zeros((64, 64, 3), dtype=np.uint8)
+            if fid == 3:
+                frame[4:32, 4:32] = (20, 180, 40)
+            elif fid == 2:
+                frame[4:32, 4:32] = (200, 10, 10)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    # parts[1]=global_id (99 > 5 frames), parts[2]=frame_id (3), parts[9]=canonical_cls_id
+    # Row with cls_id=0 (person) on frame 2 MUST be filtered out; C02 MUST be ignored.
+    (scene_dir / "gt_mtmc.txt").write_text(
+        "C01, 100, 2, 4, 4, 28, 28, 1, 1, 0\n"
+        "C02, 50, 3, 4, 4, 28, 28, 1, 1, 2\n"
+        "C01, 99, 3, 4, 4, 28, 28, 1, 1, 2\n",
+        encoding="utf-8",
+    )
+
+    crops = bench_edge._collect_sample_vehicle_crops(scene_dir, max_crops=8)
+    assert len(crops) == 1
+    assert crops[0].shape == (28, 28, 3)
+    mean_bgr = crops[0].mean(axis=(0, 1))
+    # Frame 3 box was painted (B=20, G=180, R=40); ensure G channel clearly dominates
+    assert mean_bgr[1] > 140.0
+    assert mean_bgr[0] < 60.0
+
+
+def test_bench_run_batch_loop_with_real_lazy_quality_gate_and_nvdec_fallback(monkeypatch) -> None:
+    from eval import bench_edge
+    from tracking.types import Detection
+
+    class _FakeSource:
+        def __init__(self, cam_id: str, frames: list[np.ndarray], *, fps: float, fallback: bool) -> None:
+            self.cam_id = cam_id
+            self.fps = fps
+            self.using_opencv_fallback = fallback
+            self._frames = list(frames)
+            self._idx = 0
+            self.opened = False
+            self.closed = False
+
+        def open(self) -> None:
+            self.opened = True
+
+        def read(self) -> FramePacket | None:
+            if self._idx >= len(self._frames):
+                return None
+            img = self._frames[self._idx]
+            self._idx += 1
+            return FramePacket(
+                cam_id=self.cam_id,
+                frame_id=self._idx,
+                ts_ms=(self._idx - 1) * int(1000.0 / self.fps),
+                fps=self.fps,
+                image_bgr=img,
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakeDetector:
+        _preprocess_mode = "gpu"
+
+        def __init__(self) -> None:
+            self.warmed = False
+            self.calls = 0
+
+        def warmup(self) -> None:
+            self.warmed = True
+
+        def _preprocess_chunk(self, frames: list[np.ndarray]) -> list[np.ndarray]:
+            return frames
+
+        def predict_batch(self, frames: list[np.ndarray]) -> list[Detection]:
+            self.calls += 1
+            _ = self._preprocess_chunk(frames)
+            # Emit stable high-conf detection for frames 1..6, then empty for frames 7..10 to trigger close
+            if self.calls <= 6:
+                return [
+                    Detection(
+                        xyxy=np.array([[20.0, 20.0, 100.0, 100.0]], dtype=np.float32),
+                        conf=np.array([0.92], dtype=np.float32),
+                        cls_id=np.array([2], dtype=np.int64),
+                    )
+                    for _ in frames
+                ]
+            return [empty_detection() for _ in frames]
+
+    class _FakeReID:
+        _preprocess_mode = "gpu"
+
+        def __init__(self) -> None:
+            self.warmed = False
+            self.batch_calls: list[int] = []
+
+        def warmup(self) -> None:
+            self.warmed = True
+
+        def _preprocess_gpu_chunk(self, crops: list[np.ndarray]) -> list[np.ndarray]:
+            return crops
+
+        def extract_batch(self, crops: list[np.ndarray]) -> np.ndarray:
+            _ = self._preprocess_gpu_chunk(crops)
+            self.batch_calls.append(len(crops))
+            return np.ones((len(crops), 512), dtype=np.float32)
+
+    sync_calls = 0
+
+    def fake_sync() -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", fake_sync)
+
+    vram_seq = iter([1500.0, 1550.0, 1560.0])
+    monkeypatch.setattr(bench_edge, "_safe_read_gpu_vram_mb", lambda: next(vram_seq, 1560.0))
+
+    frames = [np.full((160, 160, 3), 120, dtype=np.uint8) for _ in range(10)]
+    src = _FakeSource("C01", frames, fps=25.0, fallback=True)
+    det = _FakeDetector()
+    reid = _FakeReID()
+
+    res = bench_edge._run_batch_loop(
+        cam_ids=["C01"],
+        sources=[src],
+        detector=det,
+        reid=reid,
+        lazy_reid_enabled=True,
+        idle_vram_mb=1000.0,
+    )
+
+    assert src.opened is True and src.closed is True
+    assert det.warmed is True and reid.warmed is True
+    assert res["frames_processed"] == 10
+    assert res["nvdec_fallback_cams"] == ["C01"]
+    assert res["baseline_vram_mb"] == pytest.approx(1000.0)
+    assert res["total_gpu_used_mb"] >= 1550.0
+    assert res["pipeline_vram_delta_mb"] == pytest.approx(res["total_gpu_used_mb"] - 1000.0)
+    # Track activates at frame 3 -> LazyQualityGate triggers TRACK_BIRTH once, commits,
+    # and throttles frames 4..6 (no quality delta >= 0.10 and < 2000ms refresh_interval_ms)
+    assert reid.batch_calls == [1]
+    # GPU preprocess CUDA sync called before & after _preprocess_chunk / _preprocess_gpu_chunk
+    assert sync_calls >= 22
+
+
+def test_bench_cli_out_writes_exact_path(tmp_path: Path, monkeypatch) -> None:
+    from eval import bench_edge
+
+    fake_res = {
+        "variant": "opencv_pytorch_fp32",
+        "batch_size": 1,
+        "frames_processed": 10,
+        "per_stream_fps": 20.0,
+        "total_fps": 20.0,
+        "decode_ms": {"p50": 1.0, "p95": 1.0, "mean": 1.0},
+        "preprocess_ms": {"p50": 0.0, "p95": 0.0, "mean": 0.0},
+        "infer_track_ms": {"p50": 10.0, "p95": 10.0, "mean": 10.0},
+        "total_ms": {"p50": 11.0, "p95": 11.0, "mean": 11.0},
+        "peak_ram_mb": 500.0,
+        "total_gpu_used_mb": 2000.0,
+        "pipeline_vram_delta_mb": 500.0,
+    }
+    monkeypatch.setattr(
+        bench_edge,
+        "_run_pipeline_variant",
+        lambda *, variant, batch_size, **_kwargs: {**fake_res, "variant": variant, "batch_size": batch_size},
+    )
+
+    custom_out = tmp_path / "custom_dir" / "my_custom_pipeline.json"
+    default_results_dir = tmp_path / "unused_results_dir"
+    rc = bench_edge.main(
+        [
+            "--mode",
+            "pipeline",
+            "--results-dir",
+            str(default_results_dir),
+            "--out",
+            str(custom_out),
+        ]
+    )
+    assert rc == 0
+    assert custom_out.is_file()
+    assert not default_results_dir.exists()
+    data = json.loads(custom_out.read_text(encoding="utf-8"))
+    assert data["result_path"] == str(custom_out)
+    assert Path(data["snapshot_path"]).parent == custom_out.parent
+
+
+def test_bench_run_soak_async_wiring_and_teardown(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+
+    from eval import bench_edge
+
+    # Setup edge_config with relative topology_path
+    cfg_dir = tmp_path / "edge_cfg"
+    cfg_dir.mkdir()
+    topo_file = cfg_dir / "topo.yaml"
+    topo_file.write_text("cameras: {}\nhomographies: {}\n", encoding="utf-8")
+    edge_cfg = cfg_dir / "edge.yaml"
+    edge_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "topology_path": "topo.yaml",
+                "nats": {"url": "nats://127.0.0.1:4222"},
+                "cameras": [
+                    {"cam_id": "C01", "rtsp_url": "rtsp://127.0.0.1:8554/C01"},
+                    {"cam_id": "C02", "rtsp_url": "rtsp://127.0.0.1:8554/C02"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cleanup_events: list[str] = []
+    seen_worker_cfgs: list[dict[str, object]] = []
+
+    class _FakeGallery:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def connect(self) -> bool:
+            return True
+
+        def close(self) -> None:
+            cleanup_events.append("gallery.close")
+
+    class _FakeQdrantClient:
+        def __init__(self, **_kwargs) -> None:
+            pass
+
+        def delete_collection(self, *, collection_name: str) -> None:
+            cleanup_events.append(f"qdrant.delete:{collection_name}")
+
+        def close(self) -> None:
+            cleanup_events.append("qdrant.close")
+
+    class _FakeJetStream:
+        async def delete_stream(self, name: str) -> None:
+            cleanup_events.append(f"nats.delete:{name}")
+
+    class _FakeNatsConn:
+        def jetstream(self) -> _FakeJetStream:
+            return _FakeJetStream()
+
+        async def close(self) -> None:
+            cleanup_events.append("nats.close")
+
+    class _FakeUvicornServer:
+        def __init__(self, _config) -> None:
+            self.should_exit = False
+
+        async def serve(self, sockets=None) -> None:
+            while not self.should_exit:
+                await asyncio.sleep(0.02)
+            cleanup_events.append("uvicorn.exit")
+
+    class _FakeEdgeWorker:
+        def __init__(self, cfg_dict: dict[str, object]) -> None:
+            seen_worker_cfgs.append(cfg_dict)
+            self.metrics_port = 19101
+
+        @classmethod
+        def from_config(cls, path: Path, **_kwargs) -> _FakeEdgeWorker:
+            return cls(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+        async def run(self, stop_event: asyncio.Event) -> None:
+            await stop_event.wait()
+
+        async def stop(self) -> None:
+            cleanup_events.append("worker.stop")
+
+    scrape_idx = 0
+
+    class _FakeAsyncClient:
+        def __init__(self, *, base_url: str, **_kwargs) -> None:
+            self.base_url = str(base_url)
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def get(self, path: str) -> httpx.Response:
+            nonlocal scrape_idx
+            req = httpx.Request("GET", f"{self.base_url}{path}")
+            if "19101" in self.base_url and path == "/metrics":
+                payload_b = scrape_idx * 1024
+                scrape_idx += 1
+                body = (
+                    'edge_fps{cam_id="C01"} 30.0\n'
+                    'edge_fps{cam_id="C02"} 30.0\n'
+                    f"payload_bytes_total {payload_b}\n"
+                )
+                return httpx.Response(200, text=body, request=req)
+            if path == "/health":
+                # Allow 503 on scrape while startup waits for 200
+                status = 200 if scrape_idx == 0 else 503
+                return httpx.Response(
+                    status,
+                    json={"status": "ok", "gallery_size": 4, "active_global_tracks": 2},
+                    request=req,
+                )
+            if path == "/metrics":
+                kf_count = 10 * max(1, scrape_idx)
+                body = (
+                    'mtmc_keyframe_process_duration_seconds_bucket{le="0.01"} '
+                    f"{kf_count}\n"
+                    'mtmc_keyframe_process_duration_seconds_bucket{le="+Inf"} '
+                    f"{kf_count}\n"
+                    "central_rss_mb 150.0\n"
+                    "active_global_tracks 2\n"
+                )
+                return httpx.Response(200, text=body, request=req)
+            raise AssertionError(f"Unexpected GET {self.base_url}{path}")
+
+    fake_sock = SimpleNamespace(close=lambda: cleanup_events.append("sock.close"))
+
+    import nats
+    import qdrant_client
+    import uvicorn
+
+    import central.api as central_api
+    import edge.main as edge_main
+    import tracking.mtmc as tracking_mtmc
+
+    monkeypatch.setattr(tracking_mtmc, "CameraTopology", SimpleNamespace(from_yaml=lambda _p: "TOPO"))
+    monkeypatch.setattr(tracking_mtmc, "QdrantVectorGallery", _FakeGallery)
+    monkeypatch.setattr(tracking_mtmc, "OnlineMTMCAssociator", lambda **_kw: "ASSOC")
+    monkeypatch.setattr(tracking_mtmc, "SpatioTemporalGraph", lambda **_kw: "ST")
+    monkeypatch.setattr(central_api, "create_app", lambda **_kw: "APP")
+    monkeypatch.setattr(uvicorn, "Server", _FakeUvicornServer)
+    monkeypatch.setattr(uvicorn, "Config", lambda *a, **kw: ("CFG", a, kw))
+    monkeypatch.setattr(edge_main, "EdgeWorker", _FakeEdgeWorker)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(nats, "connect", lambda _url: asyncio.sleep(0, result=_FakeNatsConn()))
+    monkeypatch.setattr(qdrant_client, "QdrantClient", _FakeQdrantClient)
+    monkeypatch.setattr(bench_edge, "_bind_ephemeral_socket", lambda: (fake_sock, 18000))
+    monkeypatch.setattr(bench_edge, "_probe_rtsp_ready", lambda _url: True)
+    monkeypatch.setattr(bench_edge, "_safe_read_gpu_vram_mb", lambda: 2100.0)
+
+    out_file = tmp_path / "soak_out.json"
+    res = asyncio.run(
+        bench_edge._run_soak_async(
+            edge_config=edge_cfg,
+            duration_sec=0.15,
+            sample_interval_sec=0.05,
+            warmup_sec=0.0,
+            central_url=None,
+            edge_metrics_url=None,
+            nats_url_override=None,
+            qdrant_url_override=None,
+            rtsp_base_override=None,
+            spawn_streams=False,
+            results_dir=tmp_path / "res",
+            out_path=out_file,
+            logger=bench_edge.get_logger("eval.bench_edge", stream=io.StringIO()),
+        )
+    )
+
+    assert out_file.is_file()
+    assert res["result_path"] == str(out_file)
+    assert seen_worker_cfgs[0]["topology_path"] == str(topo_file.resolve())
+    assert "worker.stop" in cleanup_events
+    assert "uvicorn.exit" in cleanup_events
+    assert "sock.close" in cleanup_events
+    assert "gallery.close" in cleanup_events
+    assert any(ev.startswith("nats.delete:") for ev in cleanup_events)
+    assert any(ev.startswith("qdrant.delete:") for ev in cleanup_events)
+
+    # Failure path: spawned stream_demo exits early with stderr captured -> surfaces stderr & tears down
+    cleanup_events.clear()
+    scrape_idx = 0
+    monkeypatch.setattr(bench_edge, "_probe_rtsp_ready", lambda _url: False)
+
+    class _EarlyExitProc:
+        def __init__(self, pid: int = 999999) -> None:
+            self.pid = pid
+            self.returncode = 1
+
+        def poll(self) -> int | None:
+            return 1
+
+    def fake_spawn(script: Path, root: Path, rtsp_base: str, *, stderr_path: Path | None = None):
+        if stderr_path is not None:
+            stderr_path.write_text("rtsp bind refused on 8554\n", encoding="utf-8")
+        return _EarlyExitProc()
+
+    monkeypatch.setattr(bench_edge, "_spawn_stream_demo", fake_spawn)
+    monkeypatch.setattr(bench_edge, "_stop_process_group", lambda _p: cleanup_events.append("stop_pg"))
+
+    with pytest.raises(RuntimeError, match="rtsp bind refused on 8554"):
+        asyncio.run(
+            bench_edge._run_soak_async(
+                edge_config=edge_cfg,
+                duration_sec=0.1,
+                sample_interval_sec=0.05,
+                warmup_sec=0.0,
+                central_url=None,
+                edge_metrics_url=None,
+                nats_url_override=None,
+                qdrant_url_override=None,
+                rtsp_base_override=None,
+                spawn_streams=True,
+                results_dir=tmp_path / "res",
+                out_path=out_file,
+                logger=bench_edge.get_logger("eval.bench_edge", stream=io.StringIO()),
+            )
+        )
+
+    assert "uvicorn.exit" in cleanup_events
+    assert "gallery.close" in cleanup_events
+    assert any(ev.startswith("nats.delete:") for ev in cleanup_events)
+    assert any(ev.startswith("qdrant.delete:") for ev in cleanup_events)
 

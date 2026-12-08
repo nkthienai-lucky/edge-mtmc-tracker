@@ -41,6 +41,7 @@ import yaml
 
 from common.errors import ErrorCode
 from common.logging import StructuredLogger, get_logger
+from eval.class_mapping import VEHICLE_CANONICAL_CLS_IDS
 from eval.run_mtmc_eval import run_mtmc_evaluation
 from eval.run_sct_eval import run_sct_eval
 
@@ -131,14 +132,19 @@ def _persist_results(
     results_dir: Path,
     mode: str,
     payload: dict[str, Any],
+    *,
+    out_path: Path | None = None,
 ) -> tuple[Path, Path]:
-    results_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC)
     ts_slug = now.strftime("%Y%m%dT%H%M%SZ")
-    canonical_path = results_dir / f"M4_{mode}.json"
-    snapshot_path = results_dir / f"M4_{mode}_{ts_slug}.json"
+    canonical_path = out_path if out_path is not None else results_dir / f"M4_{mode}.json"
+    target_dir = canonical_path.parent
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stem = canonical_path.stem
+    suffix = canonical_path.suffix or ".json"
+    snapshot_path = target_dir / f"{stem}_{ts_slug}{suffix}"
     if snapshot_path.exists():
-        snapshot_path = results_dir / f"M4_{mode}_{now.strftime('%Y%m%dT%H%M%S%fZ')}.json"
+        snapshot_path = target_dir / f"{stem}_{now.strftime('%Y%m%dT%H%M%S%fZ')}{suffix}"
     out = dict(payload)
     out["timestamp"] = now.isoformat()
     out["result_path"] = str(canonical_path)
@@ -285,13 +291,15 @@ def compute_histogram_quantile_ms(
         return 0.0
     ordered = sorted(buckets, key=lambda pair: pair[0])
     if baseline_buckets:
-        base_map = {float(le): float(cnt) for le, cnt in baseline_buckets}
-        delta_ordered = [
-            (float(le), max(0.0, float(cnt) - base_map.get(float(le), 0.0)))
-            for le, cnt in ordered
-        ]
-        if delta_ordered[-1][1] > 0.0:
-            ordered = delta_ordered
+        base_ordered = sorted(baseline_buckets, key=lambda pair: pair[0])
+        base_total = float(base_ordered[-1][1])
+        last_total = float(ordered[-1][1])
+        if last_total >= base_total:
+            base_map = {float(le): float(cnt) for le, cnt in base_ordered}
+            ordered = [
+                (float(le), max(0.0, float(cnt) - base_map.get(float(le), 0.0)))
+                for le, cnt in ordered
+            ]
 
     total = float(ordered[-1][1])
     if total <= 0.0:
@@ -351,6 +359,13 @@ def _check_tracks_stability(samples: Sequence[Mapping[str, Any]]) -> bool:
     )
 
 
+def _histogram_total(buckets: Sequence[tuple[float, float]]) -> float:
+    if not buckets:
+        return 0.0
+    ordered = sorted(buckets, key=lambda pair: float(pair[0]))
+    return float(ordered[-1][1])
+
+
 def evaluate_soak_gates(
     samples: Sequence[Mapping[str, Any]],
     *,
@@ -370,6 +385,7 @@ def evaluate_soak_gates(
             "peak_total_gpu_used_mb": 0.0,
             "avg_wire_kbps_per_cam": 0.0,
             "central_keyframe_p95_ms": 0.0,
+            "central_keyframe_delta": 0,
             "rss_stable": False,
             "tracks_stable": False,
             "rss_second_half_growth_mb": 0.0,
@@ -396,6 +412,13 @@ def evaluate_soak_gates(
 
     last_buckets = samples[-1].get("keyframe_latency_buckets") or []
     first_buckets = samples[0].get("keyframe_latency_buckets") if len(samples) >= 2 else None
+    last_total = _histogram_total(last_buckets)
+    if first_buckets:
+        base_total = _histogram_total(first_buckets)
+        delta_val = last_total - base_total if last_total >= base_total else last_total
+    else:
+        delta_val = last_total
+    central_keyframe_delta = round(max(0.0, delta_val))
     central_keyframe_p95_ms = compute_histogram_quantile_ms(
         last_buckets,
         0.95,
@@ -412,6 +435,8 @@ def evaluate_soak_gates(
         failed_gates.append("peak_total_gpu_used_mb")
     if avg_wire_kbps_per_cam > max_wire_kbps_per_cam:
         failed_gates.append("avg_wire_kbps_per_cam")
+    if central_keyframe_delta <= 0:
+        failed_gates.append("central_keyframe_delta")
     if central_keyframe_p95_ms > max_central_p95_ms:
         failed_gates.append("central_keyframe_p95_ms")
     if not rss_stable:
@@ -426,6 +451,7 @@ def evaluate_soak_gates(
         "peak_total_gpu_used_mb": peak_total_gpu_used_mb,
         "avg_wire_kbps_per_cam": avg_wire_kbps_per_cam,
         "central_keyframe_p95_ms": central_keyframe_p95_ms,
+        "central_keyframe_delta": central_keyframe_delta,
         "rss_stable": rss_stable,
         "tracks_stable": tracks_stable,
         "rss_second_half_growth_mb": rss_growth_mb,
@@ -536,11 +562,21 @@ def _collect_sample_vehicle_crops(scene_dir: Path, max_crops: int = 32) -> list[
 
         boxes_by_frame: dict[int, list[tuple[int, int, int, int]]] = {}
         for line in gt_path.read_text(encoding="utf-8").splitlines():
-            parts = line.strip().split(",")
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = [p.strip() for p in stripped.split(",")]
             if len(parts) < 7 or parts[0] != "C01":
                 continue
-            fid = int(parts[1])
-            x, y, w, h = int(float(parts[3])), int(float(parts[4])), int(float(parts[5])), int(float(parts[6]))
+            if len(parts) >= 10 and int(float(parts[9])) not in VEHICLE_CANONICAL_CLS_IDS:
+                continue
+            fid = int(float(parts[2]))
+            x, y, w, h = (
+                int(float(parts[3])),
+                int(float(parts[4])),
+                int(float(parts[5])),
+                int(float(parts[6])),
+            )
             if w >= 24 and h >= 24:
                 boxes_by_frame.setdefault(fid, []).append((x, y, w, h))
 
@@ -735,6 +771,36 @@ def _build_edge_components(
     return detector, reid
 
 
+def _wrap_preprocess_timer(
+    component: Any,
+    attr_name: str,
+    acc_box: list[float],
+    *,
+    use_cuda_sync: bool,
+    torch_mod: Any | None,
+) -> Any:
+    """Wrap a preprocessing method to accumulate elapsed ms (synchronizing CUDA if GPU-mode)."""
+    orig_fn = getattr(component, attr_name, None)
+    if not callable(orig_fn):
+        return None
+
+    def _timed(*args: Any, **kwargs: Any) -> Any:
+        if use_cuda_sync and torch_mod is not None:
+            torch_mod.cuda.synchronize()
+            t0 = time.perf_counter()
+            res = orig_fn(*args, **kwargs)
+            torch_mod.cuda.synchronize()
+            acc_box[0] += (time.perf_counter() - t0) * 1000.0
+            return res
+        t0 = time.perf_counter()
+        res = orig_fn(*args, **kwargs)
+        acc_box[0] += (time.perf_counter() - t0) * 1000.0
+        return res
+
+    setattr(component, attr_name, _timed)
+    return orig_fn
+
+
 def _run_batch_loop(
     *,
     cam_ids: Sequence[str],
@@ -743,14 +809,17 @@ def _run_batch_loop(
     reid: Any,
     lazy_reid_enabled: bool,
     max_frames: int | None = None,
+    idle_vram_mb: float | None = None,
 ) -> dict[str, Any]:
     """Execute unthrottled synchronized batch inference/tracking/ReID and collect stage metrics."""
     from tracking.reid.embedder import extract_bbox_crop
-    from tracking.reid.quality_gate import LazyQualityGate
+    from tracking.reid.quality_gate import KeyframeCandidate, LazyQualityGate
     from tracking.sct.factory import create_tracker
 
+    raw_fps = float(getattr(sources[0], "fps", 10.0)) if sources else 10.0
+    stream_fps = raw_fps if math.isfinite(raw_fps) and raw_fps > 0.0 else 10.0
     trackers = {
-        cid: create_tracker({"type": "improved", "use_cmc": False, "frame_rate": 10.0}, fps=10.0)
+        cid: create_tracker({"type": "improved", "use_cmc": False, "frame_rate": stream_fps}, fps=stream_fps)
         for cid in cam_ids
     }
     gates = {cid: LazyQualityGate() for cid in cam_ids} if lazy_reid_enabled else None
@@ -758,26 +827,28 @@ def _run_batch_loop(
     det_prep_ms_box = [0.0]
     reid_prep_ms_box = [0.0]
 
-    orig_det_prep = getattr(detector, "_preprocess_chunk", None)
-    orig_reid_prep = getattr(reid, "_preprocess_gpu_chunk", None)
+    try:
+        import torch as _torch
 
-    if callable(orig_det_prep):
-        def _timed_det_prep(*args: Any, **kwargs: Any) -> Any:
-            t0 = time.perf_counter()
-            res = orig_det_prep(*args, **kwargs)
-            det_prep_ms_box[0] += (time.perf_counter() - t0) * 1000.0
-            return res
+        cuda_avail = bool(_torch.cuda.is_available())
+    except Exception:  # noqa: BLE001
+        _torch = None
+        cuda_avail = False
 
-        detector._preprocess_chunk = _timed_det_prep  # type: ignore[method-assign]
-
-    if callable(orig_reid_prep):
-        def _timed_reid_prep(*args: Any, **kwargs: Any) -> Any:
-            t0 = time.perf_counter()
-            res = orig_reid_prep(*args, **kwargs)
-            reid_prep_ms_box[0] += (time.perf_counter() - t0) * 1000.0
-            return res
-
-        reid._preprocess_gpu_chunk = _timed_reid_prep  # type: ignore[method-assign]
+    orig_det_prep = _wrap_preprocess_timer(
+        detector,
+        "_preprocess_chunk",
+        det_prep_ms_box,
+        use_cuda_sync=cuda_avail and getattr(detector, "_preprocess_mode", "cpu") == "gpu",
+        torch_mod=_torch,
+    )
+    orig_reid_prep = _wrap_preprocess_timer(
+        reid,
+        "_preprocess_gpu_chunk",
+        reid_prep_ms_box,
+        use_cuda_sync=cuda_avail and getattr(reid, "_preprocess_mode", "gpu") == "gpu",
+        torch_mod=_torch,
+    )
 
     decode_ms_list: list[float] = []
     prep_ms_list: list[float] = []
@@ -786,14 +857,17 @@ def _run_batch_loop(
     frames_processed = 0
     ticks = 0
     peak_ram_mb = _read_process_rss_mb()
+    nvdec_fallback_cams: list[str] = []
 
     try:
+        baseline_vram_mb = (
+            float(idle_vram_mb) if idle_vram_mb is not None else _safe_read_gpu_vram_mb()
+        )
         for src in sources:
             src.open()
         detector.warmup()
         reid.warmup()
-        baseline_vram_mb = _safe_read_gpu_vram_mb()
-        peak_vram_mb = baseline_vram_mb
+        peak_vram_mb = max(baseline_vram_mb, _safe_read_gpu_vram_mb())
 
         t_loop_start = time.perf_counter()
         while max_frames is None or ticks < max_frames:
@@ -815,24 +889,27 @@ def _run_batch_loop(
 
             t_trk0 = time.perf_counter()
             crops: list[np.ndarray] = []
+            pending_commits: list[tuple[str, KeyframeCandidate]] = []
             for pkt, det in zip(valid_packets, dets, strict=True):
-                active_tracks, _ = trackers[pkt.cam_id].update(
+                active_tracks, closed_events = trackers[pkt.cam_id].update(
                     det, frame_id=pkt.frame_id, ts_ms=pkt.ts_ms
                 )
                 if gates is not None:
                     gate = gates[pkt.cam_id]
-                    decisions = gate.evaluate_frame(
+                    candidates = gate.evaluate(
                         active_tracks,
-                        pkt.frame_id,
-                        pkt.ts_ms,
-                        pkt.image_bgr.shape[1],
-                        pkt.image_bgr.shape[0],
+                        frame_id=pkt.frame_id,
+                        ts_ms=pkt.ts_ms,
+                        frame_wh=(pkt.image_bgr.shape[1], pkt.image_bgr.shape[0]),
+                        frame_bgr=pkt.image_bgr,
                     )
-                    for tr, dec in zip(active_tracks, decisions, strict=True):
-                        if dec.should_extract:
-                            crop = extract_bbox_crop(pkt.image_bgr, tr.bbox_xywh)
-                            if crop is not None:
-                                crops.append(crop)
+                    gate.consume_fallback_updates()
+                    gate.on_tracks_closed(closed_events)
+                    for cand in candidates:
+                        crop = extract_bbox_crop(pkt.image_bgr, cand.bbox_xywh)
+                        if crop is not None:
+                            crops.append(crop)
+                            pending_commits.append((pkt.cam_id, cand))
                 else:
                     for tr in active_tracks:
                         crop = extract_bbox_crop(pkt.image_bgr, tr.bbox_xywh)
@@ -843,6 +920,14 @@ def _run_batch_loop(
             t_reid0 = time.perf_counter()
             if crops:
                 _ = reid.extract_batch(crops)
+                if gates is not None:
+                    for cid, cand in pending_commits:
+                        gates[cid].commit_keyframe(
+                            cand.local_id,
+                            ts_ms=cand.ts_ms,
+                            quality_score=cand.quality_score,
+                            trigger_reason=cand.trigger_reason,
+                        )
             reid_ms = (time.perf_counter() - t_reid0) * 1000.0
 
             prep_ms = det_prep_ms_box[0] + reid_prep_ms_box[0]
@@ -861,6 +946,11 @@ def _run_batch_loop(
         elapsed_sec = max(time.perf_counter() - t_loop_start, 1e-9)
         peak_vram_mb = max(peak_vram_mb, _safe_read_gpu_vram_mb())
         peak_ram_mb = max(peak_ram_mb, _read_process_rss_mb())
+        nvdec_fallback_cams = [
+            str(getattr(src, "cam_id", cid))
+            for cid, src in zip(cam_ids, sources, strict=True)
+            if bool(getattr(src, "using_opencv_fallback", False))
+        ]
     finally:
         if callable(orig_det_prep):
             detector._preprocess_chunk = orig_det_prep
@@ -885,6 +975,7 @@ def _run_batch_loop(
         "baseline_vram_mb": baseline_vram_mb,
         "total_gpu_used_mb": peak_vram_mb,
         "pipeline_vram_delta_mb": max(0.0, peak_vram_mb - baseline_vram_mb),
+        "nvdec_fallback_cams": nvdec_fallback_cams,
     }
 
 
@@ -913,6 +1004,7 @@ def _run_4stream_throughput_sweep(
 
     out: dict[str, dict[str, Any]] = {}
     for label, det_type, det_model, reid_backend, reid_model, use_half, lazy_enabled in specs:
+        idle_vram_mb = _safe_read_gpu_vram_mb()
         sources = [
             VideoFileSource(scene_dir / cid / "video.mp4", cam_id=cid) for cid in _CAM_IDS_4STREAM
         ]
@@ -932,6 +1024,7 @@ def _run_4stream_throughput_sweep(
                 reid=reid,
                 lazy_reid_enabled=lazy_enabled,
                 max_frames=max_frames,
+                idle_vram_mb=idle_vram_mb,
             )
         finally:
             del detector, reid
@@ -952,6 +1045,7 @@ def run_precision_benchmark(
     reid_onnx: Path,
     reid_trt: Path,
     results_dir: Path,
+    out_path: Path | None = None,
     max_frames: int | None = None,
     skip_visdrone: bool = False,
     skip_mtmc: bool = False,
@@ -1023,7 +1117,9 @@ def run_precision_benchmark(
     if visdrone_mixed_gate is not None:
         payload["visdrone_mixed_gate"] = visdrone_mixed_gate
 
-    canonical_path, _ = _persist_results(results_dir, "precision", payload)
+    canonical_path, _ = _persist_results(
+        results_dir, "precision", payload, out_path=out_path
+    )
     payload["result_path"] = str(canonical_path)
     return payload
 
@@ -1043,10 +1139,13 @@ def _run_pipeline_variant(
     reid_pt: Path,
     reid_trt: Path,
     max_frames: int | None = None,
+    logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
     from edge.ingest import FFmpegNVDECVideoSource, VideoFileSource
 
+    log = logger if logger is not None else _make_logger()
     cam_ids = _CAM_IDS_4STREAM[:batch_size]
+    idle_vram_mb = _safe_read_gpu_vram_mb()
     if variant == "opencv_pytorch_fp32":
         sources = [VideoFileSource(scene_dir / cid / "video.mp4", cam_id=cid) for cid in cam_ids]
         detector, reid = _build_edge_components(
@@ -1080,8 +1179,15 @@ def _run_pipeline_variant(
             reid=reid,
             lazy_reid_enabled=True,
             max_frames=max_frames,
+            idle_vram_mb=idle_vram_mb,
         )
         res["variant"] = variant
+        if variant == "nvdec_gpu_trt_fp16" and res.get("nvdec_fallback_cams"):
+            log.warning(
+                f"NVDEC fell back to OpenCV CPU decode on cameras: {res['nvdec_fallback_cams']}",
+                error_code=ErrorCode.CV_INGEST_001,
+                context={"nvdec_fallback_cams": res["nvdec_fallback_cams"]},
+            )
         return res
     finally:
         del detector, reid
@@ -1096,10 +1202,13 @@ def run_pipeline_benchmark(
     reid_pt: Path,
     reid_trt: Path,
     results_dir: Path,
+    out_path: Path | None = None,
     max_frames: int | None = None,
+    logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
     """Benchmark OpenCV+PyTorch FP32 vs FFmpeg NVDEC+GPU+TRT FP16 at B=1 and B=4."""
     repo_root = Path(__file__).resolve().parent.parent
+    log = logger if logger is not None else _make_logger()
 
     base_b1 = _run_pipeline_variant(
         variant="opencv_pytorch_fp32",
@@ -1110,6 +1219,7 @@ def run_pipeline_benchmark(
         reid_pt=reid_pt,
         reid_trt=reid_trt,
         max_frames=max_frames,
+        logger=log,
     )
     base_b4 = _run_pipeline_variant(
         variant="opencv_pytorch_fp32",
@@ -1120,6 +1230,7 @@ def run_pipeline_benchmark(
         reid_pt=reid_pt,
         reid_trt=reid_trt,
         max_frames=max_frames,
+        logger=log,
     )
     target_b1 = _run_pipeline_variant(
         variant="nvdec_gpu_trt_fp16",
@@ -1130,6 +1241,7 @@ def run_pipeline_benchmark(
         reid_pt=reid_pt,
         reid_trt=reid_trt,
         max_frames=max_frames,
+        logger=log,
     )
     target_b4 = _run_pipeline_variant(
         variant="nvdec_gpu_trt_fp16",
@@ -1140,6 +1252,7 @@ def run_pipeline_benchmark(
         reid_pt=reid_pt,
         reid_trt=reid_trt,
         max_frames=max_frames,
+        logger=log,
     )
 
     payload = {
@@ -1162,7 +1275,9 @@ def run_pipeline_benchmark(
             ),
         },
     }
-    canonical_path, _ = _persist_results(results_dir, "pipeline", payload)
+    canonical_path, _ = _persist_results(
+        results_dir, "pipeline", payload, out_path=out_path
+    )
     payload["result_path"] = str(canonical_path)
     return payload
 
@@ -1217,17 +1332,60 @@ def _probe_rtsp_ready(rtsp_url: str, timeout_sec: float = 2.0) -> bool:
     return isinstance(streams, list) and len(streams) > 0
 
 
-def _spawn_stream_demo(stream_script: Path, repo_root: Path, rtsp_base: str) -> subprocess.Popen[bytes]:
+def _spawn_stream_demo(
+    stream_script: Path,
+    repo_root: Path,
+    rtsp_base: str,
+    *,
+    stderr_path: Path | None = None,
+) -> subprocess.Popen[bytes]:
     env = {**os.environ, "RTSP_BASE": rtsp_base}
-    return subprocess.Popen(
-        ["bash", str(stream_script), "--cams", "4"],
-        cwd=str(repo_root),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    cmd = ["bash", str(stream_script), "--cams", "4"]
+    if stderr_path is None:
+        return subprocess.Popen(
+            cmd,
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    stderr_path.parent.mkdir(parents=True, exist_ok=True)
+    with stderr_path.open("wb") as err_fh:
+        return subprocess.Popen(
+            cmd,
+            cwd=str(repo_root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=err_fh,
+            start_new_session=True,
+        )
+
+
+def _read_stderr_tail(stderr_path: Path | None, max_chars: int = 2000) -> str:
+    if stderr_path is None or not stderr_path.is_file():
+        return ""
+    with suppress(OSError):
+        text = stderr_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            return ""
+        return text[-max_chars:]
+    return ""
+
+
+def _resolve_topology_path(raw_topology_path: Any, base_dir: Path) -> Path | None:
+    if not raw_topology_path or isinstance(raw_topology_path, bool):
+        return None
+    topo_path = Path(str(raw_topology_path))
+    if topo_path.is_file():
+        return topo_path.resolve()
+    if not topo_path.is_absolute():
+        rel_candidate = base_dir / topo_path
+        if rel_candidate.is_file():
+            return rel_candidate.resolve()
+    return topo_path
 
 
 def _stop_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -1249,13 +1407,21 @@ async def _wait_for_rtsp_streams(
     rtsp_base: str,
     *,
     stream_proc: subprocess.Popen[bytes] | None = None,
+    stream_stderr_path: Path | None = None,
+    logger: StructuredLogger | None = None,
     timeout_sec: float = 20.0,
 ) -> None:
     deadline = time.monotonic() + timeout_sec
     ready: set[str] = set()
     while time.monotonic() < deadline:
         if stream_proc is not None and stream_proc.poll() is not None:
-            raise RuntimeError(f"ops/stream_demo.sh exited early (rc={stream_proc.returncode})")
+            stderr_tail = _read_stderr_tail(stream_stderr_path)
+            msg = f"ops/stream_demo.sh exited early (rc={stream_proc.returncode})"
+            if stderr_tail:
+                msg = f"{msg}; stderr={stderr_tail}"
+            if logger is not None:
+                logger.error(msg, error_code=ErrorCode.CV_INGEST_001)
+            raise RuntimeError(msg)
         for cam_id in cam_ids:
             if cam_id not in ready and await asyncio.to_thread(
                 _probe_rtsp_ready, f"{rtsp_base.rstrip('/')}/{cam_id}"
@@ -1264,7 +1430,11 @@ async def _wait_for_rtsp_streams(
         if len(ready) == len(cam_ids):
             return
         await asyncio.sleep(0.3)
-    raise TimeoutError(f"Timed out waiting for RTSP streams {cam_ids}; ready={sorted(ready)}")
+    stderr_tail = _read_stderr_tail(stream_stderr_path)
+    msg = f"Timed out waiting for RTSP streams {cam_ids}; ready={sorted(ready)}"
+    if stderr_tail:
+        msg = f"{msg}; stderr={stderr_tail}"
+    raise TimeoutError(msg)
 
 
 def _extract_edge_sample(edge_prom_text: str, cam_ids: Sequence[str]) -> tuple[dict[str, float], float, float]:
@@ -1293,6 +1463,7 @@ async def _run_soak_async(
     rtsp_base_override: str | None,
     spawn_streams: bool,
     results_dir: Path,
+    out_path: Path | None = None,
     logger: StructuredLogger,
 ) -> dict[str, Any]:
     import nats
@@ -1311,6 +1482,7 @@ async def _run_soak_async(
     repo_root = Path(__file__).resolve().parent.parent
     raw_cfg: dict[str, Any] = dict(yaml.safe_load(edge_config.read_text(encoding="utf-8")) or {})
     cam_ids = [str(c["cam_id"]) for c in raw_cfg.get("cameras", [])] or list(_CAM_IDS_4STREAM)
+    topology_path = _resolve_topology_path(raw_cfg.get("topology_path"), edge_config.parent)
 
     nats_cfg = dict(raw_cfg.get("nats") or {})
     nats_url = nats_url_override or str(nats_cfg.get("url", "nats://127.0.0.1:4222"))
@@ -1331,6 +1503,7 @@ async def _run_soak_async(
     worker_stop = asyncio.Event()
     worker_task: asyncio.Task[None] | None = None
     stream_proc: subprocess.Popen[bytes] | None = None
+    stream_stderr_path: Path | None = None
 
     async def _stop_task(task: asyncio.Task[None] | None) -> None:
         if task is None:
@@ -1345,8 +1518,11 @@ async def _run_soak_async(
     try:
         # 1. Start or connect to Central
         if ephemeral_central:
-            topology_path = Path(str(raw_cfg.get("topology_path", "")))
-            topology = CameraTopology.from_yaml(topology_path) if topology_path.is_file() else None
+            topology = (
+                CameraTopology.from_yaml(topology_path)
+                if topology_path is not None and topology_path.is_file()
+                else None
+            )
             gallery = QdrantVectorGallery(
                 url=qdrant_url,
                 collection_name=ephemeral_collection,
@@ -1371,7 +1547,9 @@ async def _run_soak_async(
                 track_ttl_ms=60_000,
                 cleanup_interval_sec=2.0,
                 enable_nats=True,
-                topology_path=topology_path if topology_path.is_file() else None,
+                topology_path=(
+                    topology_path if topology_path is not None and topology_path.is_file() else None
+                ),
                 associator=associator,
             )
             sock, central_port = _bind_ephemeral_socket()
@@ -1386,6 +1564,9 @@ async def _run_soak_async(
         async with httpx.AsyncClient(base_url=active_central_url, timeout=10.0) as central_client:
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
+                if server_task is not None and server_task.done():
+                    await server_task
+                    raise RuntimeError("Ephemeral Central server exited unexpectedly during startup")
                 try:
                     resp = await central_client.get("/health")
                     if resp.status_code == 200 and resp.json().get("status") == "ok":
@@ -1398,25 +1579,43 @@ async def _run_soak_async(
 
             # 2. Ensure C01..C04 RTSP streams are live (spawn stream_demo.sh if requested & missing)
             streams_live = all(
-                await asyncio.to_thread(_probe_rtsp_ready, f"{rtsp_base.rstrip('/')}/{cid}")
-                for cid in cam_ids
+                await asyncio.gather(
+                    *(
+                        asyncio.to_thread(_probe_rtsp_ready, f"{rtsp_base.rstrip('/')}/{cid}")
+                        for cid in cam_ids
+                    )
+                )
             )
             if not streams_live and spawn_streams:
                 stream_script = repo_root / "ops" / "stream_demo.sh"
+                stream_stderr_path = Path(tempfile.gettempdir()) / f"m4_stream_demo_{suffix}.log"
                 stream_proc = await asyncio.to_thread(
-                    _spawn_stream_demo, stream_script, repo_root, rtsp_base
+                    _spawn_stream_demo,
+                    stream_script,
+                    repo_root,
+                    rtsp_base,
+                    stderr_path=stream_stderr_path,
                 )
                 await _wait_for_rtsp_streams(
-                    cam_ids, rtsp_base, stream_proc=stream_proc, timeout_sec=25.0
+                    cam_ids,
+                    rtsp_base,
+                    stream_proc=stream_proc,
+                    stream_stderr_path=stream_stderr_path,
+                    logger=logger,
+                    timeout_sec=25.0,
                 )
 
             # 3. Start EdgeWorker unless external edge_metrics_url provided
             if edge_metrics_url is None:
                 worker_cfg = copy.deepcopy(raw_cfg)
-                worker_cfg.setdefault("nats", {})["url"] = nats_url
+                nats_section = dict(worker_cfg.get("nats") or {})
+                nats_section["url"] = nats_url
                 if ephemeral_central:
-                    worker_cfg["nats"]["stream_name"] = ephemeral_stream
-                    worker_cfg["nats"]["subject_prefix"] = ephemeral_prefix
+                    nats_section["stream_name"] = ephemeral_stream
+                    nats_section["subject_prefix"] = ephemeral_prefix
+                worker_cfg["nats"] = nats_section
+                if topology_path is not None:
+                    worker_cfg["topology_path"] = str(topology_path)
                 worker_cfg["cameras"] = [
                     {"cam_id": cid, "rtsp_url": f"{rtsp_base.rstrip('/')}/{cid}"}
                     for cid in cam_ids
@@ -1436,6 +1635,10 @@ async def _run_soak_async(
                     if worker.metrics_port is not None and worker.metrics_port > 0:
                         break
                     await asyncio.sleep(0.1)
+                else:
+                    raise TimeoutError(
+                        f"Timed out waiting for EdgeWorker metrics_port > 0 (got {worker.metrics_port!r})"
+                    )
                 active_edge_url = f"http://127.0.0.1:{worker.metrics_port}"
             else:
                 active_edge_url = edge_metrics_url.rstrip("/")
@@ -1457,6 +1660,10 @@ async def _run_soak_async(
                         central_client.get("/metrics"),
                         central_client.get("/health"),
                     )
+                    edge_resp.raise_for_status()
+                    central_m_resp.raise_for_status()
+                    if central_h_resp.status_code not in (200, 503):
+                        central_h_resp.raise_for_status()
                     edge_fps_by_cam, avg_fps, payload_bytes = _extract_edge_sample(
                         edge_resp.text, cam_ids
                     )
@@ -1504,7 +1711,6 @@ async def _run_soak_async(
             num_cams=len(cam_ids),
             warmup_sec=warmup_sec,
         )
-        # Strip bulky raw buckets from persisted summary per sample only? Keep lightweight buckets or serialize tuples cleanly
         serializable_samples = [
             {
                 **{k: v for k, v in s.items() if k != "keyframe_latency_buckets"},
@@ -1525,7 +1731,9 @@ async def _run_soak_async(
             "summary": summary,
             "samples": serializable_samples,
         }
-        canonical_path, _ = _persist_results(results_dir, "soak", payload)
+        canonical_path, _ = _persist_results(
+            results_dir, "soak", payload, out_path=out_path
+        )
         payload["result_path"] = str(canonical_path)
         return payload
     finally:
@@ -1539,6 +1747,9 @@ async def _run_soak_async(
             try:
                 if stream_proc is not None:
                     _stop_process_group(stream_proc)
+                if stream_stderr_path is not None:
+                    with suppress(OSError):
+                        stream_stderr_path.unlink(missing_ok=True)
             finally:
                 try:
                     if server_task is not None:
@@ -1585,6 +1796,7 @@ def run_soak_benchmark(
     rtsp_base_override: str | None,
     spawn_streams: bool,
     results_dir: Path,
+    out_path: Path | None = None,
     logger: StructuredLogger | None = None,
 ) -> dict[str, Any]:
     """Run live 4-stream soak test synchronously via asyncio.run."""
@@ -1602,6 +1814,7 @@ def run_soak_benchmark(
             rtsp_base_override=rtsp_base_override,
             spawn_streams=spawn_streams,
             results_dir=results_dir,
+            out_path=out_path,
             logger=log,
         )
     )
@@ -1676,6 +1889,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Directory for persisted M4_*.json artifacts.",
     )
     parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional exact output JSON path (snapshot written alongside in parent dir).",
+    )
+    parser.add_argument(
         "--visdrone-config",
         type=Path,
         default=Path("configs/trackers/e2_nsa_kalman_visdrone.yaml"),
@@ -1730,6 +1949,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             reid_onnx=args.reid_onnx,
             reid_trt=args.reid_trt,
             results_dir=args.results_dir,
+            out_path=args.out,
             max_frames=args.max_frames,
             skip_visdrone=args.skip_visdrone,
             skip_mtmc=args.skip_mtmc,
@@ -1749,7 +1969,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             reid_pt=args.reid_pt,
             reid_trt=args.reid_trt,
             results_dir=args.results_dir,
+            out_path=args.out,
             max_frames=args.max_frames,
+            logger=log,
         )
         return 0
 
@@ -1765,6 +1987,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rtsp_base_override=args.rtsp_base,
         spawn_streams=not args.no_spawn_streams,
         results_dir=args.results_dir,
+        out_path=args.out,
         logger=log,
     )
     if args.strict_gate and not bool(res["summary"].get("passed", False)):
