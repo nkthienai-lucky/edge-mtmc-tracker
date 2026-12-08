@@ -31,6 +31,9 @@ from edge.main import EdgeWorker, _parse_args, _run_cli, read_process_vram_mb
 from edge.publisher import EdgeNATSPublisher
 from eval.generate_sample_clips import generate_colored_box_clip
 from tracking.sct.base import BaseTracker
+from tracking.sct.factory import create_tracker
+from tracking.sct.improved_tracker import ImprovedSCTTracker
+from tracking.sct.mod_gate import MOG2MotionGate
 from tracking.types import ClosedTrackEvent, Detection, FramePacket, TrackState
 
 
@@ -936,3 +939,632 @@ def test_edge_worker_validation_source_isolation_tick_gating_and_cli_ultralytics
     )
     assert captured_init["model_path"] == "models/custom.pt"
     assert captured_worker_args["worker"]._metrics_port is None  # type: ignore[union-attr]
+
+
+def test_edge_worker_preserves_3arg_mock_tracker_and_forwards_frame_bgr_for_cmc() -> None:
+    # 1. Strict 3-arg BaseTracker test double (requires_frame_bgr=False) runs without TypeError.
+    three_arg_calls: list[tuple[int, int]] = []
+
+    class StrictThreeArgTracker(BaseTracker):
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            three_arg_calls.append((frame_id, ts_ms))
+            return [], []
+
+        def flush_closed(self):
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    class SpyDetector(BaseDetector):
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames):
+            return [empty_detection() for _ in frames]
+
+    worker_3arg = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=SpyDetector(),
+        tracker_factory=lambda _fps: StrictThreeArgTracker(),
+        metrics_port=None,
+    )
+    frame_3arg = np.zeros((32, 32, 3), dtype=np.uint8)
+    outputs_3arg = worker_3arg._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=1, ts_ms=100, fps=15.0, image_bgr=frame_3arg)]
+    )
+    assert len(outputs_3arg) == 1
+    assert three_arg_calls == [(1, 100 + worker_3arg._mono_to_epoch_ms)]
+    assert worker_3arg._last_motion_active is True
+
+    # 2. Tracker with requires_frame_bgr=True receives frame_bgr and emits rate-limited CV_TRACK_003.
+    received_frames: list[np.ndarray | None] = []
+    reason_queue: list[str | None] = [
+        "insufficient_features",
+        "insufficient_features",
+        "insufficient_inliers",
+        None,
+    ]
+
+    class SpyCMCTracker(BaseTracker):
+        def __init__(self) -> None:
+            self._reason: str | None = None
+
+        @property
+        def requires_frame_bgr(self) -> bool:
+            return True
+
+        @property
+        def last_cmc_fallback_reason(self) -> str | None:
+            return self._reason
+
+        def update(
+            self,
+            detections: Detection,
+            frame_id: int,
+            ts_ms: int,
+            *,
+            frame_bgr: np.ndarray | None = None,
+            warp_matrix: np.ndarray | None = None,
+        ):
+            received_frames.append(frame_bgr)
+            self._reason = reason_queue.pop(0) if reason_queue else None
+            return [], []
+
+        def flush_closed(self):
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    now_sec = [0.0]
+    log_buf = io.StringIO()
+    logger = get_logger("edge.worker", clock=lambda: now_sec[0], stream=log_buf)
+    worker_spy_cmc = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=SpyDetector(),
+        tracker_factory=lambda _fps: SpyCMCTracker(),
+        logger=logger,
+        metrics_port=None,
+    )
+
+    f1 = np.full((32, 32, 3), 10, dtype=np.uint8)
+    f2 = np.full((32, 32, 3), 20, dtype=np.uint8)
+    f3 = np.full((32, 32, 3), 30, dtype=np.uint8)
+    f4 = np.full((32, 32, 3), 40, dtype=np.uint8)
+
+    worker_spy_cmc._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=1, ts_ms=100, fps=15.0, image_bgr=f1)]
+    )
+    now_sec[0] = 1.0  # within 10s rate-limit window -> suppressed
+    worker_spy_cmc._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=2, ts_ms=167, fps=15.0, image_bgr=f2)]
+    )
+    now_sec[0] = 11.0  # past 10s window -> emitted with suppressed_count == 1
+    worker_spy_cmc._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=3, ts_ms=233, fps=15.0, image_bgr=f3)]
+    )
+    now_sec[0] = 12.0  # reason is None -> no log
+    worker_spy_cmc._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=4, ts_ms=300, fps=15.0, image_bgr=f4)]
+    )
+
+    assert received_frames == [f1, f2, f3, f4]
+    assert received_frames[0] is f1
+    log_records = [json.loads(line) for line in log_buf.getvalue().strip().splitlines()]
+    assert len(log_records) == 2
+    assert log_records[0]["level"] == "WARNING"
+    assert log_records[0]["error_code"] == ErrorCode.CV_TRACK_003.value
+    assert log_records[0]["cam_id"] == "cam_01"
+    assert log_records[0]["frame_id"] == 1
+    assert log_records[0]["suppressed_count"] == 0
+    assert log_records[1]["error_code"] == ErrorCode.CV_TRACK_003.value
+    assert log_records[1]["frame_id"] == 3
+    assert log_records[1]["suppressed_count"] == 1
+
+    # 3. Real ImprovedSCTTracker(use_cmc=True) emits CV_TRACK_003 on blank frame fallback.
+    real_log_buf = io.StringIO()
+    real_logger = get_logger("edge.worker", clock=lambda: 0.0, stream=real_log_buf)
+    worker_real_cmc = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=SpyDetector(),
+        tracker_factory=lambda fps: create_tracker({"type": "improved", "use_cmc": True}, fps=fps),
+        logger=real_logger,
+        metrics_port=None,
+    )
+    blank = np.zeros((64, 64, 3), dtype=np.uint8)
+    worker_real_cmc._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=1, ts_ms=0, fps=15.0, image_bgr=blank)]
+    )
+    assert real_log_buf.getvalue() == ""  # frame 1 initializes prev_gray, no fallback
+    worker_real_cmc._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=2, ts_ms=67, fps=15.0, image_bgr=blank)]
+    )
+    assert worker_real_cmc._trackers["cam_01"].last_cmc_fallback_reason == "insufficient_features"
+    real_records = [json.loads(line) for line in real_log_buf.getvalue().strip().splitlines()]
+    assert len(real_records) == 1
+    assert real_records[0]["error_code"] == ErrorCode.CV_TRACK_003.value
+
+
+def test_edge_worker_mod_gate_keeps_motion_active_false_on_safety_refresh_and_holds_lost_tentative(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Partial batch & full skip batch with index-preserved mapping + Prometheus counter.
+    det_batches: list[list[np.ndarray]] = []
+    class RecordingDetector(BaseDetector):
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames):
+            det_batches.append(list(frames))
+            return [
+                Detection(
+                    xyxy=np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+                    conf=np.array([0.9], dtype=np.float32),
+                    cls_id=np.array([2], dtype=np.int64),
+                )
+                for _ in frames
+            ]
+
+    tracker_seen_dets: dict[str, list[tuple[int, int]]] = {"cam_01": [], "cam_02": []}
+
+    class RecordingTracker(BaseTracker):
+        def __init__(self, cam_id: str) -> None:
+            self._cam_id = cam_id
+
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            tracker_seen_dets[self._cam_id].append((frame_id, len(detections.xyxy)))
+            return [], []
+
+        def flush_closed(self):
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    gate_responses: dict[str, list[tuple[bool, float]]] = {
+        "cam_01": [(False, 0.001), (False, 0.001), (False, 0.001), (True, 0.08)],
+        "cam_02": [(True, 0.05), (False, 0.001)],
+    }
+
+    class StubGate:
+        def __init__(self, cam_id: str) -> None:
+            self._cam_id = cam_id
+            self.enabled = True
+            self.in_warmup = False
+            self.motion_ratio_threshold = 0.01
+
+        def should_detect(self, frame_bgr: np.ndarray, *, live_track_count: int) -> tuple[bool, float]:
+            return gate_responses[self._cam_id].pop(0)
+
+    cam_order = iter(["cam_01", "cam_02"])
+    w_partial = EdgeWorker(
+        cameras=[
+            {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"},
+            {"cam_id": "cam_02", "rtsp_url": "rtsp://unused/2"},
+        ],
+        detector=RecordingDetector(),
+        tracker_factory=lambda _fps: RecordingTracker(next(cam_order)),
+        mod_gate_factory=StubGate,
+        metrics_port=None,
+    )
+
+    f_c1 = np.full((32, 32, 3), 1, dtype=np.uint8)
+    f_c2 = np.full((32, 32, 3), 2, dtype=np.uint8)
+    w_partial._process_batch_sync(
+        [
+            FramePacket(cam_id="cam_01", frame_id=1, ts_ms=100, fps=15.0, image_bgr=f_c1),
+            FramePacket(cam_id="cam_02", frame_id=1, ts_ms=100, fps=15.0, image_bgr=f_c2),
+        ]
+    )
+    assert len(det_batches) == 1
+    assert len(det_batches[0]) == 1
+    assert det_batches[0][0] is f_c2
+    assert tracker_seen_dets == {"cam_01": [(1, 0)], "cam_02": [(1, 1)]}
+    assert w_partial.registry.get_sample_value(
+        "edge_mod_gate_skipped_frames_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(1.0)
+    assert w_partial.registry.get_sample_value(
+        "edge_mod_gate_skipped_frames_total", {"cam_id": "cam_02"}
+    ) == pytest.approx(0.0)
+    assert w_partial._last_motion_active is True
+
+    # Full skip batch -> predict_batch NOT called at all and _last_motion_active becomes False.
+    det_batches.clear()
+    w_partial._process_batch_sync(
+        [
+            FramePacket(cam_id="cam_01", frame_id=2, ts_ms=167, fps=15.0, image_bgr=f_c1),
+            FramePacket(cam_id="cam_02", frame_id=2, ts_ms=167, fps=15.0, image_bgr=f_c2),
+        ]
+    )
+    assert det_batches == []
+    assert tracker_seen_dets == {"cam_01": [(1, 0), (2, 0)], "cam_02": [(1, 1), (2, 0)]}
+    assert w_partial._last_motion_active is False
+    assert w_partial.registry.get_sample_value(
+        "edge_mod_gate_skipped_frames_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(2.0)
+    assert w_partial.registry.get_sample_value(
+        "edge_mod_gate_skipped_frames_total", {"cam_id": "cam_02"}
+    ) == pytest.approx(1.0)
+
+    # Same cam_id twice in one batch (index 0 skipped, index 1 active): index mapping must NOT overwrite by cam_id.
+    det_batches.clear()
+    f_c1_active = np.full((32, 32, 3), 3, dtype=np.uint8)
+    w_partial._process_batch_sync(
+        [
+            FramePacket(cam_id="cam_01", frame_id=3, ts_ms=233, fps=15.0, image_bgr=f_c1),
+            FramePacket(cam_id="cam_01", frame_id=4, ts_ms=300, fps=15.0, image_bgr=f_c1_active),
+        ]
+    )
+    assert len(det_batches) == 1
+    assert len(det_batches[0]) == 1
+    assert det_batches[0][0] is f_c1_active
+    assert tracker_seen_dets["cam_01"] == [(1, 0), (2, 0), (3, 0), (4, 1)]
+    assert w_partial._last_motion_active is True
+
+    # 2. Review Focus #2: Safety refresh on static scene keeps EdgeHeartbeatEvent.motion_active == False.
+    det_batches.clear()
+    static_frame = np.zeros((64, 64, 3), dtype=np.uint8)
+
+    class EmptyDetector(BaseDetector):
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames):
+            det_batches.append(list(frames))
+            return [empty_detection() for _ in frames]
+
+    def _make_safety_gate(_cid: str) -> MOG2MotionGate:
+        return MOG2MotionGate(
+            enabled=True,
+            warmup_frames=1,
+            min_quiet_frames=1,
+            max_skip_frames=1,
+            motion_ratio_threshold=0.05,
+        )
+
+    w_safety = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=EmptyDetector(),
+        tracker_factory=lambda fps: create_tracker({"type": "improved", "use_cmc": False}, fps=fps),
+        mod_gate_factory=_make_safety_gate,
+        metrics_port=None,
+    )
+    # Frame 1: warmup -> predict_batch runs, motion_active=True
+    w_safety._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=1, ts_ms=0, fps=15.0, image_bgr=static_frame)]
+    )
+    assert len(det_batches) == 1
+    assert w_safety._last_motion_active is True
+
+    # Frame 2: quiet -> gate skips (False, 0.0), predict_batch skipped, motion_active=False
+    w_safety._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=2, ts_ms=67, fps=15.0, image_bgr=static_frame)]
+    )
+    assert len(det_batches) == 1
+    assert w_safety._last_motion_active is False
+
+    # Frame 3: periodic safety refresh -> predict_batch runs (len==1), motion_active MUST stay False!
+    w_safety._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=3, ts_ms=133, fps=15.0, image_bgr=static_frame)]
+    )
+    assert len(det_batches) == 2
+    assert w_safety._mod_gates is not None
+    assert w_safety._mod_gates["cam_01"].in_warmup is False
+    assert w_safety._last_motion_active is False
+
+    # Verify EdgeWorker.run() heartbeat actually carries motion_active == False after safety refresh.
+    published_heartbeats: list[dict[str, object]] = []
+
+    class HeartbeatJS:
+        async def stream_info(self, name: str):
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        async def publish(self, subject: str, payload: bytes):
+            data = json.loads(payload.decode("utf-8"))
+            if data.get("event_type") == "edge.heartbeat":
+                published_heartbeats.append(data)
+            return SimpleNamespace(seq=len(published_heartbeats) + 1)
+
+    class HeartbeatNC:
+        is_connected = True
+
+        def jetstream(self) -> HeartbeatJS:
+            return HeartbeatJS()
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_connect_hb(**kwargs):
+        return HeartbeatNC()
+
+    monkeypatch.setattr("edge.publisher.nats.connect", fake_connect_hb)
+
+    class StaticSource(FrameSource):
+        def __init__(self, cam_id: str) -> None:
+            self._cam_id = cam_id
+            self._idx = 0
+
+        def open(self) -> None:
+            return None
+
+        def read(self) -> FramePacket | None:
+            self._idx += 1
+            if self._idx <= 4:
+                return FramePacket(
+                    cam_id=self._cam_id,
+                    frame_id=self._idx,
+                    ts_ms=self._idx * 67,
+                    fps=15.0,
+                    image_bgr=static_frame,
+                )
+            return None
+
+        def close(self) -> None:
+            return None
+
+    w_hb = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=EmptyDetector(),
+        tracker_factory=lambda fps: create_tracker({"type": "improved", "use_cmc": False}, fps=fps),
+        mod_gate_factory=_make_safety_gate,
+        source_factory=lambda cid, _u, _t, _l: StaticSource(cid),
+        target_fps=40.0,
+        publish_hz=40.0,
+        heartbeat_interval_sec=0.02,
+        metrics_port=None,
+    )
+
+    async def run_hb_check() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(w_hb.run(stop_event=stop))
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if any(hb.get("motion_active") is False for hb in published_heartbeats):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError(
+                    f"Expected EdgeHeartbeatEvent with motion_active=False, got {published_heartbeats}"
+                )
+        finally:
+            stop.set()
+            await task
+
+    asyncio.run(run_hb_check())
+    assert any(hb["motion_active"] is False for hb in published_heartbeats)
+
+    # 3. Active TENTATIVE or LOST track passes live_track_count > 0 so gate stays open & motion_active=True.
+    live_counts_seen: list[int] = []
+
+    class SpyMOG2Gate(MOG2MotionGate):
+        def should_detect(self, frame_bgr: np.ndarray, *, live_track_count: int) -> tuple[bool, float]:
+            live_counts_seen.append(live_track_count)
+            return super().should_detect(frame_bgr, live_track_count=live_track_count)
+
+    car_det = Detection(
+        xyxy=np.array([[20.0, 20.0, 50.0, 50.0]], dtype=np.float32),
+        conf=np.array([0.9], dtype=np.float32),
+        cls_id=np.array([2], dtype=np.int64),
+    )
+    scripted_dets: list[Detection] = [
+        empty_detection(),  # f1 warmup (f2 skips!)
+        car_det,            # f3 safety refresh -> spawns TENTATIVE (pending=1, alive=0)
+        car_det,            # f4 TENTATIVE hit 2 (pending=1, alive=0)
+        car_det,            # f5 TENTATIVE hit 3 -> confirms TRACKED (pending=0, alive=1)
+        empty_detection(),  # f6 TRACKED miss -> LOST (pending=0, alive=1, time_since_update=1)
+        empty_detection(),  # f7 LOST (time_since_update=2)
+        empty_detection(),  # f8 LOST (time_since_update=3)
+        empty_detection(),  # f9 LOST (time_since_update=4 > 3 -> expired, alive=0)
+    ]
+
+    class ScriptedDetector(BaseDetector):
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames):
+            assert len(frames) == 1
+            return [scripted_dets.pop(0) if scripted_dets else empty_detection()]
+
+    w_tracks = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=ScriptedDetector(),
+        tracker_factory=lambda fps: create_tracker(
+            {
+                "type": "improved",
+                "use_cmc": False,
+                "minimum_consecutive_frames": 3,
+                "lost_track_buffer": 3,
+            },
+            fps=fps,
+        ),
+        mod_gate_factory=lambda _cid: SpyMOG2Gate(
+            enabled=True,
+            warmup_frames=1,
+            min_quiet_frames=1,
+            max_skip_frames=1,
+            motion_ratio_threshold=0.05,
+        ),
+        metrics_port=None,
+    )
+
+    for fid in range(1, 9):
+        w_tracks._process_batch_sync(
+            [
+                FramePacket(
+                    cam_id="cam_01",
+                    frame_id=fid,
+                    ts_ms=fid * 67,
+                    fps=15.0,
+                    image_bgr=static_frame,
+                )
+            ]
+        )
+
+    # f1(warmup)=0, f2(skip)=0, f3(safety refresh->TENTATIVE)=0, f4..f5(TENTATIVE)=1, f6(TRACKED->LOST)=1, f7..f8(LOST)=1
+    assert live_counts_seen == [0, 0, 0, 1, 1, 1, 1, 1]
+    # Only f2 (pre-track) was skipped; TENTATIVE (f4-f5) and LOST (f7-f8) kept gate open.
+    assert w_tracks.registry.get_sample_value(
+        "edge_mod_gate_skipped_frames_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(1.0)
+    assert w_tracks._last_motion_active is True
+
+    # f9 expires LOST track; f10 now skips and transitions _last_motion_active to False.
+    for fid in (9, 10):
+        w_tracks._process_batch_sync(
+            [
+                FramePacket(
+                    cam_id="cam_01",
+                    frame_id=fid,
+                    ts_ms=fid * 67,
+                    fps=15.0,
+                    image_bgr=static_frame,
+                )
+            ]
+        )
+    assert w_tracks._trackers["cam_01"].alive_track_count == 0
+    assert w_tracks._trackers["cam_01"].pending_track_count == 0
+    assert w_tracks.registry.get_sample_value(
+        "edge_mod_gate_skipped_frames_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(2.0)
+    assert w_tracks._last_motion_active is False
+
+    # 4. EdgeWorker.from_config() parses top-level mod_gate: and tracker: via create_tracker().
+    cfg_path = tmp_path / "edge_m2.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "edge_node_id": "edge-m2",
+                "worker": {"target_fps": 15.0, "metrics_port": None},
+                "detector": {"type": "color_box"},
+                "tracker": {
+                    "type": "improved",
+                    "buffer_seconds": 2.0,
+                    "use_cmc": False,
+                    "cbiou_beta1": 0.50,
+                    "cbiou_beta2": 0.85,
+                },
+                "mod_gate": {
+                    "enabled": True,
+                    "warmup_frames": 2,
+                    "min_quiet_frames": 1,
+                    "max_skip_frames": 4,
+                    "motion_ratio_threshold": 0.01,
+                },
+                "cameras": [
+                    {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"},
+                    {"cam_id": "cam_02", "rtsp_url": "rtsp://unused/2"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    w_cfg = EdgeWorker.from_config(cfg_path)
+    assert isinstance(w_cfg._trackers["cam_01"], ImprovedSCTTracker)
+    assert w_cfg._trackers["cam_01"].frame_rate == pytest.approx(15.0)
+    assert w_cfg._trackers["cam_01"].lost_track_buffer == 30
+    assert w_cfg._mod_gates is not None
+    assert isinstance(w_cfg._mod_gates["cam_01"], MOG2MotionGate)
+    assert w_cfg._mod_gates["cam_01"] is not w_cfg._mod_gates["cam_02"]
+    assert w_cfg._mod_gates["cam_01"].enabled is True
+    assert w_cfg._mod_gates["cam_01"].motion_ratio_threshold == pytest.approx(0.01)
+
+
+def test_edge_worker_rejects_cmc_with_mod_gate_and_mismatched_frame_rate(tmp_path: Path) -> None:
+    # 1. Conflict check in EdgeWorker.__init__()
+    with pytest.raises(ValueError, match="mod_gate"):
+        EdgeWorker(
+            cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            detector=ColorBoxDetector(),
+            tracker_factory=lambda fps: create_tracker({"type": "improved", "use_cmc": True}, fps=fps),
+            mod_gate_factory=lambda _cid: MOG2MotionGate(enabled=True),
+            metrics_port=None,
+        )
+
+    # Gate double without .enabled defaults to enabled=True -> must also reject
+    with pytest.raises(ValueError, match="mod_gate"):
+        EdgeWorker(
+            cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            detector=ColorBoxDetector(),
+            tracker_factory=lambda fps: create_tracker({"type": "improved", "use_cmc": True}, fps=fps),
+            mod_gate_factory=lambda _cid: SimpleNamespace(should_detect=lambda *a, **kw: (True, 1.0)),  # type: ignore[arg-type]
+            metrics_port=None,
+        )
+
+    # mod_gate.enabled=False with use_cmc=True is allowed in __init__()
+    w_ok_init = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=ColorBoxDetector(),
+        tracker_factory=lambda fps: create_tracker({"type": "improved", "use_cmc": True}, fps=fps),
+        mod_gate_factory=lambda _cid: MOG2MotionGate(enabled=False),
+        metrics_port=None,
+    )
+    assert w_ok_init._trackers["cam_01"].requires_frame_bgr is True
+
+    # 2. Conflict check in EdgeWorker.from_config()
+    conflict_cfg = tmp_path / "conflict.yaml"
+    conflict_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"target_fps": 15.0, "metrics_port": None},
+                "detector": {"type": "color_box"},
+                "tracker": {"type": "improved", "use_cmc": True},
+                "mod_gate": {"enabled": True},
+                "cameras": [{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="mod_gate"):
+        EdgeWorker.from_config(conflict_cfg)
+
+    # mod_gate.enabled=False with use_cmc=True in YAML must succeed cleanly
+    disabled_gate_cfg = tmp_path / "disabled_gate_cmc.yaml"
+    disabled_gate_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"target_fps": 15.0, "metrics_port": None},
+                "detector": {"type": "color_box"},
+                "tracker": {"type": "improved", "use_cmc": True},
+                "mod_gate": {"enabled": False},
+                "cameras": [{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    w_ok_cfg = EdgeWorker.from_config(disabled_gate_cfg)
+    assert w_ok_cfg._trackers["cam_01"].requires_frame_bgr is True
+
+    # 3. Mismatched tracker.frame_rate vs worker.target_fps in EdgeWorker.from_config()
+    for trk_type in ("improved", "bytetrack"):
+        mismatch_cfg = tmp_path / f"mismatch_{trk_type}.yaml"
+        mismatch_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "worker": {"target_fps": 15.0, "metrics_port": None},
+                    "detector": {"type": "color_box"},
+                    "tracker": {"type": trk_type, "frame_rate": 30.0},
+                    "cameras": [{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="frame_rate"):
+            EdgeWorker.from_config(mismatch_cfg)
+
+    matched_cfg = tmp_path / "matched_fps.yaml"
+    matched_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"target_fps": 15.0, "metrics_port": None},
+                "detector": {"type": "color_box"},
+                "tracker": {"type": "improved", "frame_rate": 15.0},
+                "cameras": [{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    w_matched = EdgeWorker.from_config(matched_cfg)
+    assert w_matched._trackers["cam_01"].frame_rate == pytest.approx(15.0)

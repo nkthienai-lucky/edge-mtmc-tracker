@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from wsgiref.simple_server import WSGIServer
 
 import yaml
@@ -28,14 +28,17 @@ from common.schemas import (
     TrackletObject,
     TrackletUpdateEvent,
 )
-from edge.detectors.base import BaseDetector
+from edge.detectors.base import BaseDetector, empty_detection
 from edge.detectors.color_box_detector import ColorBoxDetector
 from edge.detectors.ultralytics_detector import UltralyticsDetector
 from edge.ingest import FrameSource, RTSPThreadedSource
 from edge.publisher import EdgeNATSPublisher
 from tracking.sct.base import BaseTracker
-from tracking.sct.bytetrack_adapter import VanillaByteTrackAdapter
-from tracking.types import ClosedTrackEvent, FramePacket, TrackState
+from tracking.sct.factory import create_tracker
+from tracking.types import ClosedTrackEvent, Detection, FramePacket, TrackState
+
+if TYPE_CHECKING:
+    from tracking.sct.mod_gate import MOG2MotionGate
 
 try:
     import pynvml
@@ -132,6 +135,7 @@ class EdgeWorker:
         metrics_port: int | None = 9101,
         logger: StructuredLogger | None = None,
         source_factory: Callable[[str, str, int, StructuredLogger], FrameSource] | None = None,
+        mod_gate_factory: Callable[[str], MOG2MotionGate] | None = None,
     ) -> None:
         self._cameras = _normalize_cameras(cameras)
         self._cam_ids = [cam.cam_id for cam in self._cameras]
@@ -157,19 +161,25 @@ class EdgeWorker:
         make_tracker = (
             tracker_factory
             if tracker_factory is not None
-            else lambda fps: VanillaByteTrackAdapter(
-                conf_low=0.15,
-                track_activation_threshold=0.55,
-                high_conf_det_threshold=0.55,
-                minimum_iou_threshold=0.20,
-                lost_track_buffer=60,
-                frame_rate=fps,
-                minimum_consecutive_frames=3,
-            )
+            else lambda fps: create_tracker(None, fps=fps)
         )
         self._trackers: dict[str, BaseTracker] = {
             cam.cam_id: make_tracker(self._target_fps) for cam in self._cameras
         }
+        self._mod_gates: dict[str, MOG2MotionGate] | None = (
+            {cam.cam_id: mod_gate_factory(cam.cam_id) for cam in self._cameras}
+            if mod_gate_factory is not None
+            else None
+        )
+        if self._mod_gates is not None:
+            for cam_id in self._cam_ids:
+                gate_enabled = bool(getattr(self._mod_gates[cam_id], "enabled", True))
+                needs_bgr = bool(getattr(self._trackers[cam_id], "requires_frame_bgr", False))
+                if gate_enabled and needs_bgr:
+                    raise ValueError(
+                        f"mod_gate cannot be enabled together with frame-BGR/CMC tracker on {cam_id!r}"
+                    )
+        self._last_motion_active: bool = True
 
         make_source = (
             source_factory
@@ -199,6 +209,14 @@ class EdgeWorker:
             ["cam_id"],
             registry=self.registry,
         )
+        self._mod_gate_skipped_counter = Counter(
+            "edge_mod_gate_skipped_frames_total",
+            "Total detector frames skipped by MOG2 motion gate per camera",
+            ("cam_id",),
+            registry=self.registry,
+        )
+        for cam_id in self._cam_ids:
+            self._mod_gate_skipped_counter.labels(cam_id=cam_id)
         self._payload_bytes_counter = Counter(
             "payload_bytes_total",
             "Total bytes published from edge worker to NATS JetStream",
@@ -241,11 +259,14 @@ class EdgeWorker:
         """Construct an EdgeWorker from a YAML configuration file."""
         with Path(config_path).open("r", encoding="utf-8") as fh:
             cfg = yaml.safe_load(fh)
+        if not isinstance(cfg, Mapping):
+            raise TypeError(f"EdgeWorker config must be a YAML mapping, got {type(cfg).__name__}")
 
-        nats_cfg = cfg.get("nats", {})
-        worker_cfg = cfg.get("worker", {})
-        det_cfg = cfg.get("detector", {})
-        trk_cfg = cfg.get("tracker", {})
+        nats_cfg = cfg.get("nats") or {}
+        worker_cfg = cfg.get("worker") or {}
+        det_cfg = cfg.get("detector") or {}
+        trk_cfg = cfg.get("tracker")
+        mod_gate_cfg = cfg.get("mod_gate")
 
         detector_type = (
             detector_type_override
@@ -274,15 +295,19 @@ class EdgeWorker:
             raise ValueError(f"Unsupported detector type: {detector_type!r}")
 
         def _make_tracker(fps: float) -> BaseTracker:
-            return VanillaByteTrackAdapter(
-                conf_low=float(trk_cfg.get("conf_low", 0.15)),
-                track_activation_threshold=float(trk_cfg.get("track_activation_threshold", 0.55)),
-                high_conf_det_threshold=float(trk_cfg.get("high_conf_det_threshold", 0.55)),
-                minimum_iou_threshold=float(trk_cfg.get("minimum_iou_threshold", 0.20)),
-                lost_track_buffer=int(trk_cfg.get("lost_track_buffer", 60)),
-                frame_rate=fps,
-                minimum_consecutive_frames=int(trk_cfg.get("minimum_consecutive_frames", 3)),
-            )
+            return create_tracker(trk_cfg, fps=fps)
+
+        mod_gate_factory: Callable[[str], MOG2MotionGate] | None = None
+        if mod_gate_cfg is not None:
+            from tracking.sct.mod_gate import MOG2MotionGate
+
+            probe_gate = MOG2MotionGate.from_config(mod_gate_cfg)
+            if probe_gate.enabled:
+
+                def _make_mod_gate(_cam_id: str) -> MOG2MotionGate:
+                    return MOG2MotionGate.from_config(mod_gate_cfg)
+
+                mod_gate_factory = _make_mod_gate
 
         metrics_port: Any = (
             worker_cfg.get("metrics_port", 9101)
@@ -294,6 +319,7 @@ class EdgeWorker:
             cameras=cfg["cameras"],
             detector=detector,
             tracker_factory=_make_tracker,
+            mod_gate_factory=mod_gate_factory,
             edge_node_id=str(cfg.get("edge_node_id", "edge-box-01")),
             nats_url=str(nats_cfg.get("url", "nats://localhost:4222")),
             stream_name=str(nats_cfg.get("stream_name", "MTMC")),
@@ -320,20 +346,99 @@ class EdgeWorker:
         self._last_event_ts_ms[pkt.cam_id] = ts_ms
         return ts_ms
 
+    @staticmethod
+    def _live_track_count(tracker: BaseTracker) -> int:
+        return int(getattr(tracker, "alive_track_count", 0)) + int(
+            getattr(tracker, "pending_track_count", 0)
+        )
+
+    def _select_packets_to_detect(
+        self,
+        packets: list[FramePacket],
+    ) -> tuple[bool, list[tuple[int, FramePacket]]]:
+        """Filter packets via optional MODGate and report whether real motion triggered."""
+        if self._mod_gates is None:
+            return True, list(enumerate(packets))
+
+        any_motion_triggered = False
+        packets_to_detect: list[tuple[int, FramePacket]] = []
+        for idx, pkt in enumerate(packets):
+            tracker = self._trackers[pkt.cam_id]
+            gate = self._mod_gates[pkt.cam_id]
+            live_tracks = self._live_track_count(tracker)
+            should_det, motion_ratio = gate.should_detect(
+                pkt.image_bgr,
+                live_track_count=live_tracks,
+            )
+            motion_triggered = (
+                (not bool(getattr(gate, "enabled", True)))
+                or bool(getattr(gate, "in_warmup", False))
+                or (float(motion_ratio) >= float(getattr(gate, "motion_ratio_threshold", 0.0)))
+            )
+            any_motion_triggered = any_motion_triggered or motion_triggered
+            if should_det:
+                packets_to_detect.append((idx, pkt))
+        return any_motion_triggered, packets_to_detect
+
     def _process_batch_sync(
         self,
         packets: list[FramePacket],
     ) -> list[tuple[FramePacket, int, list[TrackState], list[ClosedTrackEvent]]]:
-        detections = self._detector.predict_batch([pkt.image_bgr for pkt in packets])
-        batch_outputs: list[tuple[FramePacket, int, list[TrackState], list[ClosedTrackEvent]]] = []
-        for pkt, det in zip(packets, detections, strict=True):
-            event_ts_ms = self._event_ts_ms(pkt)
-            active_tracks, closed_events = self._trackers[pkt.cam_id].update(
-                det,
-                pkt.frame_id,
-                event_ts_ms,
+        any_motion_triggered, packets_to_detect = self._select_packets_to_detect(packets)
+
+        detections_by_idx: dict[int, Detection] = {}
+        if packets_to_detect:
+            batch_dets = self._detector.predict_batch(
+                [pkt.image_bgr for _, pkt in packets_to_detect]
             )
+            if len(batch_dets) != len(packets_to_detect):
+                raise ValueError(
+                    "Detector predict_batch returned mismatched detection count: "
+                    f"expected {len(packets_to_detect)}, got {len(batch_dets)}"
+                )
+            for (idx, _), det in zip(packets_to_detect, batch_dets, strict=True):
+                detections_by_idx[idx] = det
+
+        batch_outputs: list[tuple[FramePacket, int, list[TrackState], list[ClosedTrackEvent]]] = []
+        for idx, pkt in enumerate(packets):
+            if idx in detections_by_idx:
+                det = detections_by_idx[idx]
+            else:
+                det = empty_detection()
+                self._mod_gate_skipped_counter.labels(cam_id=pkt.cam_id).inc()
+
+            event_ts_ms = self._event_ts_ms(pkt)
+            tracker = self._trackers[pkt.cam_id]
+            if bool(getattr(tracker, "requires_frame_bgr", False)):
+                active_tracks, closed_events = tracker.update(
+                    det,
+                    pkt.frame_id,
+                    event_ts_ms,
+                    frame_bgr=pkt.image_bgr,
+                )
+            else:
+                active_tracks, closed_events = tracker.update(
+                    det,
+                    pkt.frame_id,
+                    event_ts_ms,
+                )
+
+            reason = getattr(tracker, "last_cmc_fallback_reason", None)
+            if reason is not None:
+                self._log.warning(
+                    f"CMC fell back to identity for {pkt.cam_id}: {reason}",
+                    cam_id=pkt.cam_id,
+                    frame_id=pkt.frame_id,
+                    error_code=ErrorCode.CV_TRACK_003,
+                    context={"reason": str(reason)},
+                )
+
             batch_outputs.append((pkt, event_ts_ms, active_tracks, closed_events))
+
+        self._last_motion_active = bool(
+            any_motion_triggered
+            or any(self._live_track_count(trk) > 0 for trk in self._trackers.values())
+        )
         return batch_outputs
 
     def _flush_all_trackers_sync(self) -> list[tuple[str, list[ClosedTrackEvent]]]:
@@ -563,7 +668,7 @@ class EdgeWorker:
                             edge_node_id=self._edge_node_id,
                             cam_ids=list(self._cam_ids),
                             ts_ms=time.time_ns() // 1_000_000,
-                            motion_active=True,
+                            motion_active=self._last_motion_active,
                             fps=avg_fps,
                             vram_mb=vram_mb,
                         )
