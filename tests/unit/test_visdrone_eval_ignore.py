@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import warnings
+import zipfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from eval.class_mapping import convert_visdrone_gt_lines
 from eval.trackeval_shim import import_trackeval
-from eval.visdrone_dataset import VisDroneMot2DBox
+from eval.visdrone_dataset import VisDroneMot2DBox, _TrackEvalException
 
 
 def _write_seq(
@@ -196,3 +198,62 @@ def test_visdrone_dataset_evaluates_zero_indexed_valid_gt_ids(tmp_path: Path) ->
     assert np.isclose(float(combined["CLEAR"]["MOTA"]), 1.0)
     assert np.isclose(float(combined["Identity"]["IDF1"]), 1.0)
     assert int(combined["CLEAR"]["IDSW"]) == 0
+
+
+def test_visdrone_dataset_rejects_truncated_tracker_cols_and_handles_huge_and_zipped_ids(
+    tmp_path: Path,
+) -> None:
+    # 1. Truncated tracker file (< 7 columns) raises TrackEvalException
+    ds_trunc = _write_seq(
+        tmp_path / "trunc",
+        "seq1",
+        1,
+        ["1,1,10,10,30,30,1,1,1"],
+        ["1,1,10,10,30,30"],  # only 6 columns
+    )
+    with pytest.raises(_TrackEvalException):
+        ds_trunc.get_raw_seq_data("b0", "seq1")
+
+    # 2. Huge sparse IDs (10**12) and negative relabeling work via np.searchsorted without OOM
+    id_lists = [
+        np.array([10_000_000_000, -5], dtype=np.int64),
+        np.array([10_000_000_000], dtype=np.int64),
+    ]
+    n_unique = VisDroneMot2DBox._relabel_contiguous_ids(id_lists)
+    assert n_unique == 2
+    assert np.array_equal(id_lists[0], np.array([1, 0]))
+    assert np.array_equal(id_lists[1], np.array([1]))
+
+    # 3. data_is_zipped=True loads GT and tracker sequences cleanly
+    zip_root = tmp_path / "zipped"
+    gt_seq_dir = zip_root / "gt" / "seq1"
+    gt_seq_dir.mkdir(parents=True)
+    (gt_seq_dir / "seqinfo.ini").write_text(
+        "[Sequence]\nname=seq1\nimDir=img1\nframeRate=30\nseqLength=1\n"
+        "imWidth=640\nimHeight=480\nimExt=.jpg\n",
+        encoding="utf-8",
+    )
+    with zipfile.ZipFile(zip_root / "gt" / "data.zip", "w") as zf:
+        zf.writestr("seq1.txt", "1,1,10,10,40,40,1,1,1\n")
+
+    tr_dir = zip_root / "tr" / "b0"
+    tr_dir.mkdir(parents=True)
+    with zipfile.ZipFile(tr_dir / "data.zip", "w") as zf:
+        zf.writestr("seq1.txt", "1,5000000000,10,10,40,40,0.9,-1,-1,-1\n")
+
+    ds_zip = VisDroneMot2DBox(
+        {
+            "SKIP_SPLIT_FOL": True,
+            "INPUT_AS_ZIP": True,
+            "GT_FOLDER": str(zip_root / "gt"),
+            "TRACKERS_FOLDER": str(zip_root / "tr"),
+            "TRACKERS_TO_EVAL": ["b0"],
+            "TRACKER_SUB_FOLDER": "data",
+            "SEQ_INFO": {"seq1": None},
+            "DO_PREPROC": True,
+            "PRINT_CONFIG": False,
+        }
+    )
+    pre = ds_zip.get_preprocessed_seq_data(ds_zip.get_raw_seq_data("b0", "seq1"), "pedestrian")
+    assert pre["num_gt_ids"] == 1
+    assert pre["num_tracker_ids"] == 1

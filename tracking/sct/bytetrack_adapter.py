@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -101,6 +102,23 @@ class VanillaByteTrackAdapter(BaseTracker):
     ) -> tuple[list[TrackState], list[ClosedTrackEvent]]:
         """Update all per-class trackers in fixed-rate mode and emit closed tracks."""
         del frame_id  # Fixed-rate ByteTrack mode uses sequential update calls.
+        n_boxes = len(detections.xyxy)
+        if len(detections.conf) != n_boxes or len(detections.cls_id) != n_boxes:
+            raise ValueError(
+                "Detection arrays must have equal length: "
+                f"xyxy={n_boxes}, conf={len(detections.conf)}, cls_id={len(detections.cls_id)}"
+            )
+        if n_boxes > 0:
+            xyxy_arr = np.asarray(detections.xyxy)
+            conf_arr = np.asarray(detections.conf)
+            cls_arr = np.asarray(detections.cls_id)
+            if xyxy_arr.ndim != 2 or xyxy_arr.shape[1] != 4:
+                raise ValueError(f"detections.xyxy must have shape (N, 4), got {xyxy_arr.shape}")
+            if conf_arr.ndim != 1 or cls_arr.ndim != 1:
+                raise ValueError("detections.conf and detections.cls_id must be 1D arrays")
+            if not np.isfinite(xyxy_arr).all() or not np.isfinite(conf_arr).all():
+                raise ValueError("Detection xyxy and conf must contain finite values only")
+
         active_tracks: list[TrackState] = []
         closed_events: list[ClosedTrackEvent] = []
 
@@ -114,11 +132,23 @@ class VanillaByteTrackAdapter(BaseTracker):
                     iid = int(internal_id)
                     if iid < 0:
                         continue
-                    local_id = self._get_or_create_local_id(cls_id, iid, ts_ms)
                     x1, y1, x2, y2 = (float(v) for v in result.xyxy[idx])
-                    width = max(0.0, x2 - x1)
-                    height = max(0.0, y2 - y1)
+                    if not (
+                        math.isfinite(x1)
+                        and math.isfinite(y1)
+                        and math.isfinite(x2)
+                        and math.isfinite(y2)
+                    ):
+                        continue
+                    width = x2 - x1
+                    height = y2 - y1
+                    if width <= 0.0 or height <= 0.0:
+                        continue
+                    local_id = self._get_or_create_local_id(cls_id, iid, ts_ms)
                     conf_val = float(confs[idx]) if confs is not None else 0.0
+                    if not math.isfinite(conf_val):
+                        conf_val = 0.0
+                    conf_val = min(1.0, max(0.0, conf_val))
                     active_tracks.append(
                         TrackState(
                             local_id=local_id,
@@ -155,6 +185,13 @@ class VanillaByteTrackAdapter(BaseTracker):
 
         return active_tracks, closed_events
 
+    def _clear_trackers_and_maps(self) -> None:
+        self._id_map.clear()
+        self._track_meta.clear()
+        for cls_id, tracker in self._trackers.items():
+            tracker.reset()
+            self._prev_alive_ids[cls_id] = set()
+
     def flush_closed(self) -> list[ClosedTrackEvent]:
         """Emit ClosedTrackEvent for all tracks still alive when the stream closes."""
         flushed = [
@@ -166,18 +203,10 @@ class VanillaByteTrackAdapter(BaseTracker):
             )
             for meta in sorted(self._track_meta.values(), key=lambda m: m.local_id)
         ]
-        self._id_map.clear()
-        self._track_meta.clear()
-        for cls_id, tracker in self._trackers.items():
-            tracker.reset()
-            self._prev_alive_ids[cls_id] = set()
+        self._clear_trackers_and_maps()
         return flushed
 
     def reset(self) -> None:
         """Reset all per-class trackers, metadata, and 1-based local ID allocation."""
         self._next_local_id = 1
-        self._id_map.clear()
-        self._track_meta.clear()
-        for cls_id, tracker in self._trackers.items():
-            tracker.reset()
-            self._prev_alive_ids[cls_id] = set()
+        self._clear_trackers_and_maps()

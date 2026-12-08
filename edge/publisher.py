@@ -11,19 +11,17 @@ import nats
 import nats.errors
 import nats.js.errors as js_errors
 from nats.aio.client import Client as NATSClient
-from nats.js.api import StorageType, StreamConfig
 from nats.js.client import JetStreamContext
 from prometheus_client import Counter
 
+from common import nats_utils
 from common.errors import ErrorCode
 from common.logging import StructuredLogger, get_logger
+from common.nats_utils import ensure_jetstream_stream
 from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpdateEvent
 
 _CRITICAL_BUFFER_MAXLEN = 200
 _DEFAULT_PUBLISH_TIMEOUT_SEC = 0.5
-_STREAM_MAX_AGE_SEC = 3600
-_STREAM_MAX_BYTES = 268_435_456
-_RECONNECT_RETRY_SEC = 2.0
 
 
 class EdgeNATSPublisher:
@@ -66,26 +64,19 @@ class EdgeNATSPublisher:
 
     async def ensure_stream(self, js: JetStreamContext) -> None:
         """Idempotently verify or create the JetStream stream."""
-        try:
-            await js.stream_info(self._stream_name)
-            return
-        except js_errors.NotFoundError:
-            pass
+        await ensure_jetstream_stream(js, self._stream_name, self._subject_prefix)
 
-        config = StreamConfig(
-            name=self._stream_name,
-            subjects=[
-                f"{self._subject_prefix}.updates",
-                f"{self._subject_prefix}.keyframes",
-                f"{self._subject_prefix}.lifecycle",
-            ],
-            storage=StorageType.MEMORY,
-            max_age=_STREAM_MAX_AGE_SEC,
-            max_bytes=_STREAM_MAX_BYTES,
-        )
-        await js.add_stream(config=config)
+    def _schedule_reconnect(self) -> None:
+        if self._stop_event is None or self._stop_event.is_set():
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop())
 
     async def _connect_once(self) -> None:
+        nc: NATSClient | None = None
+        closing_in_setup = False
+
         async def _on_disconnected() -> None:
             self._log.warning(
                 f"Disconnected from NATS at {self._nats_url}",
@@ -93,10 +84,26 @@ class EdgeNATSPublisher:
             )
 
         async def _on_reconnected() -> None:
+            if self._stop_event is not None and self._stop_event.is_set():
+                return
+            if nc is None or self._nc is not nc:
+                return
             self._log.info(f"Reconnected to NATS at {self._nats_url}")
             if self._js is not None:
                 with suppress(OSError, TimeoutError, nats.errors.Error):
                     await self.ensure_stream(self._js)
+
+        async def _on_closed() -> None:
+            if closing_in_setup:
+                return
+            if nc is not None and self._nc is nc:
+                self._nc = None
+                self._js = None
+            self._log.warning(
+                f"NATS connection closed for {self._nats_url}",
+                error_code=ErrorCode.CV_BUS_001,
+            )
+            self._schedule_reconnect()
 
         async def _on_error(exc: Exception) -> None:
             self._log.warning(
@@ -106,8 +113,11 @@ class EdgeNATSPublisher:
 
         nc = await nats.connect(
             servers=self._nats_url,
+            allow_reconnect=False,
+            connect_timeout=nats_utils.CONNECT_TIMEOUT_SEC,
             disconnected_cb=_on_disconnected,
             reconnected_cb=_on_reconnected,
+            closed_cb=_on_closed,
             error_cb=_on_error,
         )
         try:
@@ -116,9 +126,10 @@ class EdgeNATSPublisher:
             self._nc = nc
             self._js = js
         except BaseException:
+            closing_in_setup = True
             self._nc = None
             self._js = None
-            with suppress(OSError, nats.errors.Error):
+            with suppress(OSError, TimeoutError, nats.errors.Error):
                 await nc.close()
             raise
 
@@ -126,7 +137,9 @@ class EdgeNATSPublisher:
         assert self._stop_event is not None
         while not self._stop_event.is_set():
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=_RECONNECT_RETRY_SEC)
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=nats_utils.RECONNECT_RETRY_SEC
+                )
                 return
             except TimeoutError:
                 pass
@@ -151,23 +164,25 @@ class EdgeNATSPublisher:
                 f"Initial NATS connection failed for {self._nats_url}: {exc}",
                 error_code=ErrorCode.CV_BUS_001,
             )
-            self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+            self._schedule_reconnect()
 
     async def close(self) -> None:
         """Stop reconnect retries and close the NATS client cleanly."""
         if self._stop_event is not None:
             self._stop_event.set()
-        if self._reconnect_task is not None:
-            self._reconnect_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._reconnect_task
-            self._reconnect_task = None
-
-        if self._nc is not None:
-            with suppress(OSError, nats.errors.Error):
-                await self._nc.close()
+        try:
+            if self._reconnect_task is not None:
+                self._reconnect_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await self._reconnect_task
+                self._reconnect_task = None
+        finally:
+            nc = self._nc
             self._nc = None
             self._js = None
+            if nc is not None:
+                with suppress(OSError, TimeoutError, nats.errors.Error):
+                    await nc.close()
 
     def stage_update(self, ev: TrackletUpdateEvent) -> None:
         """Overwrite the per-camera coalesced slot with the latest TrackletUpdateEvent."""
@@ -234,19 +249,24 @@ class EdgeNATSPublisher:
     async def flush_updates(self) -> None:
         """Flush staged updates, critical lifecycle events, and pending heartbeat to NATS."""
         updates_subject = f"{self._subject_prefix}.updates"
+        publish_failed = False
         for cam_id in list(self.latest_update):
             ev = self.latest_update.pop(cam_id)
-            if not ev.objects:
+            if publish_failed or not ev.objects:
                 continue
             payload = ev.model_dump_json().encode("utf-8")
-            await self._publish_bytes(updates_subject, payload, context={"cam_id": cam_id})
+            if not await self._publish_bytes(updates_subject, payload, context={"cam_id": cam_id}):
+                publish_failed = True
+
+        if publish_failed:
+            return
 
         while self._critical_queue:
             item = self._critical_queue[0]
             subject, payload = item
             ok = await self._publish_bytes(subject, payload)
             if not ok:
-                break
+                return
             if self._critical_queue and self._critical_queue[0] is item:
                 self._critical_queue.popleft()
 

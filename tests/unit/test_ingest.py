@@ -119,6 +119,7 @@ def test_rtsp_source_pop_clears_slot_and_owns_cap_on_capture_thread(monkeypatch)
     first_frame_event = threading.Event()
     second_frame_gate = threading.Event()
     disconnect_done_event = threading.Event()
+    release_done_event = threading.Event()
 
     valid_img = np.full((16, 16, 3), 127, dtype=np.uint8)
     empty_img = np.empty((0, 0, 3), dtype=np.uint8)
@@ -152,6 +153,7 @@ def test_rtsp_source_pop_clears_slot_and_owns_cap_on_capture_thread(monkeypatch)
 
         def release(self) -> None:
             release_tids.append(threading.get_ident())
+            release_done_event.set()
 
     monkeypatch.setattr(cv2, "VideoCapture", FakeCapture)
 
@@ -176,11 +178,10 @@ def test_rtsp_source_pop_clears_slot_and_owns_cap_on_capture_thread(monkeypatch)
         # Pop semantics: immediate second read returns None
         assert src.read() is None
 
-        # Let corrupt frame and disconnect happen
+        # Let corrupt frame and disconnect happen; release_done_event fires after _consume_stream exits
         second_frame_gate.set()
         assert disconnect_done_event.wait(timeout=2.0)
-        # Allow capture loop to process False return and clear latest_frame
-        time.sleep(0.05)
+        assert release_done_event.wait(timeout=2.0)
         assert src.read() is None
         assert src.corrupt_frames_count == 1
     finally:
@@ -326,3 +327,89 @@ def test_rtsp_source_close_preserves_alive_thread_on_timeout_and_blocks_overlapp
         src.close()
 
     assert src._thread is None
+
+
+def test_image_sequence_source_im_ext_normalization_and_numeric_sorting(tmp_path) -> None:
+    # 1. Missing leading dot + whitespace on imExt + unpadded numeric sorting 1..10 + subdirs ignored
+    seq = tmp_path / "seq_num"
+    (seq / "img1").mkdir(parents=True)
+    (seq / "img1" / "99.jpg").mkdir()  # directory matching *.jpg must be ignored via is_file()
+    (seq / "seqinfo.ini").write_text(
+        "[Sequence]\n"
+        "name=seq_num\n"
+        "imDir=img1\n"
+        "frameRate=10\n"
+        "seqLength=10\n"
+        "imWidth=16\n"
+        "imHeight=16\n"
+        "imExt= jpg \n",
+        encoding="utf-8",
+    )
+    for idx in range(1, 11):
+        img = np.full((16, 16, 3), idx * 10, dtype=np.uint8)
+        cv2.imwrite(str(seq / "img1" / f"{idx}.jpg"), img)
+
+    observed_names: list[str] = []
+    with ImageSequenceSource(seq, cam_id="seq_num") as src:
+        observed_names = [p.name for p in src._paths]
+        pkts = []
+        while (pkt := src.read()) is not None:
+            pkts.append(pkt)
+
+    assert observed_names == [f"{idx}.jpg" for idx in range(1, 11)]
+    assert [p.frame_id for p in pkts] == list(range(1, 11))
+
+    # 2. Empty imExt raises ValueError
+    seq_bad = tmp_path / "seq_empty_ext"
+    (seq_bad / "img1").mkdir(parents=True)
+    (seq_bad / "seqinfo.ini").write_text(
+        "[Sequence]\nimDir=img1\nframeRate=10\nseqLength=1\nimExt=   \n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        ImageSequenceSource(seq_bad, cam_id="seq_bad")
+
+
+def test_rtsp_source_checks_stop_event_right_after_read_unblocks(monkeypatch) -> None:
+    reading = threading.Event()
+    unblock_read = threading.Event()
+    valid_img = np.full((16, 16, 3), 55, dtype=np.uint8)
+
+    class BlockingCapture:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            return 15.0
+
+        def read(self) -> tuple[bool, np.ndarray | None]:
+            reading.set()
+            unblock_read.wait(timeout=2.0)
+            return True, valid_img
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(cv2, "VideoCapture", BlockingCapture)
+    buf = io.StringIO()
+    src = RTSPThreadedSource("cam_stop", "rtsp://127.0.0.1/s", logger=get_logger("edge.ingest", stream=buf))
+    # Direct _consume_stream verification ensures _latest_frame is never written after stop_event
+    cap = BlockingCapture()
+
+    def stopper() -> None:
+        assert reading.wait(timeout=2.0)
+        src._stop_event.set()
+        unblock_read.set()
+
+    t = threading.Thread(target=stopper)
+    t.start()
+    try:
+        received = src._consume_stream(cap)  # type: ignore[arg-type]
+    finally:
+        t.join(timeout=2.0)
+    assert received is False
+    assert src.read() is None
+    assert buf.getvalue() == ""

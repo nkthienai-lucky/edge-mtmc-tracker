@@ -7,6 +7,7 @@ import io
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +17,7 @@ import nats.errors
 import nats.js.errors as js_errors
 import numpy as np
 import pytest
+import yaml
 from nats.js.api import StorageType
 from prometheus_client import CollectorRegistry, Counter, generate_latest
 
@@ -25,7 +27,7 @@ from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpda
 from edge.detectors.base import BaseDetector, empty_detection
 from edge.detectors.color_box_detector import ColorBoxDetector
 from edge.ingest import FrameSource
-from edge.main import EdgeWorker, read_process_vram_mb
+from edge.main import EdgeWorker, _parse_args, _run_cli, read_process_vram_mb
 from edge.publisher import EdgeNATSPublisher
 from eval.generate_sample_clips import generate_colored_box_clip
 from tracking.sct.base import BaseTracker
@@ -374,15 +376,24 @@ def test_edge_worker_single_gpu_thread_isolated_registry_and_metrics_cleanup(mon
     async def exercise() -> None:
         stop_event = asyncio.Event()
         task = asyncio.create_task(w1.run(stop_event=stop_event))
-        await asyncio.sleep(0.2)
-        observed_metrics_port.append(w1.metrics_port)
-        assert w1.metrics_port is not None
-        async with httpx.AsyncClient(timeout=1.0) as client:
-            resp = await client.get(f"http://127.0.0.1:{w1.metrics_port}/metrics")
-        assert resp.status_code == 200
-        assert "edge_fps" in resp.text
-        stop_event.set()
-        await task
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if w1._metrics_server is not None and w1.metrics_port and published_events:
+                    break
+                await asyncio.sleep(0.02)
+            else:
+                raise AssertionError("EdgeWorker did not start metrics server and publish events in time")
+
+            observed_metrics_port.append(w1.metrics_port)
+            assert w1.metrics_port is not None
+            async with httpx.AsyncClient(timeout=1.0) as client:
+                resp = await client.get(f"http://127.0.0.1:{w1.metrics_port}/metrics")
+            assert resp.status_code == 200
+            assert "edge_fps" in resp.text
+        finally:
+            stop_event.set()
+            await task
 
     asyncio.run(exercise())
 
@@ -528,3 +539,400 @@ def test_flush_updates_does_not_pop_surviving_item_if_deque_overflows_during_pub
 
     assert pub.pending_critical_count == 0
     assert published_ids == list(range(1, 202))
+
+
+def test_publisher_flush_updates_short_circuits_on_timeout_and_preserves_critical_queue() -> None:
+    publish_calls: list[str] = []
+
+    class SlowJS:
+        async def publish(self, subject: str, payload: bytes):
+            publish_calls.append(subject)
+            await asyncio.sleep(0.2)
+            return SimpleNamespace(seq=len(publish_calls))
+
+    class ConnectedNC:
+        is_connected = True
+
+        def jetstream(self) -> SlowJS:
+            return SlowJS()
+
+        async def close(self) -> None:
+            return None
+
+    pub = EdgeNATSPublisher(publish_timeout_sec=0.02)
+    pub._nc = ConnectedNC()  # type: ignore[assignment]
+    pub._js = SlowJS()  # type: ignore[assignment]
+
+    pub.stage_update(_make_update(cam_id="cam_01", local_ids=(1,)))
+    pub.stage_update(_make_update(cam_id="cam_02", local_ids=(2,)))
+    pub.queue_closed(_make_closed(cam_id="cam_01", local_id=3))
+    pub.queue_heartbeat(
+        EdgeHeartbeatEvent(
+            edge_node_id="edge-01", cam_ids=["cam_01", "cam_02"], ts_ms=1000, fps=15.0, vram_mb=10.0
+        )
+    )
+
+    asyncio.run(pub.flush_updates())
+    # Must stop after the very first timeout without hitting cam_02, critical queue, or heartbeat
+    assert len(publish_calls) == 1
+    assert pub.pending_critical_count == 1
+    assert pub._pending_heartbeat is not None
+
+
+def test_publisher_allow_reconnect_false_and_closed_cb_recovery(monkeypatch) -> None:
+    from common import nats_utils
+
+    monkeypatch.setattr(nats_utils, "RECONNECT_RETRY_SEC", 0.01)
+
+    connect_calls: list[dict[str, object]] = []
+    stream_creates: list[str] = []
+    reconnected = asyncio.Event()
+
+    class FakeJS:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+            self._exists = False
+
+        async def stream_info(self, name: str):
+            if not self._exists:
+                raise js_errors.NotFoundError()
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        async def add_stream(self, config=None):
+            self._exists = True
+            stream_creates.append(f"{self._idx}:{config.name}")
+            if self._idx >= 2:
+                reconnected.set()
+            return SimpleNamespace(config=config)
+
+    class FakeNC:
+        def __init__(self, idx: int, cbs: dict[str, object]) -> None:
+            self.is_connected = True
+            self._cbs = cbs
+            self._js = FakeJS(idx)
+
+        def jetstream(self) -> FakeJS:
+            return self._js
+
+        async def close(self) -> None:
+            self.is_connected = False
+
+    ncs: list[FakeNC] = []
+
+    async def fake_connect(**kwargs):
+        connect_calls.append(kwargs)
+        idx = len(connect_calls)
+        if idx == 2:
+            raise OSError("nats restarting")
+        nc = FakeNC(idx, kwargs)
+        ncs.append(nc)
+        return nc
+
+    monkeypatch.setattr("edge.publisher.nats.connect", fake_connect)
+    pub = EdgeNATSPublisher(stream_name="MTMC_REC", subject_prefix="mtmc_rec")
+
+    async def exercise() -> None:
+        await pub.connect()
+        try:
+            assert pub.is_connected is True
+            assert connect_calls[0]["allow_reconnect"] is False
+            assert connect_calls[0]["connect_timeout"] == pytest.approx(2.0)
+
+            ncs[0].is_connected = False
+            closed_cb = ncs[0]._cbs["closed_cb"]
+            await closed_cb()  # type: ignore[misc]
+            await closed_cb()  # type: ignore[misc]  # duplicate closed_cb must not spawn two tasks
+            await asyncio.wait_for(reconnected.wait(), timeout=2.0)
+            assert pub.is_connected is True
+            assert any(item.startswith("3:") for item in stream_creates)
+        finally:
+            await pub.close()
+
+    asyncio.run(exercise())
+    assert pub.is_connected is False
+
+
+def test_edge_worker_start_cancellation_cleans_up_and_stop_cancellation_completes_teardown(
+    monkeypatch,
+) -> None:
+    events: list[str] = []
+
+    class CancellingDetector(BaseDetector):
+        def __init__(self) -> None:
+            self.entered = threading.Event()
+
+        def warmup(self) -> None:
+            self.entered.set()
+            events.append("warmup_called")
+            time.sleep(0.05)
+
+        def predict_batch(self, frames):
+            return [empty_detection() for _ in frames]
+
+    class TrackingSource(FrameSource):
+        def __init__(self, cam_id: str) -> None:
+            self.cam_id = cam_id
+
+        def open(self) -> None:
+            events.append(f"open:{self.cam_id}")
+
+        def read(self) -> FramePacket | None:
+            return None
+
+        def close(self) -> None:
+            events.append(f"close:{self.cam_id}")
+
+    det = CancellingDetector()
+    worker = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=det,
+        source_factory=lambda cid, _u, _t, _l: TrackingSource(cid),
+        metrics_port=0,
+    )
+
+    async def cancel_during_start() -> None:
+        task = asyncio.create_task(worker.start())
+        while not det.entered.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_during_start())
+    assert worker._metrics_server is None
+    assert worker._gpu_executor is None
+    assert "close:cam_01" in events
+
+    # Now verify stop() cleans up gpu_executor, publisher, and metrics_server even if flush raises CancelledError
+    async def cancel_during_stop() -> None:
+        class QuickDet(BaseDetector):
+            def warmup(self) -> None:
+                return None
+
+            def predict_batch(self, frames):
+                return [empty_detection() for _ in frames]
+
+        w2 = EdgeWorker(
+            cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            detector=QuickDet(),
+            source_factory=lambda cid, _u, _t, _l: TrackingSource(cid),
+            metrics_port=0,
+        )
+
+        async def noop_connect(**kwargs):
+            return SimpleNamespace(
+                is_connected=True,
+                jetstream=lambda: SimpleNamespace(
+                    stream_info=lambda n: None,
+                    publish=lambda s, p: None,
+                ),
+                close=lambda: asyncio.sleep(0),
+            )
+
+        monkeypatch.setattr("edge.publisher.nats.connect", noop_connect)
+
+        async def fake_stream_info(name: str):
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        class CancelFlushTracker(BaseTracker):
+            def update(self, detections, frame_id, ts_ms):
+                return [], []
+
+            def flush_closed(self):
+                raise asyncio.CancelledError()
+
+            def reset(self) -> None:
+                return None
+
+        w2._trackers["cam_01"] = CancelFlushTracker()
+
+        async def fake_connect() -> None:
+            return None
+
+        close_called: list[str] = []
+
+        async def fake_close() -> None:
+            close_called.append("closed")
+
+        monkeypatch.setattr(w2._publisher, "connect", fake_connect)
+        monkeypatch.setattr(w2._publisher, "close", fake_close)
+        await w2.start()
+        with pytest.raises(asyncio.CancelledError):
+            await w2.stop()
+        assert w2._gpu_executor is None
+        assert w2._metrics_server is None
+        assert w2._started is False
+        assert close_called == ["closed"]
+
+    asyncio.run(cancel_during_stop())
+
+
+def test_edge_worker_validation_source_isolation_tick_gating_and_cli_ultralytics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError):
+        EdgeWorker(
+            cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            detector=ColorBoxDetector(),
+            target_fps=0.0,
+            metrics_port=None,
+        )
+    with pytest.raises(ValueError):
+        EdgeWorker(
+            cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            detector=ColorBoxDetector(),
+            publish_hz=-5.0,
+            metrics_port=None,
+        )
+
+    # Per-camera source error logs CV_INGEST_001 without killing other cameras
+    read_calls: dict[str, int] = {"cam_bad": 0, "cam_good": 0}
+
+    class BadSource(FrameSource):
+        def open(self) -> None:
+            return None
+
+        def read(self) -> FramePacket | None:
+            read_calls["cam_bad"] += 1
+            raise RuntimeError("boom on cam_bad")
+
+        def close(self) -> None:
+            return None
+
+    class GoodSource(FrameSource):
+        def open(self) -> None:
+            return None
+
+        def read(self) -> FramePacket | None:
+            read_calls["cam_good"] += 1
+            if read_calls["cam_good"] == 1:
+                return FramePacket(
+                    cam_id="cam_good",
+                    frame_id=1,
+                    ts_ms=0,
+                    fps=10.0,
+                    image_bgr=np.zeros((32, 32, 3), dtype=np.uint8),
+                )
+            return None
+
+        def close(self) -> None:
+            return None
+
+    buf = io.StringIO()
+    log = get_logger("edge.worker", stream=buf)
+    published: list[tuple[str, bytes]] = []
+
+    async def fake_connect(**kwargs):
+        class JS:
+            async def stream_info(self, name: str):
+                return SimpleNamespace(config=SimpleNamespace(name=name))
+
+            async def publish(self, subject: str, payload: bytes):
+                published.append((subject, payload))
+                return SimpleNamespace(seq=len(published))
+
+        class NC:
+            is_connected = True
+
+            def jetstream(self) -> JS:
+                return JS()
+
+            async def close(self) -> None:
+                return None
+
+        return NC()
+
+    monkeypatch.setattr("edge.publisher.nats.connect", fake_connect)
+
+    w = EdgeWorker(
+        cameras=[
+            {"cam_id": "cam_bad", "rtsp_url": "rtsp://unused/1"},
+            {"cam_id": "cam_good", "rtsp_url": "rtsp://unused/2"},
+        ],
+        detector=ColorBoxDetector(),
+        source_factory=lambda cid, _u, _t, _l: BadSource() if cid == "cam_bad" else GoodSource(),
+        target_fps=10.0,
+        publish_hz=100.0,  # fast flush wakes loop before next_tick; frame reads must remain gated on next_tick
+        metrics_port=None,
+        logger=log,
+    )
+
+    async def run_short() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(w.run(stop_event=stop))
+        try:
+            await asyncio.sleep(0.15)
+        finally:
+            stop.set()
+            await task
+
+    asyncio.run(run_short())
+    assert "CV_INGEST_001" in buf.getvalue()
+    assert read_calls["cam_good"] <= 4  # gated at ~10 Hz, NOT 100 Hz publish_hz!
+
+    # CLI --detector ultralytics honors YAML config (conf_thres fallback too)
+    cfg_path = tmp_path / "edge.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "edge_node_id": "edge-cli",
+                "worker": {"metrics_port": 9234},
+                "detector": {
+                    "type": "color_box",
+                    "model_path": "models/custom.pt",
+                    "imgsz": 960,
+                    "conf_thres": 0.22,
+                    "iou": 0.55,
+                    "max_det": 120,
+                    "agnostic_nms": False,
+                    "device": "cpu",
+                    "use_half": False,
+                },
+                "cameras": [{"cam_id": "cam_01", "rtsp_url": "rtsp://127.0.0.1/1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    captured_init: dict[str, object] = {}
+
+    class FakeUltralytics(BaseDetector):
+        def __init__(self, **kwargs: object) -> None:
+            captured_init.update(kwargs)
+
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames):
+            return []
+
+    monkeypatch.setattr("edge.main.UltralyticsDetector", FakeUltralytics)
+    w_cli = EdgeWorker.from_config(cfg_path, detector_type_override="ultralytics")
+    assert isinstance(w_cli._detector, FakeUltralytics)
+    assert captured_init["model_path"] == "models/custom.pt"
+    assert captured_init["imgsz"] == 960
+    assert captured_init["conf_floor"] == pytest.approx(0.22)
+    assert captured_init["device"] == "cpu"
+    assert captured_init["use_half"] is False
+
+    parsed_default = _parse_args(["--config", str(cfg_path)])
+    assert parsed_default.metrics_port is None
+    with pytest.raises(SystemExit):
+        _parse_args(["--metrics-port", "-2"])
+
+    captured_worker_args: dict[str, object] = {}
+
+    async def spy_run(self, stop_event=None):
+        captured_worker_args["worker"] = self
+
+    monkeypatch.setattr(EdgeWorker, "run", spy_run)
+    captured_init.clear()
+    asyncio.run(
+        _run_cli(
+            _parse_args(
+                ["--config", str(cfg_path), "--detector", "ultralytics", "--metrics-port", "-1"]
+            )
+        )
+    )
+    assert captured_init["model_path"] == "models/custom.pt"
+    assert captured_worker_args["worker"]._metrics_port is None  # type: ignore[union-attr]

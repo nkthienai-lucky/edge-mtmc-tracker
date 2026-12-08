@@ -451,10 +451,15 @@ def test_api_lifespan_periodic_cleanup_evicts_expired_tracks() -> None:
     assert app.state.store.active_count == 1
 
     with TestClient(app) as client:
-        time.sleep(0.2)
-        r = client.get("/api/v1/tracks/global")
-        assert r.status_code == 200
-        assert r.json()["tracks"] == []
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            r = client.get("/api/v1/tracks/global")
+            assert r.status_code == 200
+            if r.json()["tracks"] == []:
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("Expired track was not evicted within 2s")
 
 
 def test_api_lifespan_startup_failure_and_cancellation_cleanup_task_and_stops_consumer(
@@ -559,3 +564,217 @@ def test_consumer_connect_once_cancelled_during_setup_closes_nc_and_reraises(mon
     assert consumer.is_connected is False
     assert consumer._nc is None
     assert consumer._sub is None
+
+
+def test_store_id_reuse_out_of_order_and_stale_close_protection() -> None:
+    store = TrackStore(track_ttl_ms=5000, clock_ms=lambda: 5000)
+
+    # Initial track at ts=1000..1100, then closed at end_ts_ms=1200
+    store.apply_update(_make_update(cam_id="cam_01", local_id=7, ts_ms=1000, foot_xy=[1.0, 1.0]))
+    store.apply_update(_make_update(cam_id="cam_01", local_id=7, ts_ms=1100, foot_xy=[2.0, 2.0]))
+    store.apply_closed(
+        TrackletClosedEvent(
+            cam_id="cam_01", local_id=7, start_ts_ms=1000, end_ts_ms=1200, total_frames=2
+        )
+    )
+    assert store.active_count == 0
+
+    # ID reuse with ts_ms > tombstone_end (1300 > 1200) resurrects cleanly
+    store.apply_update(_make_update(cam_id="cam_01", local_id=7, ts_ms=1300, foot_xy=[10.0, 10.0]))
+    assert store.active_count == 1
+    assert ("cam_01", 7) not in store.closed_tombstones
+
+    # Advance to ts_ms=2000
+    store.apply_update(_make_update(cam_id="cam_01", local_id=7, ts_ms=2000, foot_xy=[20.0, 20.0]))
+
+    # Out-of-order update (1500 < 2000) must be dropped without touching trail or last_seen_ms
+    store.apply_update(_make_update(cam_id="cam_01", local_id=7, ts_ms=1500, foot_xy=[99.0, 99.0]))
+    tracks = store.query_tracks()
+    assert len(tracks) == 1
+    assert tracks[0].last_seen_ms == 2000
+    assert tracks[0].world_path == [[10.0, 10.0], [20.0, 20.0]]
+
+    # Stale close (end_ts_ms=1200 < last_seen_ms=2000) must NOT delete restarted track!
+    store.apply_closed(
+        TrackletClosedEvent(
+            cam_id="cam_01", local_id=7, start_ts_ms=1000, end_ts_ms=1200, total_frames=2
+        )
+    )
+    assert store.active_count == 1
+    assert store.query_tracks()[0].last_seen_ms == 2000
+
+
+def test_consumer_invalid_utf8_payload_and_api_since_ms_and_cleanup_validation() -> None:
+    buf = io.StringIO()
+    store = TrackStore()
+    consumer = CentralNATSConsumer(store=store, logger=get_logger("central.consumer", stream=buf))
+    assert consumer.process_payload(b"\xff\xfe\x00invalid-utf8") is False
+    assert "CV_BUS_003" in buf.getvalue()
+
+    with pytest.raises(ValueError):
+        create_app(cleanup_interval_sec=0.0, enable_nats=False)
+    with pytest.raises(ValueError):
+        create_app(cleanup_interval_sec=-1.0, enable_nats=False)
+
+    app = create_app(enable_nats=False)
+    with TestClient(app) as client:
+        r_neg = client.get("/api/v1/tracks/global?since_ms=-1")
+        assert r_neg.status_code == 400
+        assert r_neg.json()["error"]["code"] == "CV_API_001"
+
+
+def test_consumer_health_transitions_closed_cb_recovery_and_on_reconnected(monkeypatch) -> None:
+    from common import nats_utils
+
+    monkeypatch.setattr(nats_utils, "RECONNECT_RETRY_SEC", 0.01)
+
+    connect_calls: list[dict[str, object]] = []
+    stream_checks: list[str] = []
+    subscriptions: list[tuple[int, str, object]] = []
+    unsubscribes: list[int] = []
+    reconnected_event = asyncio.Event()
+
+    class FakeSub:
+        def __init__(self, idx: int) -> None:
+            self._idx = idx
+
+        async def unsubscribe(self) -> None:
+            unsubscribes.append(self._idx)
+
+    class FakeJS:
+        def __init__(self, conn_idx: int) -> None:
+            self._conn_idx = conn_idx
+            self._stream_exists = False
+
+        async def stream_info(self, name: str):
+            stream_checks.append(f"info:{self._conn_idx}:{name}")
+            if not self._stream_exists:
+                raise js_errors.NotFoundError()
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        async def add_stream(self, config=None):
+            self._stream_exists = True
+            stream_checks.append(f"add:{self._conn_idx}:{config.name}")
+            return SimpleNamespace(config=config)
+
+        async def subscribe(self, subject: str, **kwargs):
+            subscriptions.append((self._conn_idx, subject, kwargs["deliver_policy"]))
+            if self._conn_idx >= 2:
+                reconnected_event.set()
+            return FakeSub(self._conn_idx)
+
+    class FakeNC:
+        def __init__(self, conn_idx: int, cbs: dict[str, object]) -> None:
+            self.conn_idx = conn_idx
+            self.is_connected = True
+            self._cbs = cbs
+            self._js = FakeJS(conn_idx)
+
+        def jetstream(self) -> FakeJS:
+            return self._js
+
+        async def close(self) -> None:
+            self.is_connected = False
+
+    clients: list[FakeNC] = []
+
+    async def fake_connect(**kwargs):
+        connect_calls.append(kwargs)
+        idx = len(connect_calls)
+        if idx == 2:
+            # First reconnect attempt fails transiently, second succeeds
+            raise OSError("transient NATS outage")
+        nc = FakeNC(idx, kwargs)
+        clients.append(nc)
+        return nc
+
+    monkeypatch.setattr("central.consumer.nats.connect", fake_connect)
+
+    app = create_app(enable_nats=True, cleanup_interval_sec=10.0)
+    with TestClient(app) as client:
+        assert len(connect_calls) == 1
+        assert connect_calls[0]["allow_reconnect"] is False
+        assert connect_calls[0]["connect_timeout"] == pytest.approx(2.0)
+        assert callable(connect_calls[0]["closed_cb"])
+        assert client.get("/health").status_code == 200
+
+        # Simulate unexpected disconnect -> closed_cb fires twice rapidly (must not spawn duplicate tasks)
+        assert client.portal is not None
+        clients[0].is_connected = False
+        closed_cb = clients[0]._cbs["closed_cb"]
+        assert client.get("/health").status_code == 503
+
+        async def trigger_close_and_wait() -> None:
+            await closed_cb()  # type: ignore[misc]
+            await closed_cb()  # type: ignore[misc]
+            await asyncio.wait_for(reconnected_event.wait(), timeout=2.0)
+
+        client.portal.call(trigger_close_and_wait)
+        assert client.get("/health").status_code == 200
+        assert len(subscriptions) >= 2
+        assert subscriptions[-1][2] == DeliverPolicy.NEW
+        assert any(item.startswith("add:3:") for item in stream_checks)
+
+        # Also verify _on_reconnected callback re-ensures stream and resets ordered consumer
+        reconnected_cb = clients[-1]._cbs["reconnected_cb"]
+
+        async def trigger_reconnected() -> None:
+            await reconnected_cb()  # type: ignore[misc]
+
+        client.portal.call(trigger_reconnected)
+        assert len(subscriptions) >= 3
+        assert unsubscribes  # previous sub unsubscribed cleanly
+
+
+def test_consumer_stop_always_closes_nc_when_unsubscribe_times_out_or_cancels() -> None:
+    async def exercise(exc_to_raise: BaseException) -> None:
+        closed_calls: list[str] = []
+
+        class FailingSub:
+            async def unsubscribe(self) -> None:
+                raise exc_to_raise
+
+        class FakeNC:
+            is_connected = True
+
+            async def close(self) -> None:
+                closed_calls.append("closed")
+
+        consumer = CentralNATSConsumer(store=TrackStore())
+        consumer._sub = FailingSub()
+        consumer._nc = FakeNC()  # type: ignore[assignment]
+
+        if isinstance(exc_to_raise, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await consumer.stop()
+        else:
+            await consumer.stop()
+        assert closed_calls == ["closed"]
+        assert consumer._nc is None
+        assert consumer._sub is None
+
+    asyncio.run(exercise(TimeoutError("unsubscribe timeout")))
+    asyncio.run(exercise(asyncio.CancelledError()))
+
+
+def test_ws_live_map_handles_client_disconnected_oserror_on_accept_and_send(monkeypatch) -> None:
+    app = create_app(enable_nats=False)
+    route = next(r for r in app.routes if getattr(r, "path", None) == "/ws/live-map")
+    endpoint = route.endpoint
+
+    class AcceptDisconnectedWS:
+        async def accept(self) -> None:
+            raise OSError("ClientDisconnected on accept")
+
+        async def send_json(self, data: object) -> None:
+            raise AssertionError("should not send when accept failed")
+
+    class SendDisconnectedWS:
+        async def accept(self) -> None:
+            return None
+
+        async def send_json(self, data: object) -> None:
+            raise OSError("ClientDisconnected on send")
+
+    asyncio.run(endpoint(AcceptDisconnectedWS()))
+    asyncio.run(endpoint(SendDisconnectedWS()))

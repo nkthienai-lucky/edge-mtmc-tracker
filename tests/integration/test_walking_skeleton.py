@@ -75,7 +75,7 @@ def _spawn_ffmpeg_rtsp(clip_path: Path, rtsp_url: str) -> subprocess.Popen[bytes
         "tcp",
         rtsp_url,
     ]
-    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _stop_process(proc: subprocess.Popen[bytes]) -> None:
@@ -165,8 +165,7 @@ def test_walking_skeleton_2cam_rtsp_nats_central_and_eviction(tmp_path: Path) ->
                 await asyncio.sleep(0.5)
                 for proc in ffmpeg_procs:
                     if proc.poll() is not None:
-                        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                        raise AssertionError(f"ffmpeg exited early ({proc.returncode}): {stderr}")
+                        raise AssertionError(f"ffmpeg exited early ({proc.returncode})")
 
                 worker_task = asyncio.create_task(worker.run(stop_event=worker_stop))
 

@@ -59,18 +59,29 @@ class CachedDetector:
 
         cursor = 0
         for idx, det in enumerate(detections):
-            count = len(det.xyxy)
-            if len(det.conf) != count or len(det.cls_id) != count:
+            xyxy_arr = np.asarray(det.xyxy, dtype=np.float32)
+            conf_arr = np.asarray(det.conf, dtype=np.float32)
+            cls_arr = np.asarray(det.cls_id, dtype=np.int32)
+            if xyxy_arr.ndim != 2 or xyxy_arr.shape[1] != 4:
+                raise ValueError(
+                    f"Invalid xyxy shape at frame {idx}: expected (N, 4), got {xyxy_arr.shape}."
+                )
+            if conf_arr.ndim != 1 or cls_arr.ndim != 1:
+                raise ValueError(f"conf and cls_id at frame {idx} must be 1D arrays.")
+            count = len(xyxy_arr)
+            if len(conf_arr) != count or len(cls_arr) != count:
                 raise ValueError(
                     f"Inconsistent detection array lengths at frame {idx}: "
-                    f"xyxy={count}, conf={len(det.conf)}, cls_id={len(det.cls_id)}."
+                    f"xyxy={count}, conf={len(conf_arr)}, cls_id={len(cls_arr)}."
                 )
+            if count > 0 and (not np.isfinite(xyxy_arr).all() or not np.isfinite(conf_arr).all()):
+                raise ValueError(f"Non-finite detection values at frame {idx}.")
             cursor += count
             offsets[idx + 1] = cursor
             if count > 0:
-                xyxy_parts.append(np.asarray(det.xyxy, dtype=np.float32).reshape(count, 4))
-                conf_parts.append(np.asarray(det.conf, dtype=np.float32).reshape(count))
-                cls_parts.append(np.asarray(det.cls_id, dtype=np.int32).reshape(count))
+                xyxy_parts.append(np.ascontiguousarray(xyxy_arr))
+                conf_parts.append(np.ascontiguousarray(conf_arr))
+                cls_parts.append(np.ascontiguousarray(cls_arr))
 
         xyxy = np.concatenate(xyxy_parts, axis=0) if xyxy_parts else np.zeros((0, 4), np.float32)
         conf = np.concatenate(conf_parts, axis=0) if conf_parts else np.zeros((0,), np.float32)
@@ -102,6 +113,11 @@ class CachedDetector:
             raise FileNotFoundError(f"Cached detection file not found: {target_path}")
 
         with np.load(target_path, allow_pickle=False) as archive:
+            required = {"offsets", "xyxy", "conf", "cls_id", "meta_json"}
+            missing = required.difference(archive.files)
+            if missing:
+                raise ValueError(f"Missing keys in detection cache {target_path}: {sorted(missing)}")
+
             stored_meta = json.loads(archive["meta_json"].tobytes().decode("utf-8"))
             if self._expected_meta is not None and stored_meta != self._expected_meta:
                 raise ValueError(
@@ -109,10 +125,30 @@ class CachedDetector:
                     f"expected {self._expected_meta!r}, got {stored_meta!r}"
                 )
 
-            offsets = np.asarray(archive["offsets"], dtype=np.int64)
+            raw_offsets = archive["offsets"]
+            if not np.issubdtype(raw_offsets.dtype, np.integer):
+                raise ValueError(f"Cache offsets must be integer dtype, got {raw_offsets.dtype}")
+            offsets = np.asarray(raw_offsets, dtype=np.int64)
+            if offsets.ndim != 1 or len(offsets) < 1 or int(offsets[0]) != 0:
+                raise ValueError(f"Invalid cache offsets array in {target_path}")
+            if len(offsets) > 1 and not np.all(offsets[1:] >= offsets[:-1]):
+                raise ValueError(f"Non-monotonic cache offsets in {target_path}")
+
             xyxy = np.asarray(archive["xyxy"], dtype=np.float32)
             conf = np.asarray(archive["conf"], dtype=np.float32)
             cls_id = np.asarray(archive["cls_id"], dtype=np.int32)
+            if xyxy.ndim != 2 or xyxy.shape[1] != 4:
+                raise ValueError(f"Invalid cached xyxy shape {xyxy.shape} in {target_path}")
+            if conf.ndim != 1 or cls_id.ndim != 1:
+                raise ValueError(f"Cached conf and cls_id must be 1D in {target_path}")
+            if len(conf) != len(xyxy) or len(cls_id) != len(xyxy):
+                raise ValueError(f"Mismatched cached detection lengths in {target_path}")
+            if int(offsets[-1]) != len(xyxy):
+                raise ValueError(
+                    f"Cache offset tail {int(offsets[-1])} != len(xyxy) {len(xyxy)} in {target_path}"
+                )
+            if len(xyxy) > 0 and (not np.isfinite(xyxy).all() or not np.isfinite(conf).all()):
+                raise ValueError(f"Non-finite values in cached detections at {target_path}")
 
         detections: list[Detection] = []
         for idx in range(len(offsets) - 1):

@@ -124,7 +124,11 @@ class TrackStore:
         """Remove an active tracklet and record a tombstone blocking late updates."""
         with self._lock:
             key = (ev.cam_id, ev.local_id)
-            self.active_tracks.pop(key, None)
+            rec = self.active_tracks.get(key)
+            if rec is not None:
+                if rec.last_seen_ms > ev.end_ts_ms:
+                    return
+                del self.active_tracks[key]
             prev_end = self.closed_tombstones.get(key)
             self.closed_tombstones[key] = (
                 ev.end_ts_ms if prev_end is None else max(prev_end, ev.end_ts_ms)

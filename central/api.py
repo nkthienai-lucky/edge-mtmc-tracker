@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
@@ -65,6 +67,10 @@ def create_app(
     enable_nats: bool = True,
 ) -> FastAPI:
     """Create an isolated Central Server FastAPI instance with its own store and metrics."""
+    if not math.isfinite(cleanup_interval_sec) or cleanup_interval_sec <= 0.0:
+        raise ValueError(
+            f"cleanup_interval_sec must be finite and > 0, got {cleanup_interval_sec!r}"
+        )
     logger = get_logger("central.api")
     registry = CollectorRegistry()
     match_latency_ms = Histogram(
@@ -167,7 +173,7 @@ def create_app(
         nats_connected = consumer.is_connected
         active_count = store.active_count
         active_global_tracks.set(active_count)
-        status_str = "ok" if nats_connected else "degraded"
+        status_str: Literal["ok", "degraded"] = "ok" if nats_connected else "degraded"
         http_status = 200 if nats_connected else 503
         payload = HealthResponse(
             status=status_str,
@@ -186,16 +192,16 @@ def create_app(
     async def get_global_tracks(
         status: str = Query(default="active"),
         cls: str | None = Query(default=None),
-        since_ms: int | None = Query(default=None),
+        since_ms: int | None = Query(default=None, ge=0),
     ) -> GlobalTracksResponse:
         tracks = store.query_tracks(status=status, cls=cls, since_ms=since_ms)
         return GlobalTracksResponse(tracks=tracks)
 
     @app_instance.websocket("/ws/live-map")
     async def ws_live_map(websocket: WebSocket) -> None:
-        await websocket.accept()
         stop_event: asyncio.Event | None = app_instance.state.stop_event
         try:
+            await websocket.accept()
             while stop_event is None or not stop_event.is_set():
                 snapshot = store.build_ws_snapshot()
                 await websocket.send_json(snapshot.model_dump(mode="json"))
@@ -207,7 +213,7 @@ def create_app(
                         return
                     except TimeoutError:
                         continue
-        except (WebSocketDisconnect, RuntimeError, ConnectionError):
+        except (WebSocketDisconnect, RuntimeError, OSError):
             return
 
     return app_instance

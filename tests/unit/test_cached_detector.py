@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -208,3 +211,160 @@ def test_ultralytics_detector_calls_predict_never_track_and_maps_classes(
     cpu_det = UltralyticsDetector(model_path=weights_file, device="cpu", use_half=True)
     assert cpu_det.cache_metadata()["half"] is False
     assert det.predict_batch([]) == []
+
+
+def test_detectors_package_lazy_loads_ultralytics_detector() -> None:
+    code = (
+        "import sys; "
+        "import edge.detectors as dets; "
+        "from edge.detectors import BaseDetector, CachedDetector, ColorBoxDetector; "
+        "assert 'ultralytics' not in sys.modules; "
+        "assert 'torch' not in sys.modules; "
+        "cls = dets.UltralyticsDetector; "
+        "assert cls.__name__ == 'UltralyticsDetector'; "
+        "assert 'ultralytics' in sys.modules"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+
+
+def test_cached_detector_rejects_corrupt_or_mismatched_arrays(tmp_path: Path) -> None:
+    meta = {"imgsz": 640}
+    key = compute_cache_key(meta)
+    cd = CachedDetector(cache_dir=tmp_path, cache_key=key, expected_meta=meta)
+
+    with pytest.raises(ValueError):
+        cd.save_sequence(
+            "bad_len",
+            [
+                Detection(
+                    xyxy=np.zeros((2, 4), np.float32),
+                    conf=np.zeros((1,), np.float32),
+                    cls_id=np.zeros((2,), np.int32),
+                )
+            ],
+            meta,
+        )
+
+    with pytest.raises(ValueError):
+        cd.save_sequence(
+            "bad_shape",
+            [
+                Detection(
+                    xyxy=np.zeros((2, 3), np.float32),
+                    conf=np.zeros((2,), np.float32),
+                    cls_id=np.zeros((2,), np.int32),
+                )
+            ],
+            meta,
+        )
+
+    with pytest.raises(ValueError):
+        cd.save_sequence(
+            "bad_nan",
+            [
+                Detection(
+                    xyxy=np.array([[1.0, np.nan, 3.0, 4.0]], np.float32),
+                    conf=np.array([0.8], np.float32),
+                    cls_id=np.array([0], np.int32),
+                )
+            ],
+            meta,
+        )
+
+    meta_bytes = np.frombuffer(json.dumps(meta).encode("utf-8"), dtype=np.uint8)
+    npz_path = tmp_path / key / "corrupt.npz"
+    npz_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Non-monotonic offsets
+    np.savez(
+        npz_path,
+        offsets=np.array([0, 2, 1], dtype=np.int64),
+        xyxy=np.zeros((1, 4), np.float32),
+        conf=np.zeros((1,), np.float32),
+        cls_id=np.zeros((1,), np.int32),
+        meta_json=meta_bytes,
+    )
+    with pytest.raises(ValueError):
+        cd.load_sequence("corrupt")
+
+    # Non-zero start offset
+    np.savez(
+        npz_path,
+        offsets=np.array([1, 1], dtype=np.int64),
+        xyxy=np.zeros((1, 4), np.float32),
+        conf=np.zeros((1,), np.float32),
+        cls_id=np.zeros((1,), np.int32),
+        meta_json=meta_bytes,
+    )
+    with pytest.raises(ValueError):
+        cd.load_sequence("corrupt")
+
+    # offsets[-1] != len(xyxy)
+    np.savez(
+        npz_path,
+        offsets=np.array([0, 2], dtype=np.int64),
+        xyxy=np.zeros((1, 4), np.float32),
+        conf=np.zeros((1,), np.float32),
+        cls_id=np.zeros((1,), np.int32),
+        meta_json=meta_bytes,
+    )
+    with pytest.raises(ValueError):
+        cd.load_sequence("corrupt")
+
+    # Non-finite xyxy
+    np.savez(
+        npz_path,
+        offsets=np.array([0, 1], dtype=np.int64),
+        xyxy=np.array([[1.0, 2.0, np.inf, 4.0]], np.float32),
+        conf=np.array([0.9], np.float32),
+        cls_id=np.array([2], np.int32),
+        meta_json=meta_bytes,
+    )
+    with pytest.raises(ValueError):
+        cd.load_sequence("corrupt")
+
+
+def test_ultralytics_detector_convert_result_checks_finite_cls_and_lengths(
+    tmp_path: Path,
+) -> None:
+    det = UltralyticsDetector(model_path=tmp_path / "m.pt", device="cpu", use_half=False)
+
+    class FakeBoxes:
+        def __init__(self, xyxy: np.ndarray, conf: np.ndarray, cls: np.ndarray) -> None:
+            self.xyxy = xyxy
+            self.conf = conf
+            self.cls = cls
+
+        def __len__(self) -> int:
+            return len(self.xyxy)
+
+    # NaN / Inf in cls (e.g. NaN cast to int32 would previously become -2147483648!)
+    res_nan_cls = SimpleNamespace(
+        boxes=FakeBoxes(
+            xyxy=np.array(
+                [[10, 10, 50, 50], [20, 20, 60, 60], [30, 30, 70, 70]], dtype=np.float32
+            ),
+            conf=np.array([0.8, 0.9, 0.7], dtype=np.float32),
+            cls=np.array([np.nan, np.inf, 2.0], dtype=np.float32),
+        )
+    )
+    out = det._convert_result(res_nan_cls)
+    assert len(out.xyxy) == 1
+    assert int(out.cls_id[0]) == 2
+
+    # Mismatched tensor lengths must raise ValueError
+    res_bad_len = SimpleNamespace(
+        boxes=FakeBoxes(
+            xyxy=np.array([[10, 10, 50, 50], [20, 20, 60, 60]], dtype=np.float32),
+            conf=np.array([0.8], dtype=np.float32),
+            cls=np.array([2.0, 2.0], dtype=np.float32),
+        )
+    )
+    with pytest.raises(ValueError):
+        det._convert_result(res_bad_len)

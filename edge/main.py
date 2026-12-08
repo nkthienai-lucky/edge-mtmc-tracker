@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import os
 import signal
 import time
@@ -19,6 +20,7 @@ from wsgiref.simple_server import WSGIServer
 import yaml
 from prometheus_client import CollectorRegistry, Counter, Gauge, start_http_server
 
+from common.errors import ErrorCode
 from common.logging import StructuredLogger, get_logger
 from common.schemas import (
     EdgeHeartbeatEvent,
@@ -137,7 +139,17 @@ class EdgeWorker:
         self._target_fps = float(target_fps)
         self._publish_hz = float(publish_hz)
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
+        if not math.isfinite(self._target_fps) or self._target_fps <= 0.0:
+            raise ValueError(f"target_fps must be finite and > 0, got {target_fps!r}")
+        if not math.isfinite(self._publish_hz) or self._publish_hz <= 0.0:
+            raise ValueError(f"publish_hz must be finite and > 0, got {publish_hz!r}")
+        if not math.isfinite(self._heartbeat_interval_sec) or self._heartbeat_interval_sec <= 0.0:
+            raise ValueError(
+                f"heartbeat_interval_sec must be finite and > 0, got {heartbeat_interval_sec!r}"
+            )
         self._read_timeout_ms = int(read_timeout_ms)
+        if metrics_port is not None and (metrics_port < 0 or metrics_port > 65535):
+            raise ValueError(f"metrics_port must be None or in 0..65535, got {metrics_port!r}")
         self._metrics_port = metrics_port
         self._log = logger if logger is not None else get_logger("edge.worker", edge_node_id=edge_node_id)
 
@@ -223,6 +235,7 @@ class EdgeWorker:
         config_path: str | Path,
         *,
         detector_override: BaseDetector | None = None,
+        detector_type_override: str | None = None,
         metrics_port_override: int | None | object = _UNSET,
     ) -> EdgeWorker:
         """Construct an EdgeWorker from a YAML configuration file."""
@@ -234,22 +247,31 @@ class EdgeWorker:
         det_cfg = cfg.get("detector", {})
         trk_cfg = cfg.get("tracker", {})
 
+        detector_type = (
+            detector_type_override
+            if detector_type_override is not None
+            else str(det_cfg.get("type", "ultralytics"))
+        )
+
         detector: BaseDetector
         if detector_override is not None:
             detector = detector_override
-        elif det_cfg.get("type", "ultralytics") == "color_box":
+        elif detector_type == "color_box":
             detector = ColorBoxDetector()
-        else:
+        elif detector_type == "ultralytics":
+            conf_floor = float(det_cfg.get("conf_floor", det_cfg.get("conf_thres", 0.10)))
             detector = UltralyticsDetector(
                 model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
                 imgsz=int(det_cfg.get("imgsz", 640)),
-                conf_floor=float(det_cfg.get("conf_floor", 0.10)),
+                conf_floor=conf_floor,
                 iou=float(det_cfg.get("iou", 0.70)),
                 max_det=int(det_cfg.get("max_det", 500)),
                 agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
                 device=str(det_cfg.get("device", "cuda:0")),
                 use_half=bool(det_cfg.get("use_half", True)),
             )
+        else:
+            raise ValueError(f"Unsupported detector type: {detector_type!r}")
 
         def _make_tracker(fps: float) -> BaseTracker:
             return VanillaByteTrackAdapter(
@@ -397,24 +419,24 @@ class EdgeWorker:
         if self._started:
             return
 
-        if self._metrics_port is not None:
-            server, thread = start_http_server(
-                self._metrics_port,
-                addr="0.0.0.0",
-                registry=self.registry,
-            )
-            self._metrics_server = server
-            self._metrics_thread = thread
-
-        self._gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="edge-gpu")
         loop = asyncio.get_running_loop()
         try:
+            if self._metrics_port is not None:
+                server, thread = start_http_server(
+                    self._metrics_port,
+                    addr="0.0.0.0",
+                    registry=self.registry,
+                )
+                self._metrics_server = server
+                self._metrics_thread = thread
+
+            self._gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="edge-gpu")
             await loop.run_in_executor(self._gpu_executor, self._detector.warmup)
             for src in self._sources.values():
                 src.open()
             await self._publisher.connect()
             self._started = True
-        except Exception:
+        except BaseException:
             await self.stop()
             raise
 
@@ -423,46 +445,58 @@ class EdgeWorker:
         if self._stop_event is not None:
             self._stop_event.set()
 
-        for src in self._sources.values():
-            with suppress(Exception):
-                src.close()
+        try:
+            for src in self._sources.values():
+                with suppress(Exception):
+                    src.close()
 
-        if self._gpu_executor is not None:
-            loop = asyncio.get_running_loop()
-            with suppress(Exception):
-                flushed = await loop.run_in_executor(
-                    self._gpu_executor,
-                    self._flush_all_trackers_sync,
-                )
-                for cam_id, closed_list in flushed:
-                    for closed in closed_list:
-                        self._publisher.queue_closed(
-                            TrackletClosedEvent(
-                                cam_id=cam_id,
-                                local_id=closed.local_id,
-                                start_ts_ms=closed.start_ts_ms,
-                                end_ts_ms=closed.end_ts_ms,
-                                total_frames=closed.total_frames,
-                                keyframes_sent=closed.keyframes_sent,
-                            )
+            executor = self._gpu_executor
+            try:
+                if executor is not None:
+                    loop = asyncio.get_running_loop()
+                    with suppress(Exception):
+                        flushed = await loop.run_in_executor(
+                            executor,
+                            self._flush_all_trackers_sync,
                         )
-            self._gpu_executor.shutdown(wait=True)
-            self._gpu_executor = None
+                        for cam_id, closed_list in flushed:
+                            for closed in closed_list:
+                                self._publisher.queue_closed(
+                                    TrackletClosedEvent(
+                                        cam_id=cam_id,
+                                        local_id=closed.local_id,
+                                        start_ts_ms=closed.start_ts_ms,
+                                        end_ts_ms=closed.end_ts_ms,
+                                        total_frames=closed.total_frames,
+                                        keyframes_sent=closed.keyframes_sent,
+                                    )
+                                )
+            finally:
+                if executor is not None:
+                    executor.shutdown(wait=True)
+                    self._gpu_executor = None
 
-        with suppress(Exception):
-            await self._publisher.flush_updates()
-        with suppress(Exception):
-            await self._publisher.close()
-
-        if self._metrics_server is not None:
-            self._metrics_server.shutdown()
-            self._metrics_server.server_close()
-            if self._metrics_thread is not None:
-                self._metrics_thread.join(timeout=_METRICS_SHUTDOWN_TIMEOUT_SEC)
-            self._metrics_server = None
-            self._metrics_thread = None
-
-        self._started = False
+                try:
+                    with suppress(Exception):
+                        await self._publisher.flush_updates()
+                finally:
+                    with suppress(Exception):
+                        await self._publisher.close()
+        finally:
+            try:
+                if self._metrics_server is not None:
+                    try:
+                        self._metrics_server.shutdown()
+                    finally:
+                        try:
+                            self._metrics_server.server_close()
+                        finally:
+                            if self._metrics_thread is not None:
+                                self._metrics_thread.join(timeout=_METRICS_SHUTDOWN_TIMEOUT_SEC)
+                            self._metrics_server = None
+                            self._metrics_thread = None
+            finally:
+                self._started = False
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         """Execute the batched worker loop until stop_event is set."""
@@ -477,30 +511,51 @@ class EdgeWorker:
         next_flush = next_tick + flush_interval
         next_heartbeat = next_tick
 
+        def _advance_deadline(deadline: float, interval: float, current: float) -> float:
+            missed = int((current - deadline) // interval) + 1
+            updated = deadline + missed * interval
+            return updated if updated > current else current + interval
+
         try:
             while not self._stop_event.is_set():
                 now = time.monotonic()
-                packets: list[FramePacket] = []
-                for src in self._sources.values():
-                    pkt = src.read()
-                    if pkt is not None:
-                        packets.append(pkt)
+                did_sync_metrics = False
+                avg_fps = 0.0
 
-                if packets:
-                    outputs = await loop.run_in_executor(
-                        self._gpu_executor,
-                        self._process_batch_sync,
-                        packets,
-                    )
-                    now = time.monotonic()
-                    for pkt, _, _, _ in outputs:
-                        self._frame_times[pkt.cam_id].append(now)
-                    avg_fps, per_cam_fps = self._sync_ingest_metrics(now)
-                    self._stage_batch_outputs(outputs, per_cam_fps)
-                else:
-                    avg_fps, _ = self._sync_ingest_metrics(now)
+                if now >= next_tick:
+                    packets: list[FramePacket] = []
+                    for cam_id, src in self._sources.items():
+                        try:
+                            pkt = src.read()
+                        except Exception as exc:  # noqa: BLE001
+                            self._log.warning(
+                                f"Frame read failed for {cam_id}: {exc}",
+                                cam_id=cam_id,
+                                error_code=ErrorCode.CV_INGEST_001,
+                            )
+                            continue
+                        if pkt is not None:
+                            packets.append(pkt)
+
+                    if packets:
+                        outputs = await loop.run_in_executor(
+                            self._gpu_executor,
+                            self._process_batch_sync,
+                            packets,
+                        )
+                        now = time.monotonic()
+                        for pkt, _, _, _ in outputs:
+                            self._frame_times[pkt.cam_id].append(now)
+                        avg_fps, per_cam_fps = self._sync_ingest_metrics(now)
+                        self._stage_batch_outputs(outputs, per_cam_fps)
+                    else:
+                        avg_fps, _ = self._sync_ingest_metrics(now)
+                    did_sync_metrics = True
+                    next_tick = _advance_deadline(next_tick, tick_interval, now)
 
                 if now >= next_heartbeat:
+                    if not did_sync_metrics:
+                        avg_fps, _ = self._sync_ingest_metrics(now)
                     vram_mb = read_process_vram_mb()
                     self._edge_vram_gauge.set(vram_mb)
                     self._publisher.queue_heartbeat(
@@ -513,18 +568,18 @@ class EdgeWorker:
                             vram_mb=vram_mb,
                         )
                     )
-                    while next_heartbeat <= now:
-                        next_heartbeat += self._heartbeat_interval_sec
+                    next_heartbeat = _advance_deadline(
+                        next_heartbeat, self._heartbeat_interval_sec, now
+                    )
 
                 if now >= next_flush:
                     await self._publisher.flush_updates()
-                    while next_flush <= now:
-                        next_flush += flush_interval
+                    next_flush = _advance_deadline(next_flush, flush_interval, now)
 
-                while next_tick <= now:
-                    next_tick += tick_interval
-
-                sleep_for = max(0.001, min(next_tick, next_flush) - time.monotonic())
+                sleep_for = max(
+                    0.001,
+                    min(next_tick, next_flush, next_heartbeat) - time.monotonic(),
+                )
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_for)
         finally:
@@ -548,24 +603,27 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--metrics-port",
         type=int,
-        default=_UNSET,
-        help="Optional Prometheus metrics port override (use -1 to disable)",
+        default=None,
+        help="Optional Prometheus metrics port override (0..65535, or -1 to disable)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.metrics_port is not None and (args.metrics_port < -1 or args.metrics_port > 65535):
+        parser.error("--metrics-port must be in 0..65535 or -1 to disable")
+    return args
 
 
 async def _run_cli(args: argparse.Namespace) -> None:
-    detector_override: BaseDetector | None = None
-    if args.detector == "color_box":
-        detector_override = ColorBoxDetector()
-    elif args.detector == "ultralytics":
-        detector_override = UltralyticsDetector()
-    metrics_port_override: int | None | object = (
-        None if args.metrics_port == -1 else args.metrics_port
-    )
+    metrics_port_override: int | None | object
+    if args.metrics_port is None:
+        metrics_port_override = _UNSET
+    elif args.metrics_port == -1:
+        metrics_port_override = None
+    else:
+        metrics_port_override = args.metrics_port
+
     worker = EdgeWorker.from_config(
         args.config,
-        detector_override=detector_override,
+        detector_type_override=args.detector,
         metrics_port_override=metrics_port_override,
     )
     stop_event = asyncio.Event()

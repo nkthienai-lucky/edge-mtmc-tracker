@@ -11,22 +11,20 @@ from typing import Any
 
 import nats
 import nats.errors
-import nats.js.errors as js_errors
 from nats.aio.client import Client as NATSClient
-from nats.js.api import DeliverPolicy, StorageType, StreamConfig
+from nats.js.api import DeliverPolicy
 from nats.js.client import JetStreamContext
 from prometheus_client import Counter, Gauge, Histogram
 from pydantic import ValidationError
 
 from central.store import TrackStore
+from common import nats_utils
 from common.errors import ErrorCode
 from common.logging import StructuredLogger, get_logger
+from common.nats_utils import ensure_jetstream_stream
 from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpdateEvent
 
 _CLOCK_SKEW_THRESHOLD_MS = 500
-_STREAM_MAX_AGE_SEC = 3600
-_STREAM_MAX_BYTES = 268_435_456
-_RECONNECT_RETRY_SEC = 2.0
 
 
 def _default_clock_ms() -> int:
@@ -61,7 +59,7 @@ class CentralNATSConsumer:
         self._nc: NATSClient | None = None
         self._sub: Any = None
         self._stop_event: asyncio.Event | None = None
-        self._connect_task: asyncio.Task[None] | None = None
+        self._reconnect_task: asyncio.Task[None] | None = None
 
     @property
     def is_connected(self) -> bool:
@@ -70,24 +68,7 @@ class CentralNATSConsumer:
 
     async def ensure_stream(self, js: JetStreamContext) -> None:
         """Idempotently verify or create the JetStream stream."""
-        try:
-            await js.stream_info(self._stream_name)
-            return
-        except js_errors.NotFoundError:
-            pass
-
-        config = StreamConfig(
-            name=self._stream_name,
-            subjects=[
-                f"{self._subject_prefix}.updates",
-                f"{self._subject_prefix}.keyframes",
-                f"{self._subject_prefix}.lifecycle",
-            ],
-            storage=StorageType.MEMORY,
-            max_age=_STREAM_MAX_AGE_SEC,
-            max_bytes=_STREAM_MAX_BYTES,
-        )
-        await js.add_stream(config=config)
+        await ensure_jetstream_stream(js, self._stream_name, self._subject_prefix)
 
     async def _subscribe_ordered(self, js: JetStreamContext) -> Any:
         """Create the single ordered JetStream subscription with DeliverPolicy.NEW."""
@@ -99,7 +80,17 @@ class CentralNATSConsumer:
             cb=self._on_nats_message,
         )
 
+    def _schedule_reconnect(self) -> None:
+        if self._stop_event is None or self._stop_event.is_set():
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+
     async def _connect_once(self) -> None:
+        nc: NATSClient | None = None
+        closing_in_setup = False
+
         async def _on_disconnected() -> None:
             self._log.warning(
                 f"Disconnected from NATS at {self._nats_url}",
@@ -107,7 +98,37 @@ class CentralNATSConsumer:
             )
 
         async def _on_reconnected() -> None:
+            if self._stop_event is not None and self._stop_event.is_set():
+                return
+            if nc is None or self._nc is not nc:
+                return
             self._log.info(f"Reconnected to NATS at {self._nats_url}")
+            try:
+                js = nc.jetstream()
+                await self.ensure_stream(js)
+                old_sub = self._sub
+                self._sub = None
+                if old_sub is not None:
+                    with suppress(nats.errors.Error, OSError, TimeoutError):
+                        await old_sub.unsubscribe()
+                self._sub = await self._subscribe_ordered(js)
+            except (OSError, TimeoutError, nats.errors.Error) as exc:
+                self._log.warning(
+                    f"Failed to restore JetStream ordered consumer after reconnect: {exc}",
+                    error_code=ErrorCode.CV_BUS_001,
+                )
+
+        async def _on_closed() -> None:
+            if closing_in_setup:
+                return
+            if nc is not None and self._nc is nc:
+                self._nc = None
+                self._sub = None
+            self._log.warning(
+                f"NATS connection closed for {self._nats_url}",
+                error_code=ErrorCode.CV_BUS_001,
+            )
+            self._schedule_reconnect()
 
         async def _on_error(exc: Exception) -> None:
             self._log.warning(
@@ -117,8 +138,11 @@ class CentralNATSConsumer:
 
         nc = await nats.connect(
             servers=self._nats_url,
+            allow_reconnect=False,
+            connect_timeout=nats_utils.CONNECT_TIMEOUT_SEC,
             disconnected_cb=_on_disconnected,
             reconnected_cb=_on_reconnected,
+            closed_cb=_on_closed,
             error_cb=_on_error,
         )
         try:
@@ -126,9 +150,10 @@ class CentralNATSConsumer:
             await self.ensure_stream(js)
             sub = await self._subscribe_ordered(js)
         except BaseException:
+            closing_in_setup = True
             self._nc = None
             self._sub = None
-            with suppress(OSError, nats.errors.Error):
+            with suppress(OSError, TimeoutError, nats.errors.Error):
                 await nc.close()
             raise
         self._nc = nc
@@ -138,7 +163,9 @@ class CentralNATSConsumer:
         assert self._stop_event is not None
         while not self._stop_event.is_set():
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=_RECONNECT_RETRY_SEC)
+                await asyncio.wait_for(
+                    self._stop_event.wait(), timeout=nats_utils.RECONNECT_RETRY_SEC
+                )
                 return
             except TimeoutError:
                 pass
@@ -163,33 +190,31 @@ class CentralNATSConsumer:
                 f"Initial NATS connection failed for {self._nats_url}: {exc}",
                 error_code=ErrorCode.CV_BUS_001,
             )
-            self._connect_task = asyncio.create_task(self._reconnect_loop())
+            self._schedule_reconnect()
 
     async def stop(self) -> None:
         """Stop reconnect attempts, unsubscribe, and close the NATS client."""
         if self._stop_event is not None:
             self._stop_event.set()
-        if self._connect_task is not None:
-            self._connect_task.cancel()
-            try:
-                await self._connect_task
-            except asyncio.CancelledError:
-                pass
-            self._connect_task = None
+        if self._reconnect_task is not None:
+            self._reconnect_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._reconnect_task
+            self._reconnect_task = None
 
-        if self._sub is not None:
-            try:
-                await self._sub.unsubscribe()
-            except (nats.errors.Error, OSError):
-                pass
-            self._sub = None
+        sub = self._sub
+        self._sub = None
+        nc = self._nc
+        self._nc = None
 
-        if self._nc is not None:
-            try:
-                await self._nc.close()
-            except (nats.errors.Error, OSError):
-                pass
-            self._nc = None
+        try:
+            if sub is not None:
+                with suppress(nats.errors.Error, OSError, TimeoutError):
+                    await sub.unsubscribe()
+        finally:
+            if nc is not None:
+                with suppress(nats.errors.Error, OSError, TimeoutError):
+                    await nc.close()
 
     async def _on_nats_message(self, msg: Any) -> None:
         self.process_payload(msg.data)

@@ -86,7 +86,10 @@ class ImageSequenceSource(FrameSource):
 
         seq = parser["Sequence"]
         im_dir_name = seq.get("imDir", "img1")
-        self._im_ext = seq.get("imExt", ".jpg")
+        raw_ext = seq.get("imExt", ".jpg").strip()
+        if not raw_ext:
+            raise ValueError(f"Empty imExt in {seqinfo_path}")
+        self._im_ext = raw_ext if raw_ext.startswith(".") else f".{raw_ext}"
         self._fps = float(seq.get("frameRate", "30"))
         if not math.isfinite(self._fps) or self._fps <= 0.0:
             raise ValueError(f"Invalid frameRate {self._fps!r} in {seqinfo_path}")
@@ -116,8 +119,11 @@ class ImageSequenceSource(FrameSource):
         return self._corrupt_frames_count
 
     def open(self) -> None:
-        """Scan image files sorted lexicographically and reset to frame 1."""
-        self._paths = sorted(self._img_dir.glob(f"*{self._im_ext}"))
+        """Scan image files sorted numerically and reset to frame 1."""
+        self._paths = sorted(
+            (p for p in self._img_dir.glob(f"*{self._im_ext}") if p.is_file()),
+            key=lambda p: (0, int(p.stem)) if p.stem.isdigit() else (1, p.name),
+        )
         self._idx = 0
         self._opened = True
 
@@ -282,6 +288,8 @@ class RTSPThreadedSource(FrameSource):
 
         while not self._stop_event.is_set():
             ok, image = cap.read()
+            if self._stop_event.is_set():
+                break
             if not ok:
                 self._set_connected(False)
                 self._clear_latest_frame()

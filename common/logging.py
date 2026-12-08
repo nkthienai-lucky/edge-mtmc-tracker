@@ -7,17 +7,17 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any, TextIO
 
 from common.errors import ErrorCode
 
-_URI_CREDS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s@]+)@")
-_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+_URI_CREDS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#\"']+)@")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
 _KV_SECRET_RE = re.compile(
-    r"""(?i)\b(api[-_]?key|authorization|token|password|passwd|secret|dsn)(["']?\s*[:=]\s*)"""
-    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"""
+    r"""(?i)\b([A-Za-z0-9_.-]*(?:api[-_]?key|authorization|token|password|passwd|secret(?:[-_]?key)?|dsn))(["']?\s*[:=]\s*)"""
+    r"""(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+(?:\[REDACTED\]|[^\s"',;)\]}]+)|[^\s,;&"')\]}]+)"""
 )
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(password|passwd|secret|token|api[-_]?key|authorization|dsn)"
@@ -37,7 +37,11 @@ def scrub_secrets(value: Any) -> Any:
     """Recursively redact credentials, tokens, and sensitive keys from arbitrary values."""
     if isinstance(value, str):
         return _scrub_string(value)
-    if isinstance(value, dict):
+    if isinstance(value, (bytes, bytearray)):
+        return _scrub_string(bytes(value).decode("utf-8", errors="replace"))
+    if isinstance(value, BaseException):
+        return _scrub_string(str(value))
+    if isinstance(value, Mapping):
         cleaned: dict[Any, Any] = {}
         for k, v in value.items():
             if isinstance(k, str) and _SENSITIVE_KEY_RE.search(k):
@@ -49,6 +53,10 @@ def scrub_secrets(value: Any) -> Any:
         return [scrub_secrets(item) for item in value]
     if isinstance(value, tuple):
         return tuple(scrub_secrets(item) for item in value)
+    if isinstance(value, set):
+        return {scrub_secrets(item) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(scrub_secrets(item) for item in value)
     return value
 
 
@@ -72,14 +80,14 @@ class StructuredLogger:
     def _emit(
         self,
         level: str,
-        msg: str,
+        msg: Any,
         *,
         cam_id: str | None = None,
         frame_id: int | None = None,
         error_code: ErrorCode | str | None = None,
         latency_ms: float | None = None,
         trace_id: str | None = None,
-        context: dict[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         code_str = error_code.value if isinstance(error_code, ErrorCode) else error_code
 
@@ -97,6 +105,10 @@ class StructuredLogger:
                     suppressed_count = count
                 self._rate_state[key] = (now, 0)
 
+            scrubbed_msg = scrub_secrets(msg)
+            if not isinstance(scrubbed_msg, (str, int, float, bool, type(None), dict, list)):
+                scrubbed_msg = _scrub_string(str(scrubbed_msg))
+
             record = {
                 "ts_iso": datetime.now(UTC)
                 .isoformat(timespec="milliseconds")
@@ -108,24 +120,26 @@ class StructuredLogger:
                 "frame_id": frame_id,
                 "trace_id": trace_id,
                 "error_code": code_str,
-                "msg": scrub_secrets(msg),
+                "msg": scrubbed_msg,
                 "latency_ms": latency_ms,
                 "suppressed_count": suppressed_count,
                 "context": scrub_secrets(context) if context is not None else {},
             }
-            self._stream.write(json.dumps(record, default=str) + "\n")
+            self._stream.write(
+                json.dumps(record, default=lambda obj: _scrub_string(str(obj))) + "\n"
+            )
             self._stream.flush()
 
     def info(
         self,
-        msg: str,
+        msg: Any,
         *,
         cam_id: str | None = None,
         frame_id: int | None = None,
         error_code: ErrorCode | str | None = None,
         latency_ms: float | None = None,
         trace_id: str | None = None,
-        context: dict[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         """Emit an INFO structured log line."""
         self._emit(
@@ -141,14 +155,14 @@ class StructuredLogger:
 
     def warning(
         self,
-        msg: str,
+        msg: Any,
         *,
         cam_id: str | None = None,
         frame_id: int | None = None,
         error_code: ErrorCode | str | None = None,
         latency_ms: float | None = None,
         trace_id: str | None = None,
-        context: dict[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         """Emit a WARNING structured log line."""
         self._emit(
@@ -164,14 +178,14 @@ class StructuredLogger:
 
     def error(
         self,
-        msg: str,
+        msg: Any,
         *,
         cam_id: str | None = None,
         frame_id: int | None = None,
         error_code: ErrorCode | str | None = None,
         latency_ms: float | None = None,
         trace_id: str | None = None,
-        context: dict[str, Any] | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> None:
         """Emit an ERROR structured log line."""
         self._emit(

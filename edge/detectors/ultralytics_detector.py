@@ -101,17 +101,30 @@ class UltralyticsDetector(BaseDetector):
         if boxes is None or len(boxes) == 0:
             return empty_detection()
 
-        raw_xyxy = _to_numpy(boxes.xyxy, np.float32).reshape(-1, 4)
+        raw_xyxy = _to_numpy(boxes.xyxy, np.float32)
         raw_conf = _to_numpy(boxes.conf, np.float32).reshape(-1)
-        raw_cls = _to_numpy(boxes.cls, np.int32).reshape(-1)
+        raw_cls_f = _to_numpy(boxes.cls, np.float32).reshape(-1)
+
+        if raw_xyxy.ndim != 2 or raw_xyxy.shape[1] != 4:
+            raise ValueError(f"Expected boxes.xyxy shape (N, 4), got {raw_xyxy.shape}")
+        n_boxes = len(raw_xyxy)
+        if len(raw_conf) != n_boxes or len(raw_cls_f) != n_boxes:
+            raise ValueError(
+                f"Mismatched YOLO box tensor lengths: xyxy={n_boxes}, "
+                f"conf={len(raw_conf)}, cls={len(raw_cls_f)}"
+            )
 
         valid_indices: list[int] = []
         mapped_cls: list[int] = []
-        finite_mask = np.isfinite(raw_xyxy).all(axis=1) & np.isfinite(raw_conf)
-        for idx in range(len(raw_cls)):
+        finite_mask = (
+            np.isfinite(raw_xyxy).all(axis=1)
+            & np.isfinite(raw_conf)
+            & np.isfinite(raw_cls_f)
+        )
+        for idx in range(n_boxes):
             if not finite_mask[idx]:
                 continue
-            canonical_cls = coco_to_canonical(int(raw_cls[idx]))
+            canonical_cls = coco_to_canonical(int(raw_cls_f[idx]))
             if canonical_cls is None:
                 continue
             valid_indices.append(idx)

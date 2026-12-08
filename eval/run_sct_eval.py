@@ -6,6 +6,7 @@ import argparse
 import configparser
 import hashlib
 import json
+import math
 import subprocess
 import time
 from datetime import UTC, datetime
@@ -60,8 +61,16 @@ def _read_seqinfo(seq_dir: Path) -> tuple[float, int]:
         raise FileNotFoundError(f"Missing seqinfo.ini at {ini_path}")
     parser = configparser.ConfigParser()
     parser.read(ini_path, encoding="utf-8")
+    if not parser.has_section("Sequence"):
+        raise ValueError(f"Missing [Sequence] section in {ini_path}")
     seq_sec = parser["Sequence"]
-    return float(seq_sec.get("frameRate", "30")), int(seq_sec["seqLength"])
+    fps = float(seq_sec.get("frameRate", "30"))
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError(f"Invalid frameRate {fps!r} in {ini_path}")
+    seq_length = int(seq_sec["seqLength"])
+    if seq_length <= 0:
+        raise ValueError(f"Invalid seqLength {seq_length!r} in {ini_path}")
+    return fps, seq_length
 
 
 def _resolve_detector(
@@ -106,8 +115,9 @@ def _resolve_dataset_and_sequences(
     dataset_cfg: dict[str, Any] = {}
     if dataset_cfg_path:
         cfg_file = Path(dataset_cfg_path)
-        if cfg_file.is_file():
-            dataset_cfg = dict(yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {})
+        if not cfg_file.is_file():
+            raise FileNotFoundError(f"Missing dataset_config file: {cfg_file}")
+        dataset_cfg = dict(yaml.safe_load(cfg_file.read_text(encoding="utf-8")) or {})
 
     if dataset_dir is not None:
         dataset_path = Path(dataset_dir)
@@ -210,6 +220,7 @@ def _extract_metric_block(
     tracker_ms: float,
 ) -> dict[str, Any]:
     total_sec = max((detector_ms + tracker_ms) / 1000.0, 1e-9)
+    tracker_sec = max(tracker_ms / 1000.0, 1e-9)
     return {
         "HOTA": float(np.mean(raw_block["HOTA"]["HOTA"])),
         "DetA": float(np.mean(raw_block["HOTA"]["DetA"])),
@@ -219,6 +230,7 @@ def _extract_metric_block(
         "IDSW": int(raw_block["CLEAR"]["IDSW"]),
         "Frag": int(raw_block["CLEAR"]["Frag"]),
         "effective_fps": float(num_frames / total_sec),
+        "tracker_fps": float(num_frames / tracker_sec),
         "detector_ms": float(detector_ms),
         "tracker_ms": float(tracker_ms),
     }
@@ -260,19 +272,32 @@ def run_sct_eval(
 
     for seq in seqs:
         seq_dir = dataset_path / seq
-        seq_fps, _ = _read_seqinfo(seq_dir)
+        seq_fps, seq_length = _read_seqinfo(seq_dir)
+        seq_cache_hit = False
         if cached_detector.exists(seq):
-            detections = cached_detector.load_sequence(seq)
-            timings = [
-                (fid, round((fid - 1) * 1000.0 / seq_fps))
-                for fid in range(1, len(detections) + 1)
-            ]
-            seq_det_ms = 0.0
-            seq_cache_hit = True
-        else:
+            loaded_dets = cached_detector.load_sequence(seq)
+            if len(loaded_dets) == seq_length:
+                detections = loaded_dets
+                timings = [
+                    (fid, round((fid - 1) * 1000.0 / seq_fps))
+                    for fid in range(1, len(detections) + 1)
+                ]
+                seq_det_ms = 0.0
+                seq_cache_hit = True
+
+        if not seq_cache_hit:
             if not warmed_up:
                 resolved_detector.warmup()
                 warmed_up = True
+                if cache_meta.get("weights_sha256_prefix") == "unhashed":
+                    resolved_detector, cache_meta, cache_key = _resolve_detector(
+                        tracker_cfg, resolved_detector
+                    )
+                    cached_detector = CachedDetector(
+                        cache_dir=cache_root,
+                        cache_key=cache_key,
+                        expected_meta=cache_meta,
+                    )
             detections, timings, seq_det_ms = _detect_sequence(
                 seq_dir=seq_dir,
                 cam_id=seq,
@@ -280,7 +305,6 @@ def run_sct_eval(
                 batch_size=batch_size,
             )
             cached_detector.save_sequence(seq, detections, cache_meta)
-            seq_cache_hit = False
 
         seq_trk_ms, n_frames = _track_sequence(
             detections=detections,

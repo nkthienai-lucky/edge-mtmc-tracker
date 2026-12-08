@@ -1,5 +1,8 @@
 import io
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import MappingProxyType
 
 from common.errors import ErrorCode
 from common.logging import get_logger, scrub_secrets
@@ -128,3 +131,115 @@ def test_scrub_secrets_redacts_quoted_and_unquoted_inline_kv_secrets():
     assert "user=alice" in scrubbed
     assert "next=ok" in scrubbed
     assert scrubbed.count("[REDACTED]") == 9
+
+
+def test_scrub_secrets_handles_mapping_set_exception_bytes_and_json_fallback() -> None:
+    class _SecretStringer:
+        def __str__(self) -> str:
+            return "Bearer custom_obj_secret rtsp://u:p@ss@host/1"
+
+    proxy = MappingProxyType(
+        {
+            "api_key": "secret-1",
+            "urls": {"rtsp://admin:pass@10.0.0.1/s1", "Bearer set_tok_123"},
+            "frozen": frozenset({b"token=bytes_tok_123"}),
+            "err": ValueError("DB_PASSWORD=exc_pw_999"),
+            "raw": b"Authorization: Basic dXNlcjpwYXNz \xff",
+        }
+    )
+    cleaned = scrub_secrets(proxy)
+    assert isinstance(cleaned, dict)
+    assert cleaned["api_key"] == "[REDACTED]"
+    assert isinstance(cleaned["urls"], set)
+    assert all("pass" not in item and "set_tok_123" not in item for item in cleaned["urls"])
+    assert isinstance(cleaned["frozen"], frozenset)
+    assert all("bytes_tok_123" not in item for item in cleaned["frozen"])
+    assert isinstance(cleaned["err"], str) and "exc_pw_999" not in cleaned["err"]
+    assert isinstance(cleaned["raw"], str) and "dXNlcjpwYXNz" not in cleaned["raw"]
+
+    buf = io.StringIO()
+    log = get_logger("edge.worker", stream=buf)
+    log.error(
+        ValueError("CLOUDFLARE_API_TOKEN=cf_tok_123"),  # type: ignore[arg-type]
+        context={"custom": _SecretStringer(), "set_val": {"GEMINI_API_KEY=gem_123"}},
+    )
+    log.warning(_SecretStringer())  # type: ignore[arg-type]
+    raw_out = buf.getvalue()
+    for leaked in ("cf_tok_123", "custom_obj_secret", "p@ss", "gem_123"):
+        assert leaked not in raw_out
+    lines = [json.loads(line) for line in raw_out.strip().splitlines()]
+    assert len(lines) == 2
+    assert "[REDACTED]" in lines[0]["msg"]
+    assert "[REDACTED]" in lines[0]["context"]["custom"]
+    assert "[REDACTED]" in lines[1]["msg"]
+
+
+def test_scrub_secrets_prefixed_env_basic_auth_uri_at_and_query_params() -> None:
+    msg = (
+        "GEMINI_API_KEY=AIzaSySecret123 CLOUDFLARE_API_TOKEN=cf_secret_456 "
+        "access_token=abc&next=1 DB_PASSWORD=dbpass secret_key=sk_123 "
+        "Authorization: Basic dXNlcjpwYXNz "
+        "Authorization: Bearer tok:with/special!chars "
+        "rtsp://admin:p@ss:w0rd@10.0.0.5:554/s1?email=a@b.com "
+        "https://example.com/hook?email=a@b.com&token=qtok&next=2"
+    )
+    scrubbed = scrub_secrets(msg)
+    for leaked in (
+        "AIzaSySecret123",
+        "cf_secret_456",
+        "abc",
+        "dbpass",
+        "sk_123",
+        "dXNlcjpwYXNz",
+        "tok:with/special!chars",
+        "p@ss:w0rd",
+        "qtok",
+    ):
+        assert leaked not in scrubbed
+    assert "GEMINI_API_KEY=[REDACTED]" in scrubbed
+    assert "CLOUDFLARE_API_TOKEN=[REDACTED]" in scrubbed
+    assert "access_token=[REDACTED]&next=1" in scrubbed
+    assert "DB_PASSWORD=[REDACTED]" in scrubbed
+    assert "secret_key=[REDACTED]" in scrubbed
+    assert "Authorization: [REDACTED]" in scrubbed
+    assert "rtsp://***:***@10.0.0.5:554/s1?email=a@b.com" in scrubbed
+    assert "https://example.com/hook?email=a@b.com&token=[REDACTED]&next=2" in scrubbed
+    # Verify idempotency on already-redacted strings
+    assert scrub_secrets(scrubbed) == scrubbed
+
+
+def test_structured_logger_multithread_rate_limit_contention() -> None:
+    now = [0.0]
+    now_lock = threading.Lock()
+    buf = io.StringIO()
+
+    def clock() -> float:
+        with now_lock:
+            return now[0]
+
+    log = get_logger("edge.ingest", clock=clock, stream=buf)
+    barrier = threading.Barrier(8)
+
+    def worker(idx: int) -> None:
+        barrier.wait(timeout=2.0)
+        for j in range(25):
+            log.error(
+                f"worker {idx} iter {j}",
+                cam_id="cam_01",
+                error_code=ErrorCode.CV_INGEST_001,
+            )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, i) for i in range(8)]
+        for fut in futures:
+            fut.result()
+    lines_before = [json.loads(line) for line in buf.getvalue().strip().splitlines()]
+    assert len(lines_before) == 1
+    assert lines_before[0]["suppressed_count"] == 0
+
+    with now_lock:
+        now[0] = 11.0
+    log.error("recovered", cam_id="cam_01", error_code=ErrorCode.CV_INGEST_001)
+    lines_after = [json.loads(line) for line in buf.getvalue().strip().splitlines()]
+    assert len(lines_after) == 2
+    assert lines_after[1]["suppressed_count"] == (8 * 25) - 1

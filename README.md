@@ -2,9 +2,30 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M0 — Research, Architecture & Specification Complete` (chưa triển khai source code; toàn bộ spec kỹ thuật, công thức thuật toán, benchmark protocol và kiến trúc Edge-Cloud đã được chốt tại `docs/`).
+> **Trạng thái:** `M1 — Env, Baseline B0 & 2-Cam Walking Skeleton Complete (M2–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` trên `VisDrone2019-MOT-val`, và luồng 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → FastAPI`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md)).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
+
+---
+
+## Quickstart (M1)
+
+```bash
+# 1. Cài đặt môi trường Python 3.12 qua uv & chạy unit tests
+uv sync
+.venv/bin/pytest tests/unit -v
+
+# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream (Docker CPU)
+docker compose -f ops/docker-compose.yml up -d mediamtx nats
+
+# 3. Đẩy 2 luồng demo RTSP -> EdgeWorker -> Central Server
+./ops/stream_demo.sh
+.venv/bin/uvicorn central.api:app --host 0.0.0.0 --port 8000
+.venv/bin/python -m edge.main --config configs/edge/walking_skeleton_2cam.yaml
+
+# 4. Chạy lại Baseline B0 (YOLO11s + Vanilla ByteTrack trên VisDrone2019-MOT-val)
+.venv/bin/python -m eval.run_sct_eval --config configs/trackers/b0_bytetrack_visdrone.yaml
+```
 
 ---
 

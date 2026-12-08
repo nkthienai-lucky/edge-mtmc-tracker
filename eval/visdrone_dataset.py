@@ -110,6 +110,16 @@ class VisDroneMot2DBox(MotChallenge2DBox):
             )
             raise _TrackEvalException(msg) from exc
 
+        min_cols = 8 if is_gt else 7
+        if time_data.ndim != 2 or time_data.shape[1] < min_cols:
+            msg = (
+                f"Cannot load gt data from sequence {seq}, because there are not enough columns."
+                if is_gt
+                else f"Cannot load tracker data from tracker {tracker}, sequence {seq}, "
+                "because there are not enough columns."
+            )
+            raise _TrackEvalException(msg)
+
         try:
             raw_data["dets"][t] = np.atleast_2d(time_data[:, 2:6])
             raw_data["ids"][t] = np.atleast_1d(time_data[:, 1]).astype(int)
@@ -214,11 +224,9 @@ class VisDroneMot2DBox(MotChallenge2DBox):
         if not non_empty:
             return 0
         unique_ids = np.unique(np.concatenate(non_empty))
-        id_map = np.full(int(np.max(unique_ids)) + 1, -1, dtype=int)
-        id_map[unique_ids] = np.arange(len(unique_ids), dtype=int)
         for idx, arr in enumerate(id_lists):
             if len(arr) > 0:
-                id_lists[idx] = id_map[arr]
+                id_lists[idx] = np.searchsorted(unique_ids, arr).astype(int, copy=False)
         return len(unique_ids)
 
     @_time_decorator

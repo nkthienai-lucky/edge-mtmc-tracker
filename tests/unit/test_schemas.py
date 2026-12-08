@@ -198,3 +198,222 @@ def test_all_docs09_error_codes_have_metadata():
     assert ERROR_META[ErrorCode.CV_API_004].http_status == 503
     assert ERROR_META[ErrorCode.CV_MODEL_001].severity == "P0"
     assert ERROR_META[ErrorCode.CV_MODEL_001].retryable is False
+
+
+def test_schemas_reject_bool_nan_inf_and_enforce_domain_bounds() -> None:
+    # Int -> float coercion still works on coordinates and scalar floats
+    ev = TrackletUpdateEvent(
+        cam_id="cam_01",
+        edge_node_id="edge-01",
+        frame_id=1,
+        ts_ms=0,
+        fps=15,
+        objects=[
+            {
+                "local_id": 1,
+                "cls_id": 0,
+                "cls_name": "person",
+                "conf": 1,
+                "bbox_xywh": [10, 20, 30, 40],
+                "foot_xy": [25, 60],
+                "world_xy": [1, 2],
+            }
+        ],
+    )
+    assert isinstance(ev.fps, float) and ev.fps == 15.0
+    assert isinstance(ev.objects[0].conf, float) and ev.objects[0].conf == 1.0
+    assert ev.objects[0].bbox_xywh == [10.0, 20.0, 30.0, 40.0]
+
+    # Zero fps / vram is valid on heartbeat
+    hb = EdgeHeartbeatEvent(
+        edge_node_id="edge-01", cam_ids=[], ts_ms=0, fps=0.0, vram_mb=0.0
+    )
+    assert hb.fps == 0.0 and hb.vram_mb == 0.0
+
+    # Equal start_ts_ms and end_ts_ms is valid on TrackletClosedEvent
+    closed_eq = TrackletClosedEvent(
+        cam_id="cam_01", local_id=1, start_ts_ms=100, end_ts_ms=100, total_frames=1
+    )
+    assert closed_eq.end_ts_ms == 100
+
+    # Bool rejected on numeric fields
+    bad_bool_payloads = [
+        {"local_id": True, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": False, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": True, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [False, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [True, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2], "world_xy": [1, False]},
+    ]
+    for obj in bad_bool_payloads:
+        with pytest.raises(ValidationError):
+            TrackletUpdateEvent(
+                cam_id="cam_01", edge_node_id="e1", frame_id=1, ts_ms=10, fps=15.0, objects=[obj]
+            )
+
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01", edge_node_id="e1", frame_id=True, ts_ms=10, fps=15.0
+        )
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01", edge_node_id="e1", frame_id=1, ts_ms=False, fps=15.0
+        )
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01", edge_node_id="e1", frame_id=1, ts_ms=10, fps=True
+        )
+
+    # NaN / Inf rejected on FiniteFloat fields and Point2D
+    for bad_float in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValidationError):
+            TrackletUpdateEvent(
+                cam_id="cam_01",
+                edge_node_id="e1",
+                frame_id=1,
+                ts_ms=10,
+                fps=15.0,
+                objects=[
+                    {
+                        "local_id": 1,
+                        "cls_id": 0,
+                        "cls_name": "person",
+                        "conf": bad_float,
+                        "bbox_xywh": [1, 2, 3, 4],
+                        "foot_xy": [1, 2],
+                    }
+                ],
+            )
+        with pytest.raises(ValidationError):
+            TrackletUpdateEvent(
+                cam_id="cam_01", edge_node_id="e1", frame_id=1, ts_ms=10, fps=bad_float
+            )
+        with pytest.raises(ValidationError):
+            EdgeHeartbeatEvent(
+                edge_node_id="e1", cam_ids=["cam_01"], ts_ms=10, fps=10.0, vram_mb=bad_float
+            )
+        with pytest.raises(ValidationError):
+            GlobalTrackItem(
+                global_id="cam_01:1",
+                cls_name="car",
+                world_path=[[1.0, bad_float]],
+                last_seen_ms=100,
+            )
+        with pytest.raises(ValidationError):
+            LiveMapSnapshot(
+                ts_ms=100,
+                active_tracks=[
+                    {
+                        "global_id": "cam_01:1",
+                        "cls_name": "car",
+                        "cam_id": "cam_01",
+                        "trail": [[bad_float, 2.0]],
+                    }
+                ],
+            )
+
+    # Point2D length != 2 rejected in world_path and trail
+    with pytest.raises(ValidationError):
+        GlobalTrackItem(
+            global_id="cam_01:1", cls_name="car", world_path=[[1.0]], last_seen_ms=100
+        )
+    with pytest.raises(ValidationError):
+        LiveMapSnapshot(
+            ts_ms=100,
+            active_tracks=[
+                {
+                    "global_id": "cam_01:1",
+                    "cls_name": "car",
+                    "cam_id": "cam_01",
+                    "trail": [[1.0, 2.0, 3.0]],
+                }
+            ],
+        )
+
+    # Domain bounds: negative/zero IDs, timestamps, conf, bbox w/h, fps, strings
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01",
+            edge_node_id="e1",
+            frame_id=0,
+            ts_ms=10,
+            fps=15.0,
+        )
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01",
+            edge_node_id="e1",
+            frame_id=1,
+            ts_ms=-1,
+            fps=15.0,
+        )
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01",
+            edge_node_id="e1",
+            frame_id=1,
+            ts_ms=10,
+            fps=0.0,
+        )
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="",
+            edge_node_id="e1",
+            frame_id=1,
+            ts_ms=10,
+            fps=15.0,
+        )
+    with pytest.raises(ValidationError):
+        TrackletUpdateEvent(
+            cam_id="cam_01",
+            edge_node_id="",
+            frame_id=1,
+            ts_ms=10,
+            fps=15.0,
+        )
+    for bad_obj in (
+        {"local_id": 0, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": -1, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "", "conf": 0.5, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": 1.1, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": -0.1, "bbox_xywh": [1, 2, 3, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 0, 4], "foot_xy": [1, 2]},
+        {"local_id": 1, "cls_id": 0, "cls_name": "person", "conf": 0.5, "bbox_xywh": [1, 2, 3, -1], "foot_xy": [1, 2]},
+    ):
+        with pytest.raises(ValidationError):
+            TrackletUpdateEvent(
+                cam_id="cam_01", edge_node_id="e1", frame_id=1, ts_ms=10, fps=15.0, objects=[bad_obj]
+            )
+
+    # TrackletClosedEvent bounds & cross-field end_ts_ms >= start_ts_ms
+    with pytest.raises(ValidationError):
+        TrackletClosedEvent(
+            cam_id="cam_01", local_id=1, start_ts_ms=200, end_ts_ms=100, total_frames=2
+        )
+    with pytest.raises(ValidationError):
+        TrackletClosedEvent(
+            cam_id="cam_01", local_id=1, start_ts_ms=10, end_ts_ms=20, total_frames=0
+        )
+    with pytest.raises(ValidationError):
+        TrackletClosedEvent(
+            cam_id="cam_01", local_id=1, start_ts_ms=10, end_ts_ms=20, total_frames=1, keyframes_sent=-1
+        )
+
+    # HealthResponse and ErrorDetail tightening
+    with pytest.raises(ValidationError):
+        HealthResponse(status="healthy")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        HealthResponse(status="ok", active_global_tracks=-1)
+    with pytest.raises(ValidationError):
+        HealthResponse(status="ok", gallery_size=-1)
+    with pytest.raises(ValidationError):
+        ErrorDetail(code="UNKNOWN_CODE", message="bad", severity="P3", retryable=False)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        ErrorDetail(code=ErrorCode.CV_API_001, message="bad", severity="CRITICAL", retryable=False)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        GlobalTrackItem(global_id="", cls_name="car", last_seen_ms=10)
+    with pytest.raises(ValidationError):
+        LiveMapSnapshot(
+            ts_ms=10,
+            active_tracks=[{"global_id": "g1", "cls_name": "car", "cam_id": ""}],
+        )

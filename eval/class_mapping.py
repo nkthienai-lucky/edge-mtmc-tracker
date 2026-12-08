@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 
 from tracking.types import CANONICAL_ID_TO_NAME
@@ -53,16 +54,26 @@ def _parse_visdrone_gt_row(raw_line: str, row_idx: int) -> tuple[int, int, str, 
             f"got {len(parts)}."
         )
 
-    frame = int(float(parts[0]))
+    frame_f = float(parts[0])
+    target_f = float(parts[1])
+    if not (math.isfinite(frame_f) and math.isfinite(target_f)):
+        raise ValueError(f"Non-finite frame or target_id at VisDrone GT row {row_idx}.")
+    frame = int(frame_f)
     if frame < 1:
         raise ValueError(f"VisDrone GT row {row_idx} must have frame >= 1, got {frame}.")
-    target_id = int(float(parts[1]))
-    # Validate bbox fields parse cleanly as numbers while preserving original formatting.
+    target_id = int(target_f)
+    # Validate bbox fields parse cleanly as finite numbers while preserving original formatting.
     for coord in parts[2:6]:
-        float(coord)
+        if not math.isfinite(float(coord)):
+            raise ValueError(f"Non-finite bbox coordinate {coord!r} at VisDrone GT row {row_idx}.")
     bbox = ",".join(parts[2:6])
     score = float(parts[6])
-    category = int(float(parts[7]))
+    if not math.isfinite(score):
+        raise ValueError(f"Non-finite score {parts[6]!r} at VisDrone GT row {row_idx}.")
+    cat_f = float(parts[7])
+    if not math.isfinite(cat_f):
+        raise ValueError(f"Non-finite category {parts[7]!r} at VisDrone GT row {row_idx}.")
+    category = int(cat_f)
 
     if category == VISDRONE_IGNORED_REGION_CAT:
         return frame, target_id, bbox, score, category
@@ -89,6 +100,7 @@ def _format_visdrone_gt_row(
     score: float,
     category: int,
     id_offset: int,
+    synthetic_base: int,
 ) -> str:
     """Format a parsed VisDrone2019-MOT row into a 1-indexed VisDroneMot2DBox GT line."""
     if category == VISDRONE_IGNORED_REGION_CAT:
@@ -98,7 +110,7 @@ def _format_visdrone_gt_row(
         return f"{frame},{target_id + id_offset},{bbox},1,1,1"
 
     # Assign unique synthetic IDs when source ID <= 0 so TrackEval _check_unique_ids passes.
-    out_id = (target_id + id_offset) if target_id > 0 else SYNTHETIC_DISTRACTOR_ID_OFFSET + row_idx
+    out_id = (target_id + id_offset) if target_id > 0 else synthetic_base + row_idx
     return f"{frame},{out_id},{bbox},0,8,1"
 
 
@@ -111,16 +123,29 @@ def convert_visdrone_gt_lines(lines: Iterable[str]) -> list[str]:
     """
     parsed: list[tuple[int, int, int, str, float, int]] = []
     uses_zero_based_ids = False
+    max_pos_id = 0
     for row_idx, raw_line in enumerate(lines):
         if not raw_line.strip():
             continue
         frame, target_id, bbox, score, category = _parse_visdrone_gt_row(raw_line, row_idx)
         if category in VISDRONE_TO_CANONICAL and score > 0 and target_id == 0:
             uses_zero_based_ids = True
+        if category != VISDRONE_IGNORED_REGION_CAT and target_id > max_pos_id:
+            max_pos_id = target_id
         parsed.append((row_idx, frame, target_id, bbox, score, category))
 
     id_offset = 1 if uses_zero_based_ids else 0
+    synthetic_base = max(SYNTHETIC_DISTRACTOR_ID_OFFSET, max_pos_id + id_offset + 1)
     return [
-        _format_visdrone_gt_row(row_idx, frame, target_id, bbox, score, category, id_offset)
+        _format_visdrone_gt_row(
+            row_idx,
+            frame,
+            target_id,
+            bbox,
+            score,
+            category,
+            id_offset,
+            synthetic_base,
+        )
         for row_idx, frame, target_id, bbox, score, category in parsed
     ]

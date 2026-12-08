@@ -95,3 +95,25 @@ def test_convert_visdrone_gt_lines_rejects_invalid_id_or_category() -> None:
 
     with pytest.raises(ValueError):
         convert_visdrone_gt_lines(["1,1,10,10,20"])
+
+
+def test_convert_visdrone_gt_lines_avoids_high_id_collision_and_rejects_nonfinite() -> None:
+    # Real/positive ID >= SYNTHETIC_DISTRACTOR_ID_OFFSET must NOT collide with id=0 distractors
+    raw = [
+        "1,0,10,10,20,20,1,7,0,0",  # distractor at row 0
+        "1,10000000,50,50,30,30,1,4,0,0",  # valid car with ID == 10_000_000
+        "1,0,90,90,25,25,1,1,0,0",  # 0-indexed valid pedestrian -> id_offset=1 shifts car to 10_000_001!
+        "1,10000001,130,130,20,20,1,8,0,0",  # positive distractor -> shifted to 10_000_002
+    ]
+    out = convert_visdrone_gt_lines(raw)
+    ids = [int(line.split(",")[1]) for line in out]
+    assert len(set(ids)) == len(ids)
+    assert all(obj_id >= 1 for obj_id in ids)
+
+    for bad_line in (
+        "1,1,nan,10,20,20,1,4,0,0",
+        "1,1,10,inf,20,20,1,4,0,0",
+        "1,1,10,10,20,20,nan,4,0,0",
+    ):
+        with pytest.raises(ValueError):
+            convert_visdrone_gt_lines([bad_line])

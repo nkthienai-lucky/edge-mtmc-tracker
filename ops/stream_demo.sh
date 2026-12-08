@@ -9,11 +9,29 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RTSP_BASE="${RTSP_BASE:-rtsp://localhost:8554}"
 
+PYTHON_BIN="${ROOT_DIR}/.venv/bin/python"
+if [[ ! -x "${PYTHON_BIN}" ]]; then
+  PYTHON_BIN="$(command -v python3 || true)"
+fi
+
 CAM1_INPUT="${1:-${ROOT_DIR}/samples/cam_01.mp4}"
 CAM2_INPUT="${2:-${ROOT_DIR}/samples/cam_02.mp4}"
 
-if [[ "$#" -eq 0 && ( ! -e "${CAM1_INPUT}" || ! -e "${CAM2_INPUT}" ) ]]; then
-  "${ROOT_DIR}/.venv/bin/python" -m eval.generate_sample_clips --out-dir "${ROOT_DIR}/samples"
+if [[ ( "$#" -lt 1 && ! -e "${CAM1_INPUT}" ) || ( "$#" -lt 2 && ! -e "${CAM2_INPUT}" ) ]]; then
+  if [[ -z "${PYTHON_BIN}" ]]; then
+    echo "Error: neither .venv/bin/python nor python3 found to generate sample clips" >&2
+    exit 1
+  fi
+  "${PYTHON_BIN}" -m eval.generate_sample_clips --out-dir "${ROOT_DIR}/samples"
+fi
+
+if [[ ! -e "${CAM1_INPUT}" ]]; then
+  echo "Error: cam_01 input path does not exist: ${CAM1_INPUT}" >&2
+  exit 1
+fi
+if [[ ! -e "${CAM2_INPUT}" ]]; then
+  echo "Error: cam_02 input path does not exist: ${CAM2_INPUT}" >&2
+  exit 1
 fi
 
 PIDS=()
@@ -33,11 +51,19 @@ push_stream() {
   local url="${RTSP_BASE}/${cam_id}"
 
   if [[ -d "${input}" ]]; then
-    local pattern="%07d.jpg"
-    if [[ ! -f "${input}/0000001.jpg" && -f "${input}/000001.jpg" ]]; then
-      pattern="%06d.jpg"
+    local img_dir="${input}"
+    if [[ -d "${input}/img1" ]]; then
+      img_dir="${input}/img1"
     fi
-    ffmpeg -loglevel warning -re -framerate 15 -stream_loop -1 -i "${input}/${pattern}" \
+    local pattern="%07d.jpg"
+    if [[ ! -f "${img_dir}/0000001.jpg" ]]; then
+      if [[ -f "${img_dir}/000001.jpg" ]]; then
+        pattern="%06d.jpg"
+      elif [[ -f "${img_dir}/1.jpg" ]]; then
+        pattern="%d.jpg"
+      fi
+    fi
+    ffmpeg -loglevel warning -re -framerate 15 -stream_loop -1 -i "${img_dir}/${pattern}" \
       -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 15 -bf 0 \
       -f rtsp -rtsp_transport tcp "${url}" &
   else
@@ -52,4 +78,11 @@ push_stream "${CAM1_INPUT}" "cam_01"
 push_stream "${CAM2_INPUT}" "cam_02"
 
 echo "Streaming cam_01 (${CAM1_INPUT}) and cam_02 (${CAM2_INPUT}) to ${RTSP_BASE} (Ctrl+C to stop)"
-wait
+status=0
+if ! wait -n "${PIDS[@]}"; then
+  status=$?
+elif ! wait "${PIDS[@]}"; then
+  status=$?
+fi
+cleanup
+exit "${status}"

@@ -20,6 +20,8 @@ htmlcov/
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
 # Datasets, Videos & Calibration Caches
 data/
@@ -55,6 +57,8 @@ models/*.calib
 runs/
 outputs/
 logs/
+*.log
+*.jsonl
 mlruns/
 wandb/
 eval/cache/

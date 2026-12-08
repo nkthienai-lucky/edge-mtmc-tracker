@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import zipfile
 from collections.abc import Sequence
@@ -36,7 +37,8 @@ def _resolve_raw_root(raw_dir: Path) -> Path:
 def _list_sequence_frames(seq_dir: Path) -> list[Path]:
     """Return sorted frame paths and validate non-empty contiguous 1-based numbering."""
     frames = sorted(
-        p for p in seq_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS
+        (p for p in seq_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMAGE_EXTENSIONS),
+        key=lambda p: (0, int(p.stem)) if p.stem.isdigit() else (1, p.name),
     )
     if not frames:
         raise ValueError(f"No image frames found in {seq_dir}")
@@ -74,6 +76,8 @@ def _prepare_single_sequence(
     dst_seq_dir = out_dir / seq_name
     dst_img_dir = dst_seq_dir / "img1"
     dst_gt_dir = dst_seq_dir / "gt"
+    if dst_img_dir.exists():
+        shutil.rmtree(dst_img_dir)
     dst_img_dir.mkdir(parents=True, exist_ok=True)
     dst_gt_dir.mkdir(parents=True, exist_ok=True)
 
@@ -153,18 +157,23 @@ def download_visdrone_archive(
     """Download ``VisDrone2019-MOT-val.zip`` via ``gdown`` or HuggingFace mirror fallback."""
     dest_path = Path(dest_zip)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = Path(f"{dest_path}.part")
 
     errors: list[str] = []
     if gdrive_id:
         try:
             import gdown
 
-            downloaded = gdown.download(id=gdrive_id, output=str(dest_path), quiet=False)
-            if downloaded and dest_path.is_file() and zipfile.is_zipfile(dest_path):
+            part_path.unlink(missing_ok=True)
+            downloaded = gdown.download(id=gdrive_id, output=str(part_path), quiet=False)
+            if downloaded and part_path.is_file() and zipfile.is_zipfile(part_path):
+                os.replace(part_path, dest_path)
                 return dest_path
             errors.append("gdown returned an empty or non-zip file.")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"gdown failed: {exc}")
+        finally:
+            part_path.unlink(missing_ok=True)
 
     if hf_mirror_url:
         mirror_zip_url = (
@@ -175,20 +184,24 @@ def download_visdrone_archive(
         try:
             import httpx
 
+            part_path.unlink(missing_ok=True)
             with httpx.stream("GET", mirror_zip_url, follow_redirects=True, timeout=60.0) as resp:
                 resp.raise_for_status()
-                with dest_path.open("wb") as fh:
+                with part_path.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=1024 * 1024):
                         fh.write(chunk)
-            if dest_path.is_file() and zipfile.is_zipfile(dest_path):
+            if part_path.is_file() and zipfile.is_zipfile(part_path):
+                os.replace(part_path, dest_path)
                 return dest_path
             errors.append(f"Downloaded file from {mirror_zip_url} is not a valid zip.")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"HuggingFace mirror download failed ({mirror_zip_url}): {exc}")
+        finally:
+            part_path.unlink(missing_ok=True)
 
     repo_hint = official_repo_url or "https://github.com/VisDrone/VisDrone-Dataset"
     mirror_hint = hf_mirror_url or "https://huggingface.co/datasets/vanthanh/VisDrone2019-MOT"
-    detail = "; ".join(errors) if errors else "No gdrive_id configured."
+    detail = "; ".join(errors) if errors else "No gdrive_id or hf_mirror_url configured."
     raise RuntimeError(
         f"Unable to automatically download {dest_path.name} ({detail}). "
         f"Download the archive manually from Task 4 of {repo_hint} or {mirror_hint}, "
