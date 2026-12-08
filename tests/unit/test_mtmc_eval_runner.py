@@ -463,20 +463,18 @@ def test_run_mtmc_eval_online_chronological_heap_and_stratified_latency(
         mode="online_sliding_window",
     )
 
-    observed_by_instance: dict[int, list[tuple[int, str]]] = {}
+    observed_by_instance: dict[int, tuple[OnlineMTMCAssociator, list[tuple[int, str]]]] = {}
     orig_observe = OnlineMTMCAssociator.observe_tracklet_state
     orig_process = OnlineMTMCAssociator.process_keyframe
 
     def _spy_observe(self: Any, cam_id: str, local_id: int, cls_id: int, cls_name: str, ts_ms: int, *args: Any, **kwargs: Any) -> None:
-        observed_by_instance.setdefault(id(self), []).append(
-            (int(kwargs.get("received_ms", ts_ms)), cam_id)
-        )
+        _, events = observed_by_instance.setdefault(id(self), (self, []))
+        events.append((int(kwargs.get("received_ms", ts_ms)), cam_id))
         return orig_observe(self, cam_id, local_id, cls_id, cls_name, ts_ms, *args, **kwargs)
 
     def _spy_process(self: Any, **kwargs: Any) -> str:
-        observed_by_instance.setdefault(id(self), []).append(
-            (int(kwargs["received_ms"]), str(kwargs["cam_id"]))
-        )
+        _, events = observed_by_instance.setdefault(id(self), (self, []))
+        events.append((int(kwargs["received_ms"]), str(kwargs["cam_id"])))
         return orig_process(self, **kwargs)
 
     monkeypatch.setattr(OnlineMTMCAssociator, "observe_tracklet_state", _spy_observe)
@@ -494,7 +492,7 @@ def test_run_mtmc_eval_online_chronological_heap_and_stratified_latency(
     )
 
     assert len(observed_by_instance) >= 1
-    for events in observed_by_instance.values():
+    for _, events in observed_by_instance.values():
         timestamps = [ts for ts, _ in events]
         assert timestamps == sorted(timestamps), "Online associator must receive non-decreasing ts_ms"
         cams_seq = [cam for _, cam in events]
