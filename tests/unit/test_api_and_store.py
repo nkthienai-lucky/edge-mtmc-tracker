@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import nats.errors
 import nats.js.errors as js_errors
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from nats.js.api import DeliverPolicy, StorageType
@@ -17,9 +20,25 @@ from nats.js.api import DeliverPolicy, StorageType
 from central.api import create_app
 from central.consumer import CentralNATSConsumer
 from central.store import TrackStore
-from common.errors import ErrorCode
+from common.errors import AppError, ErrorCode
 from common.logging import get_logger
-from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpdateEvent
+from common.schemas import (
+    EdgeHeartbeatEvent,
+    ReIDSearchRequest,
+    TrackletClosedEvent,
+    TrackletKeyframeEvent,
+    TrackletUpdateEvent,
+)
+from tracking.mtmc import (
+    CameraCalib,
+    CameraTopology,
+    InMemoryVectorGallery,
+    OnlineAssociatorConfig,
+    OnlineMTMCAssociator,
+    SpatioTemporalGraph,
+    TransitionEdge,
+)
+from tracking.reid.embedder import encode_embedding_f16_b64
 
 
 def _make_update(
@@ -778,3 +797,547 @@ def test_ws_live_map_handles_client_disconnected_oserror_on_accept_and_send(monk
 
     asyncio.run(endpoint(AcceptDisconnectedWS()))
     asyncio.run(endpoint(SendDisconnectedWS()))
+
+
+def _make_unit_emb(seed: int = 1, dim: int = 512) -> tuple[np.ndarray, str]:
+    rng = np.random.default_rng(seed)
+    vec = rng.normal(size=dim).astype(np.float32)
+    vec /= float(np.linalg.norm(vec))
+    return vec, encode_embedding_f16_b64(vec, expected_dim=dim)
+
+
+def _make_keyframe(
+    *,
+    cam_id: str = "C01",
+    local_id: int = 1,
+    cls_name: str = "car",
+    frame_id: int = 1,
+    ts_ms: int = 1000,
+    trigger_reason: str = "TRACK_BIRTH",
+    quality_score: float = 0.85,
+    occlusion_iou: float = 0.0,
+    world_xy: list[float] | None = None,
+    emb_b64: str | None = None,
+) -> TrackletKeyframeEvent:
+    if emb_b64 is None:
+        _, emb_b64 = _make_unit_emb(seed=1)
+    return TrackletKeyframeEvent(
+        cam_id=cam_id,
+        local_id=local_id,
+        cls_name=cls_name,
+        frame_id=frame_id,
+        ts_ms=ts_ms,
+        trigger_reason=trigger_reason,  # type: ignore[arg-type]
+        quality_score=quality_score,
+        occlusion_iou=occlusion_iou,
+        world_xy=world_xy,
+        emb_b64=emb_b64,
+    )
+
+
+def _make_two_cam_topology() -> CameraTopology:
+    h_id = np.eye(3, dtype=np.float64)
+    return CameraTopology(
+        cameras={
+            "C01": CameraCalib(cam_id="C01", homography_3x3=h_id, max_world_dist_m=500.0),
+            "C02": CameraCalib(cam_id="C02", homography_3x3=h_id, max_world_dist_m=500.0),
+        },
+        overlap_pairs=[("C01", "C02")],
+        transition_edges=[
+            TransitionEdge(
+                from_cam="C01",
+                to_cam="C02",
+                t_min_ms=0,
+                t_max_ms=10_000,
+                mu_ms=2000.0,
+                sigma_ms=1500.0,
+                distance_m=12.0,
+            )
+        ],
+    )
+
+
+def test_track_store_aggregates_merged_global_id_across_active_cameras() -> None:
+    now_ms = [10_000]
+    topo = _make_two_cam_topology()
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topo),
+        gallery=InMemoryVectorGallery(),
+        config=OnlineAssociatorConfig(tau_online=0.45, alpha_st=0.25),
+        clock_ms=lambda: now_ms[0],
+    )
+    store = TrackStore(
+        track_ttl_ms=60_000,
+        clock_ms=lambda: now_ms[0],
+        associator=associator,
+        topology=topo,
+    )
+    _, emb_b64 = _make_unit_emb(seed=42)
+
+    # First, updates arrive before keyframes -> provisional C01:1 and C02:5 exist
+    store.apply_update(
+        _make_update(
+            cam_id="C01",
+            local_id=1,
+            ts_ms=1000,
+            world_xy=[10.0, 20.0],
+            coord_space="world",
+        )
+    )
+    store.apply_update(
+        _make_update(
+            cam_id="C02",
+            local_id=5,
+            ts_ms=1100,
+            world_xy=[10.3, 20.2],
+            coord_space="world",
+        )
+    )
+    assert store.active_count == 2
+
+    gid1 = store.apply_keyframe(
+        _make_keyframe(cam_id="C01", local_id=1, ts_ms=1000, world_xy=[10.0, 20.0], emb_b64=emb_b64)
+    )
+    gid2 = store.apply_keyframe(
+        _make_keyframe(cam_id="C02", local_id=5, ts_ms=1100, world_xy=[10.3, 20.2], emb_b64=emb_b64)
+    )
+    assert gid1 == "G000001"
+    assert gid2 == "G000001"
+    assert store.active_count == 1
+
+    # Add later update on C01 and C02 to check chronological trail & cam_history merge
+    store.apply_update(
+        _make_update(
+            cam_id="C01",
+            local_id=1,
+            frame_id=2,
+            ts_ms=1200,
+            world_xy=[11.0, 21.0],
+            coord_space="world",
+        )
+    )
+
+    items = store.query_tracks()
+    assert len(items) == 1
+    assert items[0].global_id == "G000001"
+    assert items[0].cam_history == ["C01", "C02"]
+    assert items[0].world_path == [[10.0, 20.0], [10.3, 20.2], [11.0, 21.0]]
+    assert items[0].coord_space == "world"
+    assert items[0].last_seen_ms == 1200
+
+    snap = store.build_ws_snapshot()
+    assert len(snap.active_tracks) == 1
+    assert snap.active_tracks[0].global_id == "G000001"
+    assert snap.active_tracks[0].cam_id == "C01"
+    assert snap.active_tracks[0].world_xy == [11.0, 21.0]
+    assert snap.active_tracks[0].trail == [[10.0, 20.0], [10.3, 20.2], [11.0, 21.0]]
+
+    detail = store.get_global_track_detail("G000001")
+    assert detail.global_id == "G000001"
+    assert detail.status == "active"
+    assert detail.cam_history == ["C01", "C02"]
+    assert len(detail.local_tracklets) == 2
+
+    # Provisional GlobalTrackRecords must be deleted so no orphan IDs leak on REST
+    with pytest.raises(AppError) as exc_c01:
+        store.get_global_track_detail("C01:1")
+    assert exc_c01.value.code == ErrorCode.CV_API_002
+    with pytest.raises(AppError) as exc_c02:
+        store.get_global_track_detail("C02:5")
+    assert exc_c02.value.code == ErrorCode.CV_API_002
+
+
+def test_track_store_message_ordering_and_no_world_pixel_mixing() -> None:
+    now_ms = [5000]
+    # C01 has identity homography; C02 has no homography -> pixel fallback allowed only on C02
+    h_id = np.eye(3, dtype=np.float64)
+    topo = CameraTopology(
+        cameras={
+            "C01": CameraCalib(cam_id="C01", homography_3x3=h_id, max_world_dist_m=50.0),
+            "C02": CameraCalib(cam_id="C02", homography_3x3=None),
+        }
+    )
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topo),
+        gallery=InMemoryVectorGallery(),
+        clock_ms=lambda: now_ms[0],
+    )
+    store = TrackStore(
+        track_ttl_ms=500,
+        clock_ms=lambda: now_ms[0],
+        associator=associator,
+        topology=topo,
+    )
+    _, emb_b64 = _make_unit_emb(seed=7)
+
+    # 1. apply_keyframe arrives BEFORE apply_update
+    gid = store.apply_keyframe(
+        _make_keyframe(cam_id="C01", local_id=10, ts_ms=1000, world_xy=[5.0, 5.0], emb_b64=emb_b64)
+    )
+    assert gid == "G000001"
+    detail_before_update = store.get_global_track_detail(gid)
+    assert detail_before_update.local_tracklets[0].cls_id is None
+
+    # Late apply_update arrives -> must preserve G000001 (NOT overwrite with C01:10) and fill cls_id
+    store.apply_update(
+        _make_update(
+            cam_id="C01",
+            local_id=10,
+            cls_id=2,
+            ts_ms=1500,
+            foot_xy=[999.0, 999.0],
+            world_xy=None,
+            coord_space="world",
+        )
+    )
+    # Because coord_space="world" and world_xy=None (OOB), pixel [999, 999] must NOT be in trail!
+    tracks = store.query_tracks()
+    assert len(tracks) == 1
+    assert tracks[0].global_id == gid
+    assert tracks[0].coord_space == "world"
+    assert [999.0, 999.0] not in tracks[0].world_path
+    assert tracks[0].last_seen_ms == 1500
+
+    # Central-side projection when Edge sent pixel & Central has homography for C01
+    store.apply_update(
+        _make_update(
+            cam_id="C01",
+            local_id=10,
+            frame_id=2,
+            cls_id=2,
+            ts_ms=1600,
+            foot_xy=[12.0, 14.0],
+            world_xy=None,
+            coord_space="pixel",
+        )
+    )
+    tracks = store.query_tracks()
+    assert tracks[0].coord_space == "world"
+    assert tracks[0].world_path[-1] == pytest.approx([12.0, 14.0])
+
+    # 2. apply_keyframe with ts_ms < rec.last_seen_ms (buffered keyframe) still updates pooling/count
+    gid_late = store.apply_keyframe(
+        _make_keyframe(
+            cam_id="C01",
+            local_id=10,
+            frame_id=1,
+            ts_ms=1200,
+            quality_score=0.95,
+            emb_b64=emb_b64,
+        )
+    )
+    assert gid_late == gid
+    detail = store.get_global_track_detail(gid)
+    assert detail.local_tracklets[0].cls_id == 2
+    assert detail.local_tracklets[0].keyframe_count == 2
+    assert detail.local_tracklets[0].best_quality_score == pytest.approx(0.95)
+
+    # 3. apply_closed without active_tracks entry (C02:99 had only a keyframe, no update)
+    gid_c02 = store.apply_keyframe(
+        _make_keyframe(cam_id="C02", local_id=99, ts_ms=2000, emb_b64=_make_unit_emb(seed=99)[1])
+    )
+    assert ("C02", 99) not in store.active_tracks
+    store.apply_closed(
+        TrackletClosedEvent(
+            cam_id="C02", local_id=99, start_ts_ms=1900, end_ts_ms=2100, total_frames=3
+        )
+    )
+    assert associator.get_global_id("C02", 99) is None
+    closed_detail = store.get_global_track_detail(gid_c02)
+    assert closed_detail.status == "closed"
+    assert closed_detail.local_tracklets[0].status == "closed"
+
+    # 4. evict_expired() expires closed GlobalTrackRecord after track_ttl_ms -> 404 CV_API_002
+    now_ms[0] = 5600  # > 5000 + 500
+    store.evict_expired()
+    with pytest.raises(AppError) as exc_expired:
+        store.get_global_track_detail(gid_c02)
+    assert exc_expired.value.code == ErrorCode.CV_API_002
+
+
+def test_track_store_received_ttl_does_not_wipe_zero_based_stream_associator() -> None:
+    # Wall clock is ~2026 epoch, stream event timestamps are 0-based (100..5000ms)
+    wall_ms = [1_700_000_000_000]
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=None),
+        gallery=InMemoryVectorGallery(),
+        config=OnlineAssociatorConfig(delta_window_ms=120_000),
+        clock_ms=lambda: wall_ms[0],
+    )
+    store = TrackStore(
+        track_ttl_ms=60_000,
+        clock_ms=lambda: wall_ms[0],
+        associator=associator,
+    )
+    _, emb_b64 = _make_unit_emb(seed=11)
+    store.apply_update(_make_update(cam_id="C01", local_id=1, ts_ms=100))
+    gid = store.apply_keyframe(_make_keyframe(cam_id="C01", local_id=1, ts_ms=5000, emb_b64=emb_b64))
+    assert store.gallery_size == 1
+
+    # Advance wall clock by 10s (well within 60s TTL); event time diff is 1.7e12 ms!
+    wall_ms[0] += 10_000
+    evicted = store.evict_expired()
+    assert evicted == 0
+    assert store.active_count == 1
+    assert store.gallery_size == 1
+    assert store.get_global_track_detail(gid).global_id == gid
+
+    # Advance wall clock past track_ttl_ms (60s) -> evicted by received_ms
+    wall_ms[0] += 55_000
+    evicted = store.evict_expired()
+    assert evicted == 1
+    assert store.active_count == 0
+    assert store.gallery_size == 0
+
+
+def test_track_store_releases_lock_before_gallery_network_io() -> None:
+    now_ms = [1000]
+    store_ref: list[TrackStore] = []
+    lock_free_observations: list[tuple[str, bool]] = []
+
+    class SpyGallery(InMemoryVectorGallery):
+        def _check_store_lock_free(self, op: str) -> None:
+            st = store_ref[0]
+            # Verify from a separate thread that st._lock is NOT held by caller thread
+            acquired_on_other_thread = [False]
+
+            def probe() -> None:
+                got = st._lock.acquire(blocking=False)
+                acquired_on_other_thread[0] = got
+                if got:
+                    st._lock.release()
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2.0)
+            lock_free_observations.append((op, acquired_on_other_thread[0]))
+            assert acquired_on_other_thread[0] is True, f"TrackStore._lock held during gallery.{op}!"
+
+        def search(self, query_vec, **kwargs):
+            self._check_store_lock_free("search")
+            return super().search(query_vec, **kwargs)
+
+        def upsert(self, entry):
+            self._check_store_lock_free("upsert")
+            super().upsert(entry)
+
+        def delete_by_instance_uids(self, uids):
+            self._check_store_lock_free("delete_by_instance_uids")
+            super().delete_by_instance_uids(uids)
+
+    spy_gallery = SpyGallery()
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=None),
+        gallery=spy_gallery,
+        clock_ms=lambda: now_ms[0],
+    )
+    store = TrackStore(track_ttl_ms=500, clock_ms=lambda: now_ms[0], associator=associator)
+    store_ref.append(store)
+
+    _, emb_b64 = _make_unit_emb(seed=5)
+    store.apply_keyframe(_make_keyframe(cam_id="C01", local_id=1, ts_ms=1000, emb_b64=emb_b64))
+    store.apply_closed(
+        TrackletClosedEvent(
+            cam_id="C01", local_id=1, start_ts_ms=900, end_ts_ms=1100, total_frames=2
+        )
+    )
+    store.search_reid(ReIDSearchRequest(emb_b64=emb_b64, top_k=5))
+    now_ms[0] = 2000
+    store.evict_expired()
+
+    ops_seen = {op for op, _ in lock_free_observations}
+    assert {"search", "upsert", "delete_by_instance_uids"}.issubset(ops_seen)
+
+
+def test_consumer_logs_cv_mtmc_001_for_corrupt_embedding_not_cv_bus_003() -> None:
+    buf = io.StringIO()
+    logger = get_logger("central.consumer", stream=buf)
+    associator = OnlineMTMCAssociator(st_graph=SpatioTemporalGraph(topology=None))
+    store = TrackStore(associator=associator)
+    consumer = CentralNATSConsumer(store=store, logger=logger)
+
+    corrupt_payload = {
+        "schema_version": "1.0",
+        "event_type": "tracklet.keyframe",
+        "cam_id": "C01",
+        "local_id": 3,
+        "cls_name": "car",
+        "frame_id": 1,
+        "ts_ms": 1000,
+        "trigger_reason": "TRACK_BIRTH",
+        "quality_score": 0.9,
+        "occlusion_iou": 0.0,
+        "emb_dim": 512,
+        "emb_dtype": "float16",
+        "emb_norm": "l2",
+        "emb_b64": "not-valid-base64!!!",
+    }
+    raw_corrupt = json.dumps(corrupt_payload).encode("utf-8")
+
+    # _on_nats_message must not crash, and process_payload returns False
+    asyncio.run(consumer._on_nats_message(SimpleNamespace(data=raw_corrupt)))
+
+    logs = [json.loads(line) for line in buf.getvalue().strip().splitlines()]
+    assert len(logs) == 1
+    assert logs[0]["error_code"] == ErrorCode.CV_MTMC_001.value
+    assert not any(entry["error_code"] == ErrorCode.CV_BUS_003.value for entry in logs)
+
+    # Wrong emb_dim also logs CV_MTMC_001
+    bad_dim_payload = dict(corrupt_payload, emb_dim=128, emb_b64="AAAA")
+    assert consumer.process_payload(json.dumps(bad_dim_payload).encode("utf-8")) is False
+
+    # Valid keyframe still processes cleanly
+    _, valid_b64 = _make_unit_emb(seed=3)
+    valid_kf = _make_keyframe(cam_id="C01", local_id=3, ts_ms=1100, emb_b64=valid_b64)
+    assert consumer.process_payload(valid_kf.model_dump_json().encode("utf-8")) is True
+    assert store.gallery_size == 1
+
+
+def test_central_api_m3_endpoints_health_and_error_codes(tmp_path: Path) -> None:
+    # 1. Default app (no topology, no MTMC): topology returns 200 empty, search/reid returns 503 CV_MTMC_002
+    app_no_mtmc = create_app(enable_nats=False)
+    with TestClient(app_no_mtmc) as client:
+        r_topo = client.get("/api/v1/cameras/topology")
+        assert r_topo.status_code == 200
+        assert r_topo.json() == {
+            "schema_version": "1.0",
+            "cameras": [],
+            "overlap_pairs": [],
+            "transition_edges": [],
+        }
+
+        _, q_b64 = _make_unit_emb(seed=1)
+        r_search_off = client.post("/api/v1/search/reid", json={"emb_b64": q_b64, "top_k": 5})
+        assert r_search_off.status_code == 503
+        assert r_search_off.json()["error"]["code"] == "CV_MTMC_002"
+
+        r_missing = client.get("/api/v1/tracks/global/G999999")
+        assert r_missing.status_code == 404
+        assert r_missing.json()["error"]["code"] == "CV_API_002"
+
+    # 2. MTMC-enabled app with topology YAML & spy Qdrant-like gallery
+    topo_file = tmp_path / "topology.yaml"
+    topo_file.write_text(
+        """
+cameras:
+  C01:
+    homography_3x3: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+  C02:
+    homography_3x3: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+overlap_pairs:
+  - [C01, C02]
+transition_edges:
+  - from_cam: C01
+    to_cam: C02
+    t_min_ms: 0
+    t_max_ms: 5000
+    mu_ms: 1000.0
+    sigma_ms: 500.0
+""".strip(),
+        encoding="utf-8",
+    )
+
+    class ControllableGallery(InMemoryVectorGallery):
+        def __init__(self) -> None:
+            super().__init__()
+            self.healthy = True
+
+        @property
+        def is_healthy(self) -> bool:
+            return self.healthy
+
+    topo = CameraTopology.from_yaml(topo_file)
+    ctrl_gallery = ControllableGallery()
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topo),
+        gallery=ctrl_gallery,
+    )
+    app_mtmc = create_app(
+        enable_nats=False,
+        topology_path=topo_file,
+        enable_mtmc=True,
+        associator=associator,
+        offload_blocking=True,
+    )
+    # Mark consumer as connected to isolate gallery health check in /health
+    app_mtmc.state.consumer._nc = SimpleNamespace(is_connected=True)
+
+    _, emb_car_b64 = _make_unit_emb(seed=21)
+    _, emb_other_b64 = _make_unit_emb(seed=22)
+
+    with TestClient(app_mtmc) as client:
+        # Ingest via NATS callback path (uses asyncio.to_thread when offload_blocking=True)
+        kf1 = _make_keyframe(
+            cam_id="C01", local_id=1, cls_name="car", ts_ms=1000, world_xy=[1.0, 2.0], emb_b64=emb_car_b64
+        )
+        kf2 = _make_keyframe(
+            cam_id="C02", local_id=2, cls_name="car", ts_ms=1100, world_xy=[1.1, 2.1], emb_b64=emb_car_b64
+        )
+        kf3 = _make_keyframe(
+            cam_id="C01", local_id=3, cls_name="truck", ts_ms=1200, world_xy=[40.0, 40.0], emb_b64=emb_other_b64
+        )
+        assert client.portal is not None
+        for ev in (kf1, kf2, kf3):
+            client.portal.call(
+                app_mtmc.state.consumer._on_nats_message,
+                SimpleNamespace(data=ev.model_dump_json().encode("utf-8")),
+            )
+
+        # /health reports real gallery_size=3 and 200 ok
+        r_health_ok = client.get("/health")
+        assert r_health_ok.status_code == 200
+        assert r_health_ok.json()["status"] == "ok"
+        assert r_health_ok.json()["gallery_size"] == 3
+
+        # /api/v1/cameras/topology returns configured cameras, overlaps, edges
+        r_topo_cfg = client.get("/api/v1/cameras/topology")
+        assert r_topo_cfg.status_code == 200
+        topo_body = r_topo_cfg.json()
+        assert [c["cam_id"] for c in topo_body["cameras"]] == ["C01", "C02"]
+        assert topo_body["overlap_pairs"] == [["C01", "C02"]]
+        assert len(topo_body["transition_edges"]) == 1
+
+        # /api/v1/tracks/global/{global_id} returns merged track detail
+        r_detail = client.get("/api/v1/tracks/global/G000001")
+        assert r_detail.status_code == 200
+        detail_body = r_detail.json()
+        assert detail_body["global_id"] == "G000001"
+        assert detail_body["cam_history"] == ["C01", "C02"]
+        assert len(detail_body["local_tracklets"]) == 2
+
+        # /api/v1/search/reid 200 OK
+        r_search = client.post(
+            "/api/v1/search/reid",
+            json={"emb_b64": emb_car_b64, "top_k": 5, "cls_name": "car"},
+        )
+        assert r_search.status_code == 200
+        hits = r_search.json()["hits"]
+        assert len(hits) == 2
+        assert hits[0]["global_id"] == "G000001"
+        assert hits[0]["score"] > 0.99
+
+        # /api/v1/search/reid 400 CV_API_001 on bad emb_b64 or until_ms < since_ms
+        r_bad_b64 = client.post("/api/v1/search/reid", json={"emb_b64": "bad!!", "top_k": 5})
+        assert r_bad_b64.status_code == 400
+        assert r_bad_b64.json()["error"]["code"] == "CV_API_001"
+
+        r_bad_range = client.post(
+            "/api/v1/search/reid",
+            json={"emb_b64": emb_car_b64, "since_ms": 5000, "until_ms": 1000},
+        )
+        assert r_bad_range.status_code == 400
+        assert r_bad_range.json()["error"]["code"] == "CV_API_001"
+
+        # Unhealthy gallery -> /health 503 degraded and /search/reid 503 CV_MTMC_002
+        ctrl_gallery.healthy = False
+        r_health_deg = client.get("/health")
+        assert r_health_deg.status_code == 503
+        assert r_health_deg.json()["status"] == "degraded"
+        assert r_health_deg.json()["gallery_size"] == 3
+
+        r_search_down = client.post(
+            "/api/v1/search/reid",
+            json={"emb_b64": emb_car_b64, "top_k": 5},
+        )
+        assert r_search_down.status_code == 503
+        assert r_search_down.json()["error"]["code"] == "CV_MTMC_002"

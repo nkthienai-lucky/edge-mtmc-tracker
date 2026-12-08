@@ -7,6 +7,7 @@ import math
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
@@ -26,7 +27,23 @@ from central.consumer import CentralNATSConsumer
 from central.store import TrackStore
 from common.errors import ERROR_META, AppError, ErrorCode
 from common.logging import get_logger
-from common.schemas import ErrorDetail, ErrorEnvelope, GlobalTracksResponse, HealthResponse
+from common.schemas import (
+    ErrorDetail,
+    ErrorEnvelope,
+    GlobalTrackDetailResponse,
+    GlobalTracksResponse,
+    HealthResponse,
+    ReIDSearchRequest,
+    ReIDSearchResponse,
+    TopologyResponse,
+)
+from tracking.mtmc import (
+    CameraTopology,
+    InMemoryVectorGallery,
+    OnlineMTMCAssociator,
+    QdrantVectorGallery,
+    SpatioTemporalGraph,
+)
 
 _WS_INTERVAL_SEC = 0.2
 
@@ -65,8 +82,13 @@ def create_app(
     track_ttl_ms: int = 60_000,
     cleanup_interval_sec: float = 5.0,
     enable_nats: bool = True,
+    topology_path: Path | str | None = None,
+    qdrant_url: str | None = None,
+    enable_mtmc: bool = False,
+    associator: OnlineMTMCAssociator | None = None,
+    offload_blocking: bool | None = None,
 ) -> FastAPI:
-    """Create an isolated Central Server FastAPI instance with its own store and metrics."""
+    """Create an isolated Central Server FastAPI instance with its own store, MTMC, and metrics."""
     if not math.isfinite(cleanup_interval_sec) or cleanup_interval_sec <= 0.0:
         raise ValueError(
             f"cleanup_interval_sec must be finite and > 0, got {cleanup_interval_sec!r}"
@@ -89,7 +111,37 @@ def create_app(
         registry=registry,
     )
 
-    store = TrackStore(track_ttl_ms=track_ttl_ms)
+    topology: CameraTopology | None = None
+    if topology_path is not None:
+        topology = CameraTopology.from_yaml(topology_path)
+    elif associator is not None and associator.st_graph.topology is not None:
+        topology = associator.st_graph.topology
+
+    resolved_associator = associator
+    if resolved_associator is None and (enable_mtmc or qdrant_url is not None):
+        st_graph = SpatioTemporalGraph(topology=topology)
+        gallery = (
+            QdrantVectorGallery(url=qdrant_url, logger=logger, auto_connect=True)
+            if qdrant_url is not None
+            else InMemoryVectorGallery()
+        )
+        resolved_associator = OnlineMTMCAssociator(
+            st_graph=st_graph,
+            gallery=gallery,
+            logger=logger,
+        )
+
+    resolved_offload = (
+        (enable_mtmc or qdrant_url is not None or associator is not None)
+        if offload_blocking is None
+        else bool(offload_blocking)
+    )
+
+    store = TrackStore(
+        track_ttl_ms=track_ttl_ms,
+        associator=resolved_associator,
+        topology=topology,
+    )
     consumer = CentralNATSConsumer(
         store=store,
         nats_url=nats_url,
@@ -99,6 +151,7 @@ def create_app(
         match_latency_hist=match_latency_ms,
         active_tracks_gauge=active_global_tracks,
         consumed_counter=nats_messages_consumed_total,
+        offload_blocking=resolved_offload,
     )
 
     @asynccontextmanager
@@ -113,7 +166,14 @@ def create_app(
                     return
                 except TimeoutError:
                     pass
-                store.evict_expired()
+                if resolved_offload:
+                    await asyncio.to_thread(store.evict_expired)
+                    if not await asyncio.to_thread(lambda: store.gallery_healthy):
+                        await asyncio.to_thread(store.reconcile_gallery)
+                else:
+                    store.evict_expired()
+                    if not store.gallery_healthy:
+                        store.reconcile_gallery()
                 active_global_tracks.set(store.active_count)
 
         cleanup_task = asyncio.create_task(_cleanup_loop())
@@ -136,6 +196,8 @@ def create_app(
     app_instance = FastAPI(title="Edge-MTMC Central Server", version="0.1.0", lifespan=lifespan)
     app_instance.state.store = store
     app_instance.state.consumer = consumer
+    app_instance.state.associator = resolved_associator
+    app_instance.state.topology = topology
     app_instance.state.registry = registry
     app_instance.state.stop_event = None
     app_instance.state.metrics = {
@@ -172,14 +234,19 @@ def create_app(
     async def health() -> JSONResponse:
         nats_connected = consumer.is_connected
         active_count = store.active_count
+        if resolved_offload:
+            gallery_size, gallery_healthy = await asyncio.to_thread(store.gallery_status)
+        else:
+            gallery_size, gallery_healthy = store.gallery_status()
         active_global_tracks.set(active_count)
-        status_str: Literal["ok", "degraded"] = "ok" if nats_connected else "degraded"
-        http_status = 200 if nats_connected else 503
+        is_ok = nats_connected and gallery_healthy
+        status_str: Literal["ok", "degraded"] = "ok" if is_ok else "degraded"
+        http_status = 200 if is_ok else 503
         payload = HealthResponse(
             status=status_str,
             nats_connected=nats_connected,
             active_global_tracks=active_count,
-            gallery_size=0,
+            gallery_size=gallery_size,
         )
         return JSONResponse(status_code=http_status, content=payload.model_dump(mode="json"))
 
@@ -196,6 +263,20 @@ def create_app(
     ) -> GlobalTracksResponse:
         tracks = store.query_tracks(status=status, cls=cls, since_ms=since_ms)
         return GlobalTracksResponse(tracks=tracks)
+
+    @app_instance.get("/api/v1/tracks/global/{global_id}", response_model=GlobalTrackDetailResponse)
+    async def get_global_track_detail(global_id: str) -> GlobalTrackDetailResponse:
+        return store.get_global_track_detail(global_id)
+
+    @app_instance.post("/api/v1/search/reid", response_model=ReIDSearchResponse)
+    async def search_reid(req: ReIDSearchRequest) -> ReIDSearchResponse:
+        if resolved_offload:
+            return await asyncio.to_thread(store.search_reid, req)
+        return store.search_reid(req)
+
+    @app_instance.get("/api/v1/cameras/topology", response_model=TopologyResponse)
+    async def get_cameras_topology() -> TopologyResponse:
+        return store.get_topology_response()
 
     @app_instance.websocket("/ws/live-map")
     async def ws_live_map(websocket: WebSocket) -> None:
