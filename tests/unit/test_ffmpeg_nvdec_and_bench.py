@@ -1002,3 +1002,388 @@ def test_ffmpeg_nvdec_video_source_fallback_preserves_container_fps_without_seqi
     assert len(frames) == 3
     assert [p.fps for p in frames] == [pytest.approx(20.0)] * 3
     assert [p.ts_ms for p in frames] == [0, 50, 100]
+
+
+# ---------------------------------------------------------------------------
+# Part 2: eval/bench_edge.py precision, pipeline, and soak benchmark tests
+# ---------------------------------------------------------------------------
+
+
+def test_bench_precision_enforces_cv_model_004_gate(tmp_path: Path, monkeypatch) -> None:
+    from eval import bench_edge
+
+    visdrone_cfg = tmp_path / "e2_visdrone.yaml"
+    visdrone_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "experiment_id": "E2_visdrone_val",
+                "dataset_config": "configs/datasets/visdrone_mot_val.yaml",
+                "detector": {"model_path": "models/yolo11s.pt", "use_half": True, "batch_size": 4},
+                "tracker": {"type": "improved", "use_cmc": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _make_sct_runner(int8_hota: float):
+        def fake_run_sct_eval(config_path: Path | str, **_kwargs):
+            cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+            exp_id = str(cfg.get("experiment_id", ""))
+            if "fp32" in exp_id:
+                hota, idf1, mota, idsw, fps = 0.300, 0.340, 0.220, 80, 45.0
+            elif "fp16" in exp_id:
+                hota, idf1, mota, idsw, fps = 0.299, 0.339, 0.219, 81, 120.0
+            elif "int8" in exp_id:
+                hota, idf1, mota, idsw, fps = int8_hota, 0.310, 0.200, 95, 160.0
+            else:
+                raise AssertionError(f"Unexpected experiment_id {exp_id!r}")
+            return {
+                "experiment_id": exp_id,
+                "COMBINED_SEQ": {
+                    "HOTA": hota,
+                    "DetA": 0.160,
+                    "AssA": 0.560,
+                    "IDF1": idf1,
+                    "MOTA": mota,
+                    "IDSW": idsw,
+                    "effective_fps": fps,
+                    "detector_ms": 100.0,
+                },
+            }
+
+        return fake_run_sct_eval
+
+    # Case 1: Δ = 0.300 - 0.280 = 0.020 > 0.015 -> CV_MODEL_004, promoted=False
+    # With --strict-gate -> exit code 2; without --strict-gate -> exit code 0
+    results_dir_fail = tmp_path / "results_fail"
+    monkeypatch.setattr(bench_edge, "run_sct_eval", _make_sct_runner(0.280))
+
+    log_stream = io.StringIO()
+    monkeypatch.setattr(
+        bench_edge,
+        "_make_logger",
+        lambda: bench_edge.get_logger("eval.bench_edge", stream=log_stream),
+    )
+
+    rc_strict = bench_edge.main(
+        [
+            "--mode",
+            "precision",
+            "--strict-gate",
+            "--skip-mtmc",
+            "--skip-throughput",
+            "--visdrone-config",
+            str(visdrone_cfg),
+            "--results-dir",
+            str(results_dir_fail),
+        ]
+    )
+    assert rc_strict == 2
+    assert "CV_MODEL_004" in log_stream.getvalue()
+
+    payload_fail = json.loads((results_dir_fail / "M4_precision.json").read_text(encoding="utf-8"))
+    assert payload_fail["visdrone_gate"]["promoted"] is False
+    assert payload_fail["visdrone_gate"]["fallback_precision"] == "fp16"
+    assert payload_fail["visdrone_gate"]["error_code"] == "CV_MODEL_004"
+    assert payload_fail["visdrone_gate"]["delta_hota"] == pytest.approx(0.020)
+
+    rc_non_strict = bench_edge.main(
+        [
+            "--mode",
+            "precision",
+            "--skip-mtmc",
+            "--skip-throughput",
+            "--visdrone-config",
+            str(visdrone_cfg),
+            "--results-dir",
+            str(results_dir_fail),
+        ]
+    )
+    assert rc_non_strict == 0
+
+    # Case 2: Δ = 0.300 - 0.290 = 0.010 <= 0.015 -> promoted=True, exit code 0 even with --strict-gate
+    results_dir_pass = tmp_path / "results_pass"
+    monkeypatch.setattr(bench_edge, "run_sct_eval", _make_sct_runner(0.290))
+    rc_pass = bench_edge.main(
+        [
+            "--mode",
+            "precision",
+            "--strict-gate",
+            "--skip-mtmc",
+            "--skip-throughput",
+            "--visdrone-config",
+            str(visdrone_cfg),
+            "--results-dir",
+            str(results_dir_pass),
+        ]
+    )
+    assert rc_pass == 0
+    payload_pass = json.loads((results_dir_pass / "M4_precision.json").read_text(encoding="utf-8"))
+    assert payload_pass["visdrone_gate"]["promoted"] is True
+    assert payload_pass["visdrone_gate"]["error_code"] is None
+    assert payload_pass["visdrone_gate"]["delta_hota"] == pytest.approx(0.010)
+
+
+def test_bench_pipeline_estimates_max_streams_under_65gb(tmp_path: Path, monkeypatch) -> None:
+    from eval import bench_edge
+
+    est = bench_edge.estimate_max_streams_under_budget(
+        vram_b1_mb=2000.0,
+        vram_b4_mb=3500.0,
+        budget_mb=6656.0,
+    )
+    assert est["per_stream_delta_mb"] == pytest.approx(500.0)
+    assert est["baseline_vram_mb"] == pytest.approx(1500.0)
+    assert est["max_streams"] == 10
+    assert est["baseline_vram_mb"] + est["max_streams"] * est["per_stream_delta_mb"] < 6656.0
+    assert (
+        est["baseline_vram_mb"] + (est["max_streams"] + 1) * est["per_stream_delta_mb"]
+        >= 6656.0
+    )
+
+    # Boundary case: exact equality must NOT satisfy strict `< 6656`
+    est_exact = bench_edge.estimate_max_streams_under_budget(
+        vram_b1_mb=2156.0,
+        vram_b4_mb=3656.0,
+        budget_mb=6656.0,
+    )
+    # baseline=1656, delta=500 -> 1656 + 10*500 = 6656 (not < 6656) -> max_streams=9
+    assert est_exact["max_streams"] == 9
+
+    # Full CLI pipeline mode with mocked _run_pipeline_variant
+    fake_variants = {
+        ("opencv_pytorch_fp32", 1): {
+            "variant": "opencv_pytorch_fp32",
+            "batch_size": 1,
+            "frames_processed": 30,
+            "per_stream_fps": 22.0,
+            "total_fps": 22.0,
+            "decode_ms": {"p50": 4.0, "p95": 6.0, "mean": 4.2},
+            "preprocess_ms": {"p50": 0.0, "p95": 0.0, "mean": 0.0},
+            "infer_track_ms": {"p50": 35.0, "p95": 42.0, "mean": 36.0},
+            "total_ms": {"p50": 39.0, "p95": 48.0, "mean": 40.2},
+            "peak_ram_mb": 950.0,
+            "total_gpu_used_mb": 2600.0,
+            "pipeline_vram_delta_mb": 1400.0,
+        },
+        ("opencv_pytorch_fp32", 4): {
+            "variant": "opencv_pytorch_fp32",
+            "batch_size": 4,
+            "frames_processed": 120,
+            "per_stream_fps": 14.0,
+            "total_fps": 56.0,
+            "decode_ms": {"p50": 10.0, "p95": 14.0, "mean": 10.5},
+            "preprocess_ms": {"p50": 0.0, "p95": 0.0, "mean": 0.0},
+            "infer_track_ms": {"p50": 58.0, "p95": 70.0, "mean": 60.0},
+            "total_ms": {"p50": 68.0, "p95": 82.0, "mean": 70.5},
+            "peak_ram_mb": 1400.0,
+            "total_gpu_used_mb": 5600.0,
+            "pipeline_vram_delta_mb": 4400.0,
+        },
+        ("nvdec_gpu_trt_fp16", 1): {
+            "variant": "nvdec_gpu_trt_fp16",
+            "batch_size": 1,
+            "frames_processed": 30,
+            "per_stream_fps": 110.0,
+            "total_fps": 110.0,
+            "decode_ms": {"p50": 1.2, "p95": 1.8, "mean": 1.3},
+            "preprocess_ms": {"p50": 0.5, "p95": 0.8, "mean": 0.55},
+            "infer_track_ms": {"p50": 7.0, "p95": 9.0, "mean": 7.2},
+            "total_ms": {"p50": 8.7, "p95": 11.5, "mean": 9.05},
+            "peak_ram_mb": 720.0,
+            "total_gpu_used_mb": 1800.0,
+            "pipeline_vram_delta_mb": 600.0,
+        },
+        ("nvdec_gpu_trt_fp16", 4): {
+            "variant": "nvdec_gpu_trt_fp16",
+            "batch_size": 4,
+            "frames_processed": 120,
+            "per_stream_fps": 55.0,
+            "total_fps": 220.0,
+            "decode_ms": {"p50": 2.5, "p95": 3.5, "mean": 2.6},
+            "preprocess_ms": {"p50": 1.0, "p95": 1.4, "mean": 1.1},
+            "infer_track_ms": {"p50": 14.0, "p95": 18.0, "mean": 14.5},
+            "total_ms": {"p50": 17.5, "p95": 22.0, "mean": 18.2},
+            "peak_ram_mb": 880.0,
+            "total_gpu_used_mb": 2700.0,
+            "pipeline_vram_delta_mb": 1500.0,
+        },
+    }
+
+    monkeypatch.setattr(
+        bench_edge,
+        "_run_pipeline_variant",
+        lambda *, variant, batch_size, **_kwargs: fake_variants[(variant, batch_size)],
+    )
+    results_dir = tmp_path / "results_pipe"
+    rc = bench_edge.main(
+        [
+            "--mode",
+            "pipeline",
+            "--results-dir",
+            str(results_dir),
+        ]
+    )
+    assert rc == 0
+    out = json.loads((results_dir / "M4_pipeline.json").read_text(encoding="utf-8"))
+    # nvdec_gpu_trt_fp16: B1=1800, B4=2700 -> delta=300, baseline=1500 -> (6656-1500)/300 = 17.18 -> 17
+    assert out["v1_target"]["stream_capacity"]["per_stream_delta_mb"] == pytest.approx(300.0)
+    assert out["v1_target"]["stream_capacity"]["baseline_vram_mb"] == pytest.approx(1500.0)
+    assert out["v1_target"]["stream_capacity"]["max_streams"] == 17
+    assert out["baseline"]["stream_capacity"]["max_streams"] == 5
+
+
+def test_bench_soak_gate_checks_fps_vram_bandwidth_p95_and_rss_stability() -> None:
+    from eval import bench_edge
+
+    central_prom_healthy = """
+# HELP mtmc_keyframe_process_duration_seconds Processing duration
+# TYPE mtmc_keyframe_process_duration_seconds histogram
+mtmc_keyframe_process_duration_seconds_bucket{le="0.001"} 10
+mtmc_keyframe_process_duration_seconds_bucket{le="0.002"} 30
+mtmc_keyframe_process_duration_seconds_bucket{le="0.005"} 70
+mtmc_keyframe_process_duration_seconds_bucket{le="0.01"} 90
+mtmc_keyframe_process_duration_seconds_bucket{le="0.02"} 98
+mtmc_keyframe_process_duration_seconds_bucket{le="0.035"} 100
+mtmc_keyframe_process_duration_seconds_bucket{le="0.05"} 100
+mtmc_keyframe_process_duration_seconds_bucket{le="+Inf"} 100
+mtmc_keyframe_process_duration_seconds_sum 0.45
+mtmc_keyframe_process_duration_seconds_count 100
+# TYPE central_rss_mb gauge
+central_rss_mb 180.5
+# TYPE active_global_tracks gauge
+active_global_tracks 14
+"""
+    edge_prom_healthy = """
+# TYPE edge_fps gauge
+edge_fps{cam_id="C01"} 30.0
+edge_fps{cam_id="C02"} 29.8
+edge_fps{cam_id="C03"} 30.1
+edge_fps{cam_id="C04"} 29.9
+# TYPE payload_bytes_total counter
+payload_bytes_total 327680
+"""
+    parsed_central = bench_edge.parse_prometheus_text(central_prom_healthy)
+    parsed_edge = bench_edge.parse_prometheus_text(edge_prom_healthy)
+    p95_ms = bench_edge.compute_histogram_quantile_ms(
+        parsed_central.histograms["mtmc_keyframe_process_duration_seconds"], 0.95
+    )
+    assert p95_ms == pytest.approx(16.25)
+    assert parsed_central.scalars["central_rss_mb"] == pytest.approx(180.5)
+    assert parsed_central.scalars["active_global_tracks"] == pytest.approx(14.0)
+    assert parsed_edge.labelled["edge_fps"][(("cam_id", "C01"),)] == pytest.approx(30.0)
+
+    def _make_sample(
+        elapsed_sec: float,
+        *,
+        fps: float = 30.0,
+        vram_mb: float = 3400.0,
+        payload_bytes: float = 0.0,
+        rss_mb: float = 180.0,
+        active_tracks: int = 14,
+        gallery_size: int = 24,
+        kf_buckets: list[tuple[float, float]] | None = None,
+    ) -> dict[str, object]:
+        buckets = (
+            kf_buckets
+            if kf_buckets is not None
+            else [
+                (0.005, 70.0),
+                (0.01, 90.0),
+                (0.02, 98.0),
+                (0.05, 100.0),
+                (float("inf"), 100.0),
+            ]
+        )
+        return {
+            "elapsed_sec": elapsed_sec,
+            "edge_fps_by_cam": {"C01": fps, "C02": fps, "C03": fps, "C04": fps},
+            "avg_fps_per_stream": fps,
+            "total_gpu_used_mb": vram_mb,
+            "payload_bytes_total": payload_bytes,
+            "central_rss_mb": rss_mb,
+            "active_global_tracks": active_tracks,
+            "gallery_size": gallery_size,
+            "keyframe_latency_buckets": buckets,
+        }
+
+    # 8 samples: warmup 20s, 4 cams, 8 KB/s/cam = 32768 B/s total
+    healthy_samples = [
+        _make_sample(0.0, fps=10.0, payload_bytes=0.0, rss_mb=160.0, active_tracks=4, gallery_size=5),
+        _make_sample(10.0, fps=20.0, payload_bytes=327680.0, rss_mb=175.0, active_tracks=10, gallery_size=12),
+        _make_sample(20.0, fps=29.8, payload_bytes=655360.0, rss_mb=180.0, active_tracks=14, gallery_size=20),
+        _make_sample(30.0, fps=30.0, payload_bytes=983040.0, rss_mb=181.2, active_tracks=15, gallery_size=24),
+        _make_sample(40.0, fps=29.9, payload_bytes=1310720.0, rss_mb=180.4, active_tracks=13, gallery_size=25),
+        _make_sample(50.0, fps=30.1, payload_bytes=1638400.0, rss_mb=181.0, active_tracks=16, gallery_size=26),
+        _make_sample(60.0, fps=30.0, payload_bytes=1966080.0, rss_mb=180.6, active_tracks=14, gallery_size=25),
+        _make_sample(70.0, fps=29.7, payload_bytes=2293760.0, rss_mb=180.9, active_tracks=15, gallery_size=26),
+    ]
+    ok_res = bench_edge.evaluate_soak_gates(
+        healthy_samples, num_cams=4, warmup_sec=20.0
+    )
+    assert ok_res["passed"] is True
+    assert ok_res["avg_fps_per_stream"] >= 25.0
+    assert ok_res["peak_total_gpu_used_mb"] < 6656.0
+    assert ok_res["avg_wire_kbps_per_cam"] == pytest.approx(8.0)
+    assert ok_res["central_keyframe_p95_ms"] == pytest.approx(16.25)
+    assert ok_res["rss_stable"] is True
+
+    # Failure 1: avg_fps_per_stream < 25.0 (post-warmup)
+    low_fps = [dict(s) for s in healthy_samples]
+    for s in low_fps[2:]:
+        s["avg_fps_per_stream"] = 22.5
+    res_fps = bench_edge.evaluate_soak_gates(low_fps, num_cams=4, warmup_sec=20.0)
+    assert res_fps["passed"] is False
+    assert "avg_fps_per_stream" in res_fps["failed_gates"]
+
+    # Failure 2: peak_total_gpu_used_mb >= 6656.0
+    high_vram = [dict(s) for s in healthy_samples]
+    high_vram[5]["total_gpu_used_mb"] = 6700.0
+    res_vram = bench_edge.evaluate_soak_gates(high_vram, num_cams=4, warmup_sec=20.0)
+    assert res_vram["passed"] is False
+    assert "peak_total_gpu_used_mb" in res_vram["failed_gates"]
+
+    # Failure 3: wire_kbps > 10.0
+    high_bw = [dict(s) for s in healthy_samples]
+    for i, s in enumerate(high_bw):
+        s["payload_bytes_total"] = float(i * 10 * 4 * 12 * 1024)  # 12 KB/s/cam
+    res_bw = bench_edge.evaluate_soak_gates(high_bw, num_cams=4, warmup_sec=20.0)
+    assert res_bw["passed"] is False
+    assert "avg_wire_kbps_per_cam" in res_bw["failed_gates"]
+
+    # Failure 4: central_p95_ms > 50.0 (parsed from Prometheus buckets)
+    slow_prom = """
+mtmc_keyframe_process_duration_seconds_bucket{le="0.02"} 50
+mtmc_keyframe_process_duration_seconds_bucket{le="0.05"} 90
+mtmc_keyframe_process_duration_seconds_bucket{le="0.075"} 98
+mtmc_keyframe_process_duration_seconds_bucket{le="+Inf"} 100
+"""
+    slow_buckets = bench_edge.parse_prometheus_text(slow_prom).histograms[
+        "mtmc_keyframe_process_duration_seconds"
+    ]
+    slow_central = [dict(s) for s in healthy_samples]
+    for s in slow_central:
+        s["keyframe_latency_buckets"] = slow_buckets
+    res_p95 = bench_edge.evaluate_soak_gates(slow_central, num_cams=4, warmup_sec=20.0)
+    assert res_p95["passed"] is False
+    assert res_p95["central_keyframe_p95_ms"] > 50.0
+    assert "central_keyframe_p95_ms" in res_p95["failed_gates"]
+
+    # Failure 5: unbounded RSS growth in second half
+    leaky_rss = [dict(s) for s in healthy_samples]
+    for i, s in enumerate(leaky_rss):
+        s["central_rss_mb"] = 160.0 + i * 25.0
+    res_rss = bench_edge.evaluate_soak_gates(leaky_rss, num_cams=4, warmup_sec=20.0)
+    assert res_rss["passed"] is False
+    assert res_rss["rss_stable"] is False
+    assert "rss_stable" in res_rss["failed_gates"]
+
+    # Failure 6: unbounded active_global_tracks growth in second half
+    leaky_tracks = [dict(s) for s in healthy_samples]
+    for i, s in enumerate(leaky_tracks):
+        s["active_global_tracks"] = 10 + i * 10
+    res_tracks = bench_edge.evaluate_soak_gates(leaky_tracks, num_cams=4, warmup_sec=20.0)
+    assert res_tracks["passed"] is False
+    assert res_tracks["tracks_stable"] is False
+    assert "tracks_stable" in res_tracks["failed_gates"]
+
