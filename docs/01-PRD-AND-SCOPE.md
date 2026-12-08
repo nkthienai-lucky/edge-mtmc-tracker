@@ -1,6 +1,6 @@
 # 01 — Product Requirements Document (PRD) & Scope
 
-> **Trạng thái:** `M0 — Specification Approved for Implementation`  
+> **Trạng thái:** `M1 Complete — Env, B0 Baseline & 2-Cam Walking Skeleton (M2–M5 Pending)`  
 > **Mục tiêu cốt lõi:** Xây dựng hệ thống **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC)** kết hợp **cải tiến lõi thuật toán Tracking** và **tối ưu suy luận Edge (`TensorRT FP16/INT8`)** cho bài toán **Smart City / ITS / Building Security**, đồng thời chứng minh định lượng bằng `TrackEval` (`HOTA`, `IDF1`, `MOTA`, `IDSW`) và benchmark hệ thống (`FPS`, `VRAM`, `Bandwidth`).
 
 ---
@@ -84,9 +84,9 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 ## 6. Lộ trình Milestone (`M0–M5`, 10–11 tuần + `v2` Optional)
 
 - **M0 (Done):** Hoàn tất bộ tài liệu nghiên cứu, kiến trúc, công thức toán học và hợp đồng dữ liệu (`docs/01..11`, `ADR-001..005`) và đồng bộ hóa ngăn xếp `v1`.
-- **M1 (Tuần 1–2):** Dựng môi trường `uv` (`Python 3.12`) trên WSL2 tương thích `RTX 5060 (sm_120)`; tải & chuẩn hóa `VisDrone-MOT` + `Synthehicle`; dựng Baseline `B0` (`TrackEval`) **và 2-cam Walking Skeleton** (`MediaMTX → Native Batched Worker → NATS → FastAPI`).
+- **M1 (Tuần 1–2 — Done):** Dựng môi trường `uv` (`Python 3.12`) trên WSL2 tương thích `RTX 5060 (sm_120)`; tải & chuẩn hóa `VisDrone-MOT` (`Synthehicle` lùi sang M3); dựng Baseline `B0` (`TrackEval`) **và 2-cam Walking Skeleton** (`MediaMTX → Native Batched Worker → NATS → FastAPI`).
 - **M2 (Tuần 3–4):** Triển khai cải tiến lõi SCT (`C-BIoU` đã vá cascade, scale-proportional `NSA Kalman`, `Scale/FPS-invariant`, `CMC`, `MOD Motion Gate`), viết full Unit Tests và đo Ablation `E1–E2`.
-- **M3 (Tuần 5–7):** Triển khai `Lazy Quality-Aware Re-ID` (`512-dim` standalone TRT `FP16`) + `Central MTMC Aggregator` (`ST Graph`, `Qdrant`, `k-Reciprocal` + Constrained `HAC`), tích hợp MTMC evaluator và đo Ablation `E3–E5`.
+- **M3 (Tuần 5–7):** Chuẩn hóa `Synthehicle`, triển khai `Lazy Quality-Aware Re-ID` (`512-dim` standalone TRT `FP16`) + `Central MTMC Aggregator` (`ST Graph`, `Qdrant`, `k-Reciprocal` + Constrained `HAC`), tích hợp MTMC evaluator và đo Ablation `E3–E5`.
 - **M4 (Tuần 8–9):** Tối ưu `ONNX (onnxslim)` / Python `trt.Builder` `FP16` (& thử nghiệm mixed-precision `INT8`) trên `RTX 5060`, chạy **1 Native WSL2 4-Stream Batched Worker + Docker CPU Infra**, pass `tests/integration` và soak test 30 phút.
 - **M5 (Tuần 10–11):** Hoàn thiện 4 `Smart City Rule Engine` (Anti-False-Alarm), `FastAPI + 2D Map / Rerun.io`, chạy toàn bộ regression tests và cập nhật `STATUS.md`.
 - **v2 (Post-M5, Optional):** Mở rộng Rust `edge-rs` / `PyO3`, `Axum`, `$0` Cloudflare Workers/D1/R2, `go2rtc` và Tier-2 `gemini-decision-1`.
