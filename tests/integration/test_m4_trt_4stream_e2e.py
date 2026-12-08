@@ -220,43 +220,11 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
     topology = CameraTopology.from_yaml(topology_path)
 
     async def run_e2e() -> None:
-        gallery = QdrantVectorGallery(
-            url="http://127.0.0.1:6333",
-            collection_name=collection_name,
-            embedding_dim=512,
-            auto_connect=False,
-        )
-        st_graph = SpatioTemporalGraph(
-            topology=topology,
-            d_max_nominal_m=4.5,
-            d_max_occluded_m=6.5,
-        )
-        associator = OnlineMTMCAssociator(
-            st_graph=st_graph,
-            gallery=gallery,
-            config=OnlineAssociatorConfig(tau_online=0.55),
-        )
-        app = create_app(
-            nats_url="nats://127.0.0.1:4222",
-            stream_name=stream_name,
-            subject_prefix=subject_prefix,
-            track_ttl_ms=60_000,
-            cleanup_interval_sec=1.0,
-            enable_nats=True,
-            topology_path=topology_path,
-            associator=associator,
-        )
-
-        sock, central_port = _bind_ephemeral_socket()
-        config = uvicorn.Config(app, host="127.0.0.1", port=central_port, log_level="warning")
-        server = uvicorn.Server(config)
+        gallery: QdrantVectorGallery | None = None
+        sock: socket.socket | None = None
+        server: uvicorn.Server | None = None
         server_task: asyncio.Task[None] | None = None
-
-        worker = EdgeWorker.from_config(isolated_cfg_path, metrics_port_override=0)
-        assert isinstance(worker._detector, TrtDetector)
-        assert isinstance(worker._reid_embedder, TrtReIDEmbedder)
-        assert all(isinstance(src, FFmpegNVDECRTSPSource) for src in worker._sources.values())
-
+        worker: EdgeWorker | None = None
         worker_stop = asyncio.Event()
         worker_task: asyncio.Task[None] | None = None
         stream_proc: subprocess.Popen[bytes] | None = None
@@ -272,6 +240,42 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                     await asyncio.wait_for(task, timeout=1.0)
 
         try:
+            gallery = QdrantVectorGallery(
+                url="http://127.0.0.1:6333",
+                collection_name=collection_name,
+                embedding_dim=512,
+                auto_connect=False,
+            )
+            st_graph = SpatioTemporalGraph(
+                topology=topology,
+                d_max_nominal_m=4.5,
+                d_max_occluded_m=6.5,
+            )
+            associator = OnlineMTMCAssociator(
+                st_graph=st_graph,
+                gallery=gallery,
+                config=OnlineAssociatorConfig(tau_online=0.55),
+            )
+            app = create_app(
+                nats_url="nats://127.0.0.1:4222",
+                stream_name=stream_name,
+                subject_prefix=subject_prefix,
+                track_ttl_ms=60_000,
+                cleanup_interval_sec=1.0,
+                enable_nats=True,
+                topology_path=topology_path,
+                associator=associator,
+            )
+
+            sock, central_port = _bind_ephemeral_socket()
+            config = uvicorn.Config(app, host="127.0.0.1", port=central_port, log_level="warning")
+            server = uvicorn.Server(config)
+
+            worker = EdgeWorker.from_config(isolated_cfg_path, metrics_port_override=0)
+            assert isinstance(worker._detector, TrtDetector)
+            assert isinstance(worker._reid_embedder, TrtReIDEmbedder)
+            assert all(isinstance(src, FFmpegNVDECRTSPSource) for src in worker._sources.values())
+
             assert gallery.connect(), "Expected live QdrantVectorGallery connection to be healthy"
             assert gallery.is_healthy
 
@@ -307,7 +311,11 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                         )
                         if any(
                             tok in err_text.lower()
-                            for tok in ("404", "not found", "path is not configured")
+                            for tok in (
+                                "404 not found",
+                                "server returned 404",
+                                "path is not configured",
+                            )
                         ):
                             pytest.skip(
                                 "MediaMTX (:8554) rejected C01..C04 RTSP paths; recreate "
@@ -376,8 +384,9 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                         detail_resp = await client.get(
                             f"/api/v1/tracks/global/{trk['global_id']}"
                         )
-                        if detail_resp.status_code != 200:
+                        if detail_resp.status_code == 404:
                             continue
+                        assert detail_resp.status_code == 200, detail_resp.text
                         detail = detail_resp.json()
                         for local_trk in detail.get("local_tracklets", []):
                             cam_id = local_trk["cam_id"]
@@ -448,8 +457,9 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
             try:
                 if worker_task is not None:
                     await _stop_task(worker_task)
-                with suppress(asyncio.CancelledError, Exception):
-                    await asyncio.wait_for(worker.stop(), timeout=5.0)
+                if worker is not None:
+                    with suppress(asyncio.CancelledError, Exception):
+                        await asyncio.wait_for(worker.stop(), timeout=5.0)
             finally:
                 try:
                     if stream_proc is not None:
@@ -457,13 +467,16 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                 finally:
                     try:
                         if server_task is not None:
-                            server.should_exit = True
+                            if server is not None:
+                                server.should_exit = True
                             await _stop_task(server_task)
                     finally:
-                        with suppress(OSError):
-                            sock.close()
-                        with suppress(Exception):
-                            gallery.close()
+                        if sock is not None:
+                            with suppress(OSError):
+                                sock.close()
+                        if gallery is not None:
+                            with suppress(Exception):
+                                gallery.close()
                         # Clean up NATS JetStream stream
                         with suppress(asyncio.CancelledError, Exception):
                             nc = await asyncio.wait_for(
