@@ -292,7 +292,7 @@ class QdrantVectorGallery(VectorGallery):
         collection_name: str = "mtmc_tracklets",
         embedding_dim: int = 512,
         timeout: float = 1.0,
-        ddl_timeout: float = 15.0,
+        ddl_timeout: float = 30.0,
         logger: StructuredLogger | None = None,
         client: Any | None = None,
         auto_connect: bool = False,

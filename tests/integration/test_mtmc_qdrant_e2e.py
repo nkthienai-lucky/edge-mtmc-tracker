@@ -371,7 +371,7 @@ def test_mtmc_nats_qdrant_e2e_association_search_and_latency() -> None:
 
                     cleanup_client = QdrantClient(
                         url="http://127.0.0.1:6333",
-                        timeout=15.0,
+                        timeout=30.0,
                         check_compatibility=False,
                     )
                     try:
