@@ -38,7 +38,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 
 | Nhánh | Bài toán đại diện | Dataset có Global GT (MTMC) | Dataset Single-Cam (SCT) | Ứng dụng Smart City mục tiêu |
 |---|---|---|---|---|
-| **Track A — Smart Traffic & ITS *(Primary v1)*** | Theo dõi phương tiện xuyên ngã tư, nội khu đô thị, bãi xe | **`Synthehicle`** *(khởi điểm không chồng lấn)*, **`CityFlow`** (`AI City Challenge`) | **`VisDrone-MOT`** (góc cao, vật thể nhỏ), `UA-DETRAC` | Đếm xe đa làn, phát hiện đỗ xe sai quy định, truy vết xe xuyên cổng–hầm |
+| **Track A — Smart Traffic & ITS *(Primary v1)*** | Theo dõi phương tiện xuyên ngã tư, nội khu đô thị, bãi xe | **`Synthehicle`** *(M3 đã benchmark `Town01-N-day` & `Town01-O-day`)*, **`CityFlow`** (`AI City Challenge`) | **`VisDrone-MOT`** (góc cao, vật thể nhỏ), `UA-DETRAC` | Đếm xe đa làn, phát hiện đỗ xe sai quy định, truy vết xe xuyên cổng–hầm |
 | **Track B — Building & Retail Security *(Optional v1)*** | Theo dõi người đi bộ xuyên sảnh, hành lang, TTTM | **`Wildtrack`** *(400 frame @ 2 FPS chồng lấn)*, **`MMPTrack`** *(NDA)*, `AI City People` | **`MOT17`**, `MOT20`, `DanceTrack` | Truy vết người lạc/đối tượng nghi vấn xuyên camera, phát hiện xâm nhập, lảng vảng, vật thể bỏ quên |
 
 *(Ghi chú phạm vi: Các bài toán chuyên biệt hóa giao thông VN như **LPR Temporal Voting**, fine-tuning xe máy/người lái và **VN Traffic Proxy Metrics** được tách sang **Project 2 `smart-traffic-vn`** để không chồng lấn với `edge-mtmc-tracker`.)*
@@ -72,7 +72,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 | Hạng mục | Chỉ số đo | Mục tiêu thiết kế (Target) | Ghi chú đo lường & Go/No-Go |
 |---|---|---|---|
 | **Single-Cam SCT** | `Δ IDF1` & `Δ IDSW` vs `ByteTrack` gốc | `IDF1` tăng `>= +2.0%` và `IDSW` giảm `>= 20%` trên `VisDrone-MOT` / `MOT17` | Đo bằng `TrackEval` cùng một bộ detections *(nếu `< +2.0%`, phân tích lỗi detector/tuning trước khi qua M3)* |
-| **Multi-Cam MTMC** | `MTMC IDF1` / `HOTA` | Cải thiện `>= +4.0% IDF1` khi bật `Quality Pooling + ST Graph + Re-ranking` so với Cosine Naive | Đo bằng MTMC evaluator (`py-motmetrics`/AI City) trên `Synthehicle` / `CityFlow` / `Wildtrack` |
+| **Multi-Cam MTMC** | `MTMC IDF1` / `HOTA` | Cải thiện `>= +4.0% IDF1` khi bật `Quality Pooling + ST Graph + Re-ranking` so với Cosine Naive | Đo bằng `eval/mtmc_metrics.py` (thuần NumPy/SciPy + `TrackEval` shim) trên `Synthehicle` *(đã đo `M-Base → E5` ở M3)* / `CityFlow` / `Wildtrack` |
 | **Lazy Re-ID Efficiency** | Tỷ lệ giảm suy luận Re-ID | Giảm `>= 80%` số crop phải chạy qua mạng Re-ID so với *Every-frame* | Đếm trực tiếp số forward pass |
 | **Edge Throughput** | FPS & Multi-stream VRAM (`RTX 5060 8 GiB`) | `>= 25 FPS/luồng` (khi chạy 4 luồng batched TRT `FP16`), Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`) | Đo `nvidia-smi` + telemetry worker |
 | **Network Bandwidth** | Băng thông truyền lên Central | `<= 10 KB/s` mỗi camera (tiết kiệm `~99%` so với RTSP 1080p) | Đo kích thước payload `NATS JetStream` / giây |

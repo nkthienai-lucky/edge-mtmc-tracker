@@ -125,9 +125,9 @@ Trước khi so sánh ngoại hình giữa tracklet $T_u$ (tại camera $c_u$, k
 
 ---
 
-## 4. Ma trận thực nghiệm Ablation Study (Kế hoạch kiểm chứng)
+## 4. Ma trận thực nghiệm Ablation Study (`B0 → E5`)
 
-Để chứng minh từng module đóng góp giá trị thực sự (không cộng gộp mù quáng), hệ thống sẽ chạy đúng lộ trình 6 cấu hình sau:
+Để chứng minh từng module đóng góp giá trị thực sự (không cộng gộp mù quáng), hệ thống áp dụng lộ trình **7 cấu hình** dưới đây (SCT `B0–E2+CMC` đã đo ở M1–M2 trên `VisDrone2019-MOT-val`; MTMC `M-Base → E5` đã đo ở M3 trên `Synthehicle`, số liệu trong `STATUS.md`):
 
 | ID | Cấu hình | Thay đổi so với bước trước | Kỳ vọng kiểm chứng |
 |---|---|---|---|

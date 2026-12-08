@@ -1444,3 +1444,44 @@ def test_store_resets_local_tracklet_status_active_after_concurrent_evict(monkey
         lt.cam_id: lt.status for lt in store.get_global_track_detail(gid).local_tracklets
     }
     assert by_cam_after_upd == {"C01": "active", "C02": "active"}
+
+
+def test_store_apply_keyframe_restores_active_track_after_concurrent_evict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-camera active track removed mid-apply_keyframe I/O stays active in active_tracks."""
+    now_holder = [1000]
+    topology = CameraTopology.from_dict(
+        {"cameras": {"C01": {}, "C02": {}}, "overlap_pairs": [["C01", "C02"]], "transition_edges": []}
+    )
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topology, use_cross_cam_st=False),
+        gallery=InMemoryVectorGallery(),
+    )
+    store = TrackStore(
+        track_ttl_ms=500,
+        clock_ms=lambda: now_holder[0],
+        associator=associator,
+    )
+    _, emb_b64 = _make_unit_emb(seed=52)
+    store.apply_update(_make_update(cam_id="C01", local_id=1, ts_ms=1000, foot_xy=[1.0, 2.0]))
+
+    orig_process = associator.process_keyframe
+    evict_counts: list[int] = []
+
+    def _process_with_evict(**kwargs):
+        gid_out = orig_process(**kwargs)
+        evict_counts.append(store.evict_expired())
+        return gid_out
+
+    monkeypatch.setattr(associator, "process_keyframe", _process_with_evict)
+    now_holder[0] = 1600
+    gid = store.apply_keyframe(
+        _make_keyframe(cam_id="C01", local_id=1, cls_name="car", ts_ms=1600, emb_b64=emb_b64)
+    )
+
+    assert evict_counts == [1]
+    assert ("C01", 1) in store.active_tracks
+    assert store.active_count == 1
+    assert [t.global_id for t in store.query_tracks(status="active")] == [gid]
+    assert store.get_global_track_detail(gid).status == "active"

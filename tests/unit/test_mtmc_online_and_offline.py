@@ -789,3 +789,85 @@ def test_mtmc_online_offline_lazy_import_has_no_qdrant_client() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_qdrant_gallery_releases_lock_during_blocking_rpc() -> None:
+    """QdrantVectorGallery._lock is not held across blocking upsert or reconcile DDL RPCs."""
+    import threading
+
+    upsert_entered = threading.Event()
+    upsert_release = threading.Event()
+    ddl_entered = threading.Event()
+    ddl_release = threading.Event()
+
+    class _BlockingClient:
+        def collection_exists(self, collection_name: str) -> bool:
+            return False
+
+        def create_collection(self, **kwargs: object) -> None:
+            ddl_entered.set()
+            assert ddl_release.wait(timeout=3.0)
+
+        def create_payload_index(self, **kwargs: object) -> None:
+            return None
+
+        def upsert(self, **kwargs: object) -> None:
+            upsert_entered.set()
+            assert upsert_release.wait(timeout=3.0)
+
+        def close(self) -> None:
+            return None
+
+    client = _BlockingClient()
+    gallery = QdrantVectorGallery(
+        collection_name="test_nonblocking_lock",
+        embedding_dim=4,
+        client=client,
+    )
+
+    # 1. Slow upsert does not block is_healthy() or size()
+    entry = _make_entry(
+        uid="C01:1#1",
+        global_id="G000001",
+        cam_id="C01",
+        local_id=1,
+        emb=_unit_vec(1, dim=4),
+    )
+    t_up = threading.Thread(target=gallery.upsert, args=(entry,))
+    t_up.start()
+    try:
+        assert upsert_entered.wait(timeout=2.0)
+        done = threading.Event()
+        holder: list[tuple[bool, int]] = []
+
+        def _probe() -> None:
+            holder.append((gallery.is_healthy, gallery.size()))
+            done.set()
+
+        t_probe = threading.Thread(target=_probe)
+        t_probe.start()
+        assert done.wait(timeout=0.3), "QdrantVectorGallery._lock blocked is_healthy/size during upsert"
+        assert holder == [(True, 1)]
+    finally:
+        upsert_release.set()
+        t_up.join(timeout=2.0)
+
+    # 2. Slow reconcile_from_shadow DDL does not block is_healthy() or size()
+    t_rec = threading.Thread(target=gallery.reconcile_from_shadow)
+    t_rec.start()
+    try:
+        assert ddl_entered.wait(timeout=2.0)
+        done2 = threading.Event()
+        holder2: list[tuple[bool, int]] = []
+
+        def _probe2() -> None:
+            holder2.append((gallery.is_healthy, gallery.size()))
+            done2.set()
+
+        t_probe2 = threading.Thread(target=_probe2)
+        t_probe2.start()
+        assert done2.wait(timeout=0.3), "QdrantVectorGallery._lock blocked is_healthy/size during reconcile"
+        assert holder2[0][1] == 1
+    finally:
+        ddl_release.set()
+        t_rec.join(timeout=2.0)

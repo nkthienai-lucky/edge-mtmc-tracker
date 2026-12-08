@@ -85,7 +85,7 @@ flowchart LR
 
 | Nhánh | Bài toán đại diện | Dataset Multi-Camera (Global GT) | Dataset Single-Camera bổ trợ | Re-ID Pretrained (No Leakage) |
 |---|---|---|---|---|
-| **Track A — Smart Traffic / ITS *(Primary v1)*** | Xe cộ xuyên ngã tư, nội khu đô thị, bãi xe | **`Synthehicle`** (64 cảnh, 17h — khởi điểm không chồng lấn), **`CityFlow`** (`AI City Challenge`) | `VisDrone-MOT` (10 lớp góc cao/vật thể nhỏ), `UA-DETRAC` | `VeRi-776`, `VehicleID` *(cấm `CityFlow-ReID` khi chấm `CityFlow`)* |
+| **Track A — Smart Traffic / ITS *(Primary v1)*** | Xe cộ xuyên ngã tư, nội khu đô thị, bãi xe | **`Synthehicle`** (64 cảnh, 17h — M3 đã benchmark `Town01-N-day` không chồng lấn & `Town01-O-day` chồng lấn), **`CityFlow`** (`AI City Challenge`) | `VisDrone-MOT` (10 lớp góc cao/vật thể nhỏ), `UA-DETRAC` | `VeRi-776`, `VehicleID` *(cấm `CityFlow-ReID` khi chấm `CityFlow`)* |
 | **Track B — Building / Retail Security *(Optional v1)*** | Người đi bộ xuyên sảnh, TTTM, khu đô thị | **`Wildtrack`** (7 cam, 400 frame @ 2 FPS chồng lấn 100%), **`MMPTrack`** (23 cam trong nhà, NDA) | `MOT17`, `MOT20`, `DanceTrack` | `Market-1501`, `MSMT17` |
 
 *(Ghi chú: Không sử dụng `DukeMTMC` do đã bị thu hồi; `VisDrone`/`CityFlow`/`Wildtrack`/`MMPTrack` chỉ dùng để benchmark/eval theo điều khoản Non-Commercial. Các bài toán `LPR Temporal Voting` và `VN Traffic Proxy Metrics` được tách sang **Project 2 `smart-traffic-vn`**.)*

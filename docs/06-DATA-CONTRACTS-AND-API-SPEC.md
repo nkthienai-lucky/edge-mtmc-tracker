@@ -35,13 +35,6 @@ Phát theo nhịp `5–10 Hz` (gom theo micro-batch `100–200 ms` để giảm 
 }
 ```
 
----
-
-## 4. Hợp đồng mở rộng `v2` (`Post-M5` Optional)
-
-- **On-Demand Edge Crop Fetch (cho Tier-2 `gemini-decision-1`):** Để bảo toàn nguyên tắc *Zero Raw Video Upstream* ở luồng `15–30 FPS`, Edge giữ vòng đệm crop JPEG trong RAM (`TTL = 30s`) và chỉ phục vụ qua `GET /edge/crops/{cam_id}/{local_id}/{frame_id}` khi Central yêu cầu xác minh cảnh báo hoặc gỡ ca MTMC mấp mé.
-- **Asynchronous Retroactive Merge (`global_id.merged`):** Khi Tier-2 MTMC Tie-Breaker xác nhận 2 Global ID là cùng 1 đối tượng sau `100–500 ms`, Central không chặn đường nóng `<= 50 ms` mà phát sự kiện `global_id.merged` (`{source_global_id, target_global_id, confidence}`) để UI/DB hợp nhất bất đồng bộ.
-
 ### 1.2. Subject `mtmc.keyframes` (Chỉ gửi khi Lazy Quality Gate PASS)
 
 ```json
@@ -147,11 +140,11 @@ Mặc định chạy tại `http://localhost:8000`.
 
 | Method & Path | Mục đích | Tham số / Payload chính | Response chính |
 |---|---|---|---|
-| `GET /health` | Kiểm tra trạng thái sống & kết nối `NATS`/`Qdrant` | — | `{"status": "ok", "active_global_tracks": 14, "gallery_size": 128}` |
+| `GET /health` | Kiểm tra trạng thái sống & kết nối `NATS`/`Qdrant` | — | `{"schema_version": "1.0", "status": "ok", "nats_connected": true, "active_global_tracks": 14, "gallery_size": 128}` |
 | `GET /metrics` | Export metrics chuẩn Prometheus | — | Plaintext Prometheus exposition format |
 | `GET /api/v1/tracks/global` | Truy vấn danh sách Global ID đang hoạt động hoặc lịch sử | `?status=active&cls=person&since_ms=...` | Danh sách `global_id`, `cam_history`, `world_path`, `last_seen_ms` |
 | `GET /api/v1/tracks/global/{global_id}` | Chi tiết hành trình xuyên camera của 1 Global ID | `global_id` | Chuỗi `local_tracklets` theo thời gian + tọa độ 2D trên bản đồ |
-| `POST /api/v1/search/reid` | Tìm kiếm đối tượng xuyên camera bằng ảnh crop hoặc vector | Upload ảnh hoặc vector `emb_b64` + `top_k` + `time_range` | Top-`k` `global_id` khớp nhất kèm cosine score & camera xuất hiện |
+| `POST /api/v1/search/reid` | Tìm kiếm đối tượng xuyên camera bằng vector L2 float16 | JSON `{"emb_b64", "emb_dim": 512, "top_k", "since_ms", "until_ms", "cam_ids", "cls_name"}` | Top-`k` `global_id` khớp nhất kèm cosine `score` & camera xuất hiện |
 | `GET /api/v1/cameras/topology` | Lấy cấu hình camera, ROI và đồ thị chuyển tiếp không-thời gian | — | JSON danh sách camera, ma trận H và các cạnh `[t_min, t_max]` |
 | `PUT /api/v1/cameras/{cam_id}/rois` | Cập nhật vùng ROI (vùng cấm đỗ, vùng xâm nhập, exit zone) | JSON danh sách polygon | `200 OK` đồng bộ tới Rule Engine / Edge |
 | `GET /api/v1/alerts` | Lấy danh sách sự kiện cảnh báo Smart City | `?rule_type=ILLEGAL_PARKING&state=CONFIRMED` | Danh sách cảnh báo có kèm `global_id`, bằng chứng & thời gian |

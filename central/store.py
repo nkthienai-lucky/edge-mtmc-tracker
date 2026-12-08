@@ -436,6 +436,20 @@ class TrackStore:
             rec = self.active_tracks.get(key)
             cls_id = rec.cls_id if rec is not None else None
             prev_gid = self.local_to_global.get(key)
+            pre_rec_snapshot = (
+                (
+                    rec.cls_id,
+                    rec.cls_name,
+                    list(rec.cam_history),
+                    deque(rec.trail, maxlen=MAX_TRAIL_POINTS),
+                    rec.coord_space,
+                    rec.last_seen_ms,
+                    rec.received_ms,
+                    deque(rec.timed_trail, maxlen=MAX_TRAIL_POINTS),
+                )
+                if rec is not None
+                else None
+            )
 
         uid: str | None = None
         if self._associator is not None:
@@ -473,7 +487,41 @@ class TrackStore:
                 self._active_instance_uid[key] = uid
 
             rec = self.active_tracks.get(key)
-            if rec is not None:
+            if rec is None and pre_rec_snapshot is not None:
+                (
+                    snap_cls_id,
+                    snap_cls_name,
+                    snap_cam_history,
+                    snap_trail,
+                    snap_coord_space,
+                    snap_last_seen_ms,
+                    snap_received_ms,
+                    snap_timed_trail,
+                ) = pre_rec_snapshot
+                rec = CentralTrackRecord(
+                    global_id=assigned_gid,
+                    cam_id=ev.cam_id,
+                    local_id=ev.local_id,
+                    cls_id=snap_cls_id,
+                    cls_name=ev.cls_name or snap_cls_name,
+                    status="active",
+                    cam_history=snap_cam_history,
+                    trail=snap_trail,
+                    coord_space=snap_coord_space,
+                    last_seen_ms=max(snap_last_seen_ms, ev.ts_ms),
+                    received_ms=max(snap_received_ms, now_ms),
+                    timed_trail=snap_timed_trail,
+                )
+                if world_xy_tuple is not None:
+                    wpt = [world_xy_tuple[0], world_xy_tuple[1]]
+                    if rec.coord_space != "world":
+                        rec.coord_space = "world"
+                        rec.trail.clear()
+                        rec.timed_trail.clear()
+                    rec.trail.append(wpt)
+                    rec.timed_trail.append((ev.ts_ms, list(wpt)))
+                self.active_tracks[key] = rec
+            elif rec is not None:
                 rec.global_id = assigned_gid
                 rec.received_ms = max(rec.received_ms, now_ms)
                 rec.last_seen_ms = max(rec.last_seen_ms, ev.ts_ms)
