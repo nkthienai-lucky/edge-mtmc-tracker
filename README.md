@@ -2,7 +2,7 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M1 — Env, Baseline B0 & 2-Cam Walking Skeleton Complete (M2–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` trên `VisDrone2019-MOT-val`, và luồng 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → FastAPI`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md)).
+> **Trạng thái:** `M2 — Improved SCT Engine (E1–E2+CMC & MOD Gate) Complete (M3–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` + Ablation `E1–E2+CMC` & Go/No-Go Diagnostic trên `VisDrone2019-MOT-val` với `IDSW -74.8%` (`238 → 60`), và luồng 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → FastAPI`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
 
