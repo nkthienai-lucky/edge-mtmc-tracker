@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
-from tracking.types import CANONICAL_ID_TO_NAME
+import numpy as np
+
+from tracking.types import CANONICAL_ID_TO_NAME, Detection
 
 CLASS_MAP_VERSION = "visdrone-coco-6cls-v1"
 
@@ -36,13 +38,49 @@ VISDRONE_IGNORED_REGION_CAT = 0
 VISDRONE_DISTRACTOR_CATS: frozenset[int] = frozenset({7, 8, 11})
 SYNTHETIC_DISTRACTOR_ID_OFFSET = 10_000_000
 
+VEHICLE_CANONICAL_CLS_IDS: frozenset[int] = frozenset({2, 3, 4, 5})
+
+SYNTHEHICLE_TO_CANONICAL: dict[int, int] = {
+    1: 2,  # car
+    2: 2,  # car / van
+    3: 2,  # car
+    4: 5,  # motorcycle
+    6: 3,  # truck
+    7: 3,  # truck
+    8: 4,  # bus
+}
+
 assert set(COCO_TO_CANONICAL.values()) == set(CANONICAL_ID_TO_NAME)
 assert set(VISDRONE_TO_CANONICAL.values()) == set(CANONICAL_ID_TO_NAME)
+assert set(SYNTHEHICLE_TO_CANONICAL.values()) == set(VEHICLE_CANONICAL_CLS_IDS)
 
 
 def coco_to_canonical(coco_id: int) -> int | None:
     """Map a COCO category ID to canonical class ID (0..5), or ``None`` if out of scope."""
     return COCO_TO_CANONICAL.get(int(coco_id))
+
+
+def filter_detections_by_class(
+    detections: Sequence[Detection],
+    allowed_cls_ids: frozenset[int] = VEHICLE_CANONICAL_CLS_IDS,
+) -> list[Detection]:
+    """Filter each Detection to retain only boxes whose cls_id belongs to allowed_cls_ids."""
+    allowed = np.array(sorted(allowed_cls_ids), dtype=np.int64)
+    filtered: list[Detection] = []
+    for det in detections:
+        cls_arr = np.asarray(det.cls_id)
+        if cls_arr.size == 0 or allowed.size == 0:
+            mask = np.zeros((cls_arr.shape[0],), dtype=bool)
+        else:
+            mask = np.isin(cls_arr.astype(np.int64, copy=False), allowed)
+        filtered.append(
+            Detection(
+                xyxy=np.asarray(det.xyxy)[mask],
+                conf=np.asarray(det.conf)[mask],
+                cls_id=cls_arr[mask],
+            )
+        )
+    return filtered
 
 
 def _parse_visdrone_gt_row(raw_line: str, row_idx: int) -> tuple[int, int, str, float, int]:

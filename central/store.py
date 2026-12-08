@@ -1,4 +1,4 @@
-"""In-memory sliding-window track store with closed-track tombstones and TTL eviction."""
+"""In-memory sliding-window track store with MTMC aggregation, tombstones, and TTL eviction."""
 
 from __future__ import annotations
 
@@ -6,29 +6,52 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from common.errors import AppError, ErrorCode
 from common.schemas import (
     CoordSpace,
     EdgeHeartbeatEvent,
+    GlobalTrackDetailResponse,
     GlobalTrackItem,
     LiveMapSnapshot,
     LiveMapTrackItem,
+    LocalTrackletSummary,
+    ReIDSearchHit,
+    ReIDSearchRequest,
+    ReIDSearchResponse,
+    TopologyCameraItem,
+    TopologyEdgeItem,
+    TopologyResponse,
     TrackletClosedEvent,
+    TrackletKeyframeEvent,
     TrackletUpdateEvent,
 )
 
+if TYPE_CHECKING:
+    from tracking.mtmc.online_associator import OnlineMTMCAssociator
+    from tracking.mtmc.topology import CameraTopology
+
 MAX_TRAIL_POINTS = 30
+_MAX_DETAIL_POINTS = 200
 
 
 def _default_clock_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def _dedup_consecutive(items: list[str]) -> list[str]:
+    result: list[str] = []
+    for item in items:
+        if not result or result[-1] != item:
+            result.append(item)
+    return result
+
+
 @dataclass(slots=True)
 class CentralTrackRecord:
-    """In-memory state for a single active global track in M1."""
+    """In-memory state for an active per-camera tracklet in TrackStore."""
 
     global_id: str
     cam_id: str
@@ -41,20 +64,80 @@ class CentralTrackRecord:
     coord_space: CoordSpace
     last_seen_ms: int
     received_ms: int
+    timed_trail: deque[tuple[int, list[float]]] = field(
+        default_factory=lambda: deque(maxlen=MAX_TRAIL_POINTS)
+    )
+
+
+@dataclass(slots=True)
+class LocalTrackletRecord:
+    """Detailed per-camera tracklet segment tracked for GlobalTrackDetailResponse."""
+
+    tracklet_instance_uid: str
+    cam_id: str
+    local_id: int
+    global_id: str
+    cls_id: int | None
+    cls_name: str
+    start_ts_ms: int
+    end_ts_ms: int
+    received_ms: int
+    keyframe_count: int = 0
+    best_quality_score: float = 0.0
+    status: str = "active"
+    coord_space: CoordSpace = "pixel"
+    timed_points: list[tuple[int, list[float]]] = field(default_factory=list)
+
+    def append_point(self, ts_ms: int, point: list[float], *, avoid_dup_ts: bool = False) -> None:
+        """Append a timestamped 2D point, capping memory at _MAX_DETAIL_POINTS."""
+        if avoid_dup_ts and any(existing_ts == ts_ms for existing_ts, _ in self.timed_points):
+            return
+        self.timed_points.append((ts_ms, [float(point[0]), float(point[1])]))
+        if len(self.timed_points) > _MAX_DETAIL_POINTS:
+            del self.timed_points[: len(self.timed_points) - _MAX_DETAIL_POINTS]
+
+
+@dataclass(slots=True)
+class GlobalTrackRecord:
+    """Global track history record aggregating one or more LocalTrackletRecords."""
+
+    global_id: str
+    cls_name: str
+    status: str
+    first_seen_ms: int
+    last_seen_ms: int
+    received_ms: int
+    local_uids: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _AggregatedView:
+    global_id: str
+    cls_name: str
+    cam_id: str
+    status: str
+    cam_history: list[str]
+    world_path: list[list[float]]
+    coord_space: CoordSpace
+    last_seen_ms: int
 
 
 class TrackStore:
-    """Thread-safe RAM sliding-window store with tombstone protection against late updates."""
+    """Thread-safe RAM sliding-window store with MTMC aggregation and lock-free gallery I/O."""
 
     def __init__(
         self,
         track_ttl_ms: int = 60_000,
         clock_ms: Callable[[], int] | None = None,
+        associator: OnlineMTMCAssociator | None = None,
+        topology: CameraTopology | None = None,
     ) -> None:
         if track_ttl_ms < 0:
             raise ValueError(f"track_ttl_ms must be >= 0, got {track_ttl_ms}")
         self._track_ttl_ms = track_ttl_ms
         self._clock_ms = clock_ms if clock_ms is not None else _default_clock_ms
+        self._associator = associator
+        self._topology = topology
         self._lock = threading.RLock()
 
         self.active_tracks: dict[tuple[str, int], CentralTrackRecord] = {}
@@ -63,14 +146,146 @@ class TrackStore:
         self.last_heartbeat_by_edge: dict[str, EdgeHeartbeatEvent] = {}
         self.last_heartbeat_skew_ms: dict[str, int] = {}
 
+        self.local_to_global: dict[tuple[str, int], str] = {}
+        self._active_instance_uid: dict[tuple[str, int], str] = {}
+        self._instance_gen: dict[tuple[str, int], int] = {}
+        self._local_tracklets: dict[str, LocalTrackletRecord] = {}
+        self._global_tracks: dict[str, GlobalTrackRecord] = {}
+        self._last_closed_global_id: dict[tuple[str, int], str] = {}
+
     @property
     def active_count(self) -> int:
-        """Return the number of currently active global tracks."""
+        """Return the number of currently active global tracks (aggregated by global_id)."""
         with self._lock:
-            return len(self.active_tracks)
+            return len({rec.global_id for rec in self.active_tracks.values()})
+
+    @property
+    def gallery_size(self) -> int:
+        """Return active vector gallery size without holding TrackStore._lock."""
+        if self._associator is None:
+            return 0
+        return self._associator.gallery_size
+
+    @property
+    def gallery_healthy(self) -> bool:
+        """Return True when MTMC is disabled or the vector gallery is healthy."""
+        if self._associator is None:
+            return True
+        return self._associator.gallery_healthy
+
+    def gallery_status(self) -> tuple[int, bool]:
+        """Return ``(gallery_size, gallery_healthy)`` without holding TrackStore._lock."""
+        if self._associator is None:
+            return (0, True)
+        return (self._associator.gallery_size, self._associator.gallery_healthy)
+
+    def reconcile_gallery(self) -> bool:
+        """Reconcile the backing vector gallery from shadow RAM if unhealthy."""
+        if self._associator is None:
+            return True
+        return self._associator.reconcile_gallery()
+
+    def _next_uid_unlocked(self, key: tuple[str, int]) -> str:
+        gen = self._instance_gen.get(key, 0) + 1
+        self._instance_gen[key] = gen
+        uid = f"{key[0]}:{key[1]}#{gen}"
+        self._active_instance_uid[key] = uid
+        return uid
+
+    def _resolve_point_and_space(
+        self,
+        cam_id: str,
+        coord_space: CoordSpace,
+        foot_xy: list[float],
+        world_xy: list[float] | None,
+    ) -> tuple[list[float] | None, CoordSpace, tuple[float, float] | None]:
+        """Resolve 2D point and coordinate space without mixing pixel coords into world trails."""
+        if world_xy is not None:
+            wx, wy = float(world_xy[0]), float(world_xy[1])
+            return [wx, wy], "world", (wx, wy)
+        if coord_space == "world":
+            # Edge attempted projection and point was OOB: never mix pixel foot_xy into world trail.
+            return None, "world", None
+        if self._topology is not None and self._topology.has_homography(cam_id):
+            projected = self._topology.project_foot_to_world(
+                cam_id, (float(foot_xy[0]), float(foot_xy[1]))
+            )
+            if projected is None:
+                return None, "world", None
+            wx, wy = float(projected[0]), float(projected[1])
+            return [wx, wy], "world", (wx, wy)
+        return [float(foot_xy[0]), float(foot_xy[1])], "pixel", None
+
+    def _sorted_local_tracklets_unlocked(
+        self, grec: GlobalTrackRecord
+    ) -> list[LocalTrackletRecord]:
+        return sorted(
+            (
+                self._local_tracklets[uid]
+                for uid in grec.local_uids
+                if uid in self._local_tracklets
+            ),
+            key=lambda r: (r.start_ts_ms, r.end_ts_ms, r.cam_id, r.local_id),
+        )
+
+    def _refresh_global_record_unlocked(self, grec: GlobalTrackRecord) -> None:
+        lrecs = self._sorted_local_tracklets_unlocked(grec)
+        if not lrecs:
+            return
+        grec.first_seen_ms = min(r.start_ts_ms for r in lrecs)
+        grec.last_seen_ms = max(r.end_ts_ms for r in lrecs)
+        grec.received_ms = max(r.received_ms for r in lrecs)
+        latest = max(lrecs, key=lambda r: (r.end_ts_ms, r.received_ms, r.cam_id, r.local_id))
+        grec.cls_name = latest.cls_name
+        grec.status = "active" if any(r.status == "active" for r in lrecs) else "closed"
+
+    def _attach_local_to_global_unlocked(
+        self, local_rec: LocalTrackletRecord, target_gid: str
+    ) -> None:
+        old_gid = local_rec.global_id
+        if old_gid != target_gid:
+            old_grec = self._global_tracks.get(old_gid)
+            if old_grec is not None:
+                if local_rec.tracklet_instance_uid in old_grec.local_uids:
+                    old_grec.local_uids.remove(local_rec.tracklet_instance_uid)
+                if not old_grec.local_uids:
+                    del self._global_tracks[old_gid]
+                else:
+                    self._refresh_global_record_unlocked(old_grec)
+            local_rec.global_id = target_gid
+
+        grec = self._global_tracks.get(target_gid)
+        if grec is None:
+            self._global_tracks[target_gid] = GlobalTrackRecord(
+                global_id=target_gid,
+                cls_name=local_rec.cls_name,
+                status=local_rec.status,
+                first_seen_ms=local_rec.start_ts_ms,
+                last_seen_ms=local_rec.end_ts_ms,
+                received_ms=local_rec.received_ms,
+                local_uids=[local_rec.tracklet_instance_uid],
+            )
+        else:
+            if local_rec.tracklet_instance_uid not in grec.local_uids:
+                grec.local_uids.append(local_rec.tracklet_instance_uid)
+            self._refresh_global_record_unlocked(grec)
 
     def apply_update(self, ev: TrackletUpdateEvent) -> None:
         """Insert or update active tracklets, dropping updates blocked by closed tombstones."""
+        if not ev.objects:
+            return
+
+        pending_updates: list[
+            tuple[
+                tuple[str, int],
+                object,
+                list[float] | None,
+                CoordSpace,
+                tuple[float, float] | None,
+                int,
+            ]
+        ] = []
+
         with self._lock:
             now_ms = self._clock_ms()
             for obj in ev.objects:
@@ -82,46 +297,277 @@ class TrackStore:
                     del self.closed_tombstones[key]
                     self._tombstone_recorded_ms.pop(key, None)
 
-                if obj.world_xy is not None:
-                    point = [float(obj.world_xy[0]), float(obj.world_xy[1])]
-                    coord_space: CoordSpace = "world"
+                rec = self.active_tracks.get(key)
+                if rec is not None and ev.ts_ms < rec.last_seen_ms:
+                    continue
+
+                point, coord_space, world_xy_tuple = self._resolve_point_and_space(
+                    ev.cam_id, ev.coord_space, obj.foot_xy, obj.world_xy
+                )
+                pending_updates.append((key, obj, point, coord_space, world_xy_tuple, now_ms))
+
+        if not pending_updates:
+            return
+
+        assoc_snapshots: dict[tuple[str, int], tuple[str | None, str | None]] = {}
+        if self._associator is not None:
+            for key, obj, _, _, world_xy_tuple, now_ms in pending_updates:
+                self._associator.observe_tracklet_state(
+                    ev.cam_id,
+                    obj.local_id,  # type: ignore[attr-defined]
+                    obj.cls_id,  # type: ignore[attr-defined]
+                    obj.cls_name,  # type: ignore[attr-defined]
+                    ev.ts_ms,
+                    world_xy_tuple,
+                    obj.is_occluded,  # type: ignore[attr-defined]
+                    received_ms=now_ms,
+                )
+                summary = self._associator.snapshot_tracklet_summary(ev.cam_id, obj.local_id)  # type: ignore[attr-defined]
+                if summary is not None:
+                    assoc_snapshots[key] = (summary.tracklet_instance_uid, summary.global_id)
+
+        with self._lock:
+            for key, obj, point, coord_space, _, now_ms in pending_updates:
+                tombstone_end = self.closed_tombstones.get(key)
+                if tombstone_end is not None and ev.ts_ms <= tombstone_end:
+                    continue
+
+                assoc_uid, assoc_gid = assoc_snapshots.get(key, (None, None))
+                gid = (
+                    self.local_to_global.get(key)
+                    or assoc_gid
+                    or f"{ev.cam_id}:{obj.local_id}"  # type: ignore[attr-defined]
+                )
+                self.local_to_global[key] = gid
+
+                uid = self._active_instance_uid.get(key) or assoc_uid
+                if uid is None:
+                    uid = self._next_uid_unlocked(key)
                 else:
-                    point = [float(obj.foot_xy[0]), float(obj.foot_xy[1])]
-                    coord_space = "pixel"
+                    self._active_instance_uid[key] = uid
 
                 rec = self.active_tracks.get(key)
                 if rec is None:
                     trail: deque[list[float]] = deque(maxlen=MAX_TRAIL_POINTS)
-                    trail.append(point)
+                    timed_trail: deque[tuple[int, list[float]]] = deque(maxlen=MAX_TRAIL_POINTS)
+                    if point is not None:
+                        trail.append(point)
+                        timed_trail.append((ev.ts_ms, point))
                     self.active_tracks[key] = CentralTrackRecord(
-                        global_id=f"{ev.cam_id}:{obj.local_id}",
+                        global_id=gid,
                         cam_id=ev.cam_id,
-                        local_id=obj.local_id,
-                        cls_id=obj.cls_id,
-                        cls_name=obj.cls_name,
+                        local_id=obj.local_id,  # type: ignore[attr-defined]
+                        cls_id=obj.cls_id,  # type: ignore[attr-defined]
+                        cls_name=obj.cls_name,  # type: ignore[attr-defined]
                         status="active",
                         cam_history=[ev.cam_id],
                         trail=trail,
                         coord_space=coord_space,
                         last_seen_ms=ev.ts_ms,
                         received_ms=now_ms,
+                        timed_trail=timed_trail,
                     )
-                    continue
+                else:
+                    if ev.ts_ms < rec.last_seen_ms:
+                        continue
+                    rec.global_id = gid
+                    rec.cls_id = obj.cls_id  # type: ignore[attr-defined]
+                    rec.cls_name = obj.cls_name  # type: ignore[attr-defined]
+                    rec.coord_space = coord_space
+                    rec.last_seen_ms = ev.ts_ms
+                    rec.received_ms = now_ms
+                    if not rec.cam_history or rec.cam_history[-1] != ev.cam_id:
+                        rec.cam_history.append(ev.cam_id)
+                    if point is not None:
+                        rec.trail.append(point)
+                        rec.timed_trail.append((ev.ts_ms, point))
 
-                if ev.ts_ms < rec.last_seen_ms:
-                    continue
+                local_rec = self._local_tracklets.get(uid)
+                if local_rec is None:
+                    local_rec = LocalTrackletRecord(
+                        tracklet_instance_uid=uid,
+                        cam_id=ev.cam_id,
+                        local_id=obj.local_id,  # type: ignore[attr-defined]
+                        global_id=gid,
+                        cls_id=obj.cls_id,  # type: ignore[attr-defined]
+                        cls_name=obj.cls_name,  # type: ignore[attr-defined]
+                        start_ts_ms=ev.ts_ms,
+                        end_ts_ms=ev.ts_ms,
+                        received_ms=now_ms,
+                        status="active",
+                        coord_space=coord_space,
+                    )
+                    self._local_tracklets[uid] = local_rec
+                else:
+                    local_rec.cls_id = obj.cls_id  # type: ignore[attr-defined]
+                    local_rec.cls_name = obj.cls_name  # type: ignore[attr-defined]
+                    local_rec.start_ts_ms = min(local_rec.start_ts_ms, ev.ts_ms)
+                    local_rec.end_ts_ms = max(local_rec.end_ts_ms, ev.ts_ms)
+                    local_rec.received_ms = max(local_rec.received_ms, now_ms)
+                    local_rec.status = "active"
+                    local_rec.coord_space = coord_space
+                if point is not None:
+                    local_rec.append_point(ev.ts_ms, point, avoid_dup_ts=True)
 
-                rec.cls_id = obj.cls_id
-                rec.cls_name = obj.cls_name
-                rec.coord_space = coord_space
-                rec.last_seen_ms = ev.ts_ms
-                rec.received_ms = now_ms
-                if not rec.cam_history or rec.cam_history[-1] != ev.cam_id:
-                    rec.cam_history.append(ev.cam_id)
-                rec.trail.append(point)
+                self._attach_local_to_global_unlocked(local_rec, gid)
+
+    def apply_keyframe(
+        self,
+        ev: TrackletKeyframeEvent,
+        *,
+        recv_ts_ms: int | None = None,
+    ) -> str:
+        """Associate/update a quality-gated keyframe without holding TrackStore._lock across I/O."""
+        emb = ev.get_embedding()
+        key = (ev.cam_id, ev.local_id)
+        world_xy_tuple = (
+            (float(ev.world_xy[0]), float(ev.world_xy[1])) if ev.world_xy is not None else None
+        )
+
+        with self._lock:
+            now_ms = recv_ts_ms if recv_ts_ms is not None else self._clock_ms()
+            tombstone_end = self.closed_tombstones.get(key)
+            if tombstone_end is not None:
+                if ev.ts_ms <= tombstone_end:
+                    return self._last_closed_global_id.get(key, f"{ev.cam_id}:{ev.local_id}")
+                del self.closed_tombstones[key]
+                self._tombstone_recorded_ms.pop(key, None)
+
+            rec = self.active_tracks.get(key)
+            cls_id = rec.cls_id if rec is not None else None
+            prev_gid = self.local_to_global.get(key)
+            pre_rec_snapshot = (
+                (
+                    rec.cls_id,
+                    rec.cls_name,
+                    list(rec.cam_history),
+                    deque(rec.trail, maxlen=MAX_TRAIL_POINTS),
+                    rec.coord_space,
+                    rec.last_seen_ms,
+                    rec.received_ms,
+                    deque(rec.timed_trail, maxlen=MAX_TRAIL_POINTS),
+                )
+                if rec is not None
+                else None
+            )
+
+        uid: str | None = None
+        if self._associator is not None:
+            prior_summary = self._associator.snapshot_tracklet_summary(ev.cam_id, ev.local_id)
+            is_occ = (
+                bool(prior_summary.is_occluded) if prior_summary is not None else False
+            ) or (ev.occlusion_iou > 0.3)
+            assigned_gid = self._associator.process_keyframe(
+                cam_id=ev.cam_id,
+                local_id=ev.local_id,
+                cls_name=ev.cls_name,
+                ts_ms=ev.ts_ms,
+                embedding=emb,
+                quality_score=ev.quality_score,
+                is_occluded=is_occ,
+                world_xy=world_xy_tuple,
+                cls_id=cls_id,
+                received_ms=now_ms,
+            )
+            summary = self._associator.snapshot_tracklet_summary(ev.cam_id, ev.local_id)
+            if summary is not None:
+                uid = summary.tracklet_instance_uid
+        else:
+            assigned_gid = prev_gid or f"{ev.cam_id}:{ev.local_id}"
+
+        with self._lock:
+            tombstone_end = self.closed_tombstones.get(key)
+            if tombstone_end is not None and ev.ts_ms <= tombstone_end:
+                return self._last_closed_global_id.get(key, assigned_gid)
+
+            self.local_to_global[key] = assigned_gid
+            if uid is None:
+                uid = self._active_instance_uid.get(key) or self._next_uid_unlocked(key)
+            else:
+                self._active_instance_uid[key] = uid
+
+            rec = self.active_tracks.get(key)
+            if rec is None and pre_rec_snapshot is not None:
+                (
+                    snap_cls_id,
+                    snap_cls_name,
+                    snap_cam_history,
+                    snap_trail,
+                    snap_coord_space,
+                    snap_last_seen_ms,
+                    snap_received_ms,
+                    snap_timed_trail,
+                ) = pre_rec_snapshot
+                rec = CentralTrackRecord(
+                    global_id=assigned_gid,
+                    cam_id=ev.cam_id,
+                    local_id=ev.local_id,
+                    cls_id=snap_cls_id,
+                    cls_name=ev.cls_name or snap_cls_name,
+                    status="active",
+                    cam_history=snap_cam_history,
+                    trail=snap_trail,
+                    coord_space=snap_coord_space,
+                    last_seen_ms=max(snap_last_seen_ms, ev.ts_ms),
+                    received_ms=max(snap_received_ms, now_ms),
+                    timed_trail=snap_timed_trail,
+                )
+                if world_xy_tuple is not None:
+                    wpt = [world_xy_tuple[0], world_xy_tuple[1]]
+                    if rec.coord_space != "world":
+                        rec.coord_space = "world"
+                        rec.trail.clear()
+                        rec.timed_trail.clear()
+                    rec.trail.append(wpt)
+                    rec.timed_trail.append((ev.ts_ms, list(wpt)))
+                self.active_tracks[key] = rec
+            elif rec is not None:
+                rec.global_id = assigned_gid
+                rec.received_ms = max(rec.received_ms, now_ms)
+                rec.last_seen_ms = max(rec.last_seen_ms, ev.ts_ms)
+                if ev.cls_name:
+                    rec.cls_name = ev.cls_name
+
+            local_rec = self._local_tracklets.get(uid)
+            if local_rec is None:
+                local_rec = LocalTrackletRecord(
+                    tracklet_instance_uid=uid,
+                    cam_id=ev.cam_id,
+                    local_id=ev.local_id,
+                    global_id=assigned_gid,
+                    cls_id=cls_id,
+                    cls_name=ev.cls_name,
+                    start_ts_ms=ev.ts_ms,
+                    end_ts_ms=ev.ts_ms,
+                    received_ms=now_ms,
+                    keyframe_count=1,
+                    best_quality_score=float(ev.quality_score),
+                    status="active",
+                    coord_space="world" if world_xy_tuple is not None else "pixel",
+                )
+                self._local_tracklets[uid] = local_rec
+            else:
+                local_rec.keyframe_count += 1
+                local_rec.best_quality_score = max(
+                    local_rec.best_quality_score, float(ev.quality_score)
+                )
+                local_rec.start_ts_ms = min(local_rec.start_ts_ms, ev.ts_ms)
+                local_rec.end_ts_ms = max(local_rec.end_ts_ms, ev.ts_ms)
+                local_rec.received_ms = max(local_rec.received_ms, now_ms)
+                local_rec.status = "active"
+                if world_xy_tuple is not None and local_rec.coord_space != "world":
+                    local_rec.coord_space = "world"
+
+            if world_xy_tuple is not None:
+                local_rec.append_point(
+                    ev.ts_ms, [world_xy_tuple[0], world_xy_tuple[1]], avoid_dup_ts=True
+                )
+
+            self._attach_local_to_global_unlocked(local_rec, assigned_gid)
+            return assigned_gid
 
     def apply_closed(self, ev: TrackletClosedEvent) -> None:
-        """Remove an active tracklet and record a tombstone blocking late updates."""
+        """Close active tracklet, record tombstone, and notify associator outside TrackStore._lock."""
         with self._lock:
             key = (ev.cam_id, ev.local_id)
             rec = self.active_tracks.get(key)
@@ -129,11 +575,31 @@ class TrackStore:
                 if rec.last_seen_ms > ev.end_ts_ms:
                     return
                 del self.active_tracks[key]
+
+            now_ms = self._clock_ms()
             prev_end = self.closed_tombstones.get(key)
             self.closed_tombstones[key] = (
                 ev.end_ts_ms if prev_end is None else max(prev_end, ev.end_ts_ms)
             )
-            self._tombstone_recorded_ms[key] = self._clock_ms()
+            self._tombstone_recorded_ms[key] = now_ms
+
+            gid = self.local_to_global.pop(key, None)
+            if gid is not None:
+                self._last_closed_global_id[key] = gid
+            uid = self._active_instance_uid.pop(key, None)
+            if uid is not None:
+                local_rec = self._local_tracklets.get(uid)
+                if local_rec is not None:
+                    local_rec.status = "closed"
+                    local_rec.start_ts_ms = min(local_rec.start_ts_ms, ev.start_ts_ms)
+                    local_rec.end_ts_ms = max(local_rec.end_ts_ms, ev.end_ts_ms)
+                    local_rec.received_ms = now_ms
+                    grec = self._global_tracks.get(local_rec.global_id)
+                    if grec is not None:
+                        self._refresh_global_record_unlocked(grec)
+
+        if self._associator is not None:
+            self._associator.mark_closed(ev.cam_id, ev.local_id, end_ts_ms=ev.end_ts_ms)
 
     def record_heartbeat(
         self,
@@ -149,7 +615,7 @@ class TrackStore:
             return skew_ms
 
     def evict_expired(self) -> int:
-        """Evict active tracks and closed tombstones that exceeded track_ttl_ms."""
+        """Evict expired active tracks, tombstones, closed global records, and associator entries."""
         with self._lock:
             now_ms = self._clock_ms()
             expired_tracks = [
@@ -159,6 +625,13 @@ class TrackStore:
             ]
             for key in expired_tracks:
                 del self.active_tracks[key]
+                self.local_to_global.pop(key, None)
+                uid = self._active_instance_uid.pop(key, None)
+                if uid is not None and uid in self._local_tracklets:
+                    self._local_tracklets[uid].status = "closed"
+                    grec = self._global_tracks.get(self._local_tracklets[uid].global_id)
+                    if grec is not None:
+                        self._refresh_global_record_unlocked(grec)
 
             expired_tombstones = [
                 key
@@ -168,8 +641,107 @@ class TrackStore:
             for key in expired_tombstones:
                 self.closed_tombstones.pop(key, None)
                 self._tombstone_recorded_ms.pop(key, None)
+                self._last_closed_global_id.pop(key, None)
 
-            return len(expired_tracks)
+            active_gids = {rec.global_id for rec in self.active_tracks.values()}
+            expired_gids = [
+                gid
+                for gid, grec in self._global_tracks.items()
+                if gid not in active_gids
+                and (not grec.local_uids or now_ms - grec.received_ms > self._track_ttl_ms)
+            ]
+            for gid in expired_gids:
+                grec = self._global_tracks.pop(gid)
+                for uid in grec.local_uids:
+                    lrec = self._local_tracklets.pop(uid, None)
+                    if lrec is not None:
+                        lkey = (lrec.cam_id, lrec.local_id)
+                        if self._active_instance_uid.get(lkey) == uid:
+                            self._active_instance_uid.pop(lkey, None)
+                            self.local_to_global.pop(lkey, None)
+
+        if self._associator is not None:
+            self._associator.evict_expired_by_received(now_ms, self._track_ttl_ms)
+
+        return len(expired_tracks)
+
+    def _aggregate_active_groups_unlocked(self) -> list[_AggregatedView]:
+        grouped: dict[str, list[CentralTrackRecord]] = {}
+        for rec in self.active_tracks.values():
+            grouped.setdefault(rec.global_id, []).append(rec)
+
+        views: list[_AggregatedView] = []
+        for gid in sorted(grouped):
+            recs = grouped[gid]
+            latest_rec = max(
+                recs, key=lambda r: (r.last_seen_ms, r.received_ms, r.cam_id, r.local_id)
+            )
+
+            grec = self._global_tracks.get(gid)
+            if grec is not None and grec.local_uids:
+                lrecs = self._sorted_local_tracklets_unlocked(grec)
+                cam_history = _dedup_consecutive([r.cam_id for r in lrecs]) if lrecs else []
+            else:
+                cam_history = []
+            if not cam_history:
+                ordered_recs = sorted(
+                    recs, key=lambda r: (r.last_seen_ms, r.received_ms, r.cam_id, r.local_id)
+                )
+                cam_history = _dedup_consecutive([c for r in ordered_recs for c in r.cam_history])
+
+            if len(recs) == 1:
+                world_path = [list(pt) for pt in latest_rec.trail]
+            else:
+                merged_pts: list[tuple[int, str, list[float]]] = []
+                for rec in recs:
+                    if rec.coord_space != latest_rec.coord_space:
+                        continue
+                    for ts_pt, pt in rec.timed_trail:
+                        merged_pts.append((ts_pt, rec.cam_id, list(pt)))
+                merged_pts.sort(key=lambda item: (item[0], item[1]))
+                world_path = [pt for _, _, pt in merged_pts[-MAX_TRAIL_POINTS:]]
+
+            views.append(
+                _AggregatedView(
+                    global_id=gid,
+                    cls_name=latest_rec.cls_name,
+                    cam_id=latest_rec.cam_id,
+                    status=latest_rec.status,
+                    cam_history=cam_history,
+                    world_path=world_path,
+                    coord_space=latest_rec.coord_space,
+                    last_seen_ms=latest_rec.last_seen_ms,
+                )
+            )
+        return views
+
+    def _build_closed_view_unlocked(self, grec: GlobalTrackRecord) -> _AggregatedView:
+        lrecs = self._sorted_local_tracklets_unlocked(grec)
+        latest = (
+            max(lrecs, key=lambda r: (r.end_ts_ms, r.received_ms, r.cam_id, r.local_id))
+            if lrecs
+            else None
+        )
+        coord_space: CoordSpace = latest.coord_space if latest is not None else "pixel"
+        cam_history = _dedup_consecutive([r.cam_id for r in lrecs])
+        merged_pts: list[tuple[int, str, list[float]]] = []
+        for lrec in lrecs:
+            if lrec.coord_space != coord_space:
+                continue
+            for ts_pt, pt in lrec.timed_points:
+                merged_pts.append((ts_pt, lrec.cam_id, list(pt)))
+        merged_pts.sort(key=lambda item: (item[0], item[1]))
+        world_path = [pt for _, _, pt in merged_pts[-MAX_TRAIL_POINTS:]]
+        return _AggregatedView(
+            global_id=grec.global_id,
+            cls_name=grec.cls_name,
+            cam_id=latest.cam_id if latest is not None else "",
+            status=grec.status,
+            cam_history=cam_history,
+            world_path=world_path,
+            coord_space=coord_space,
+            last_seen_ms=grec.last_seen_ms,
+        )
 
     def query_tracks(
         self,
@@ -177,50 +749,243 @@ class TrackStore:
         cls: str | None = None,
         since_ms: int | None = None,
     ) -> list[GlobalTrackItem]:
-        """Query tracks matching optional class and timestamp filters."""
-        if status != "active":
+        """Query global tracks matching status, class, and timestamp filters."""
+        if status not in ("active", "closed", "all"):
             raise AppError(
                 ErrorCode.CV_API_001,
-                f"Unsupported status filter {status!r}; only 'active' is supported in M1",
+                f"Unsupported status filter {status!r}; expected 'active', 'closed', or 'all'",
                 details={"status": status},
             )
 
         with self._lock:
-            records = sorted(self.active_tracks.values(), key=lambda r: r.global_id)
+            now_ms = self._clock_ms()
+            views: list[_AggregatedView] = []
+            if status in ("active", "all"):
+                views.extend(self._aggregate_active_groups_unlocked())
+            if status in ("closed", "all"):
+                active_gids = {v.global_id for v in views}
+                for gid in sorted(self._global_tracks):
+                    if gid in active_gids:
+                        continue
+                    grec = self._global_tracks[gid]
+                    if grec.status != "closed":
+                        continue
+                    if now_ms - grec.received_ms > self._track_ttl_ms:
+                        continue
+                    views.append(self._build_closed_view_unlocked(grec))
+                views.sort(key=lambda v: v.global_id)
+
             items: list[GlobalTrackItem] = []
-            for rec in records:
-                if cls is not None and rec.cls_name != cls:
+            for view in views:
+                if cls is not None and view.cls_name != cls:
                     continue
-                if since_ms is not None and rec.last_seen_ms < since_ms:
+                if since_ms is not None and view.last_seen_ms < since_ms:
                     continue
                 items.append(
                     GlobalTrackItem(
-                        global_id=rec.global_id,
-                        cls_name=rec.cls_name,
-                        status=rec.status,
-                        cam_history=list(rec.cam_history),
-                        world_path=[list(pt) for pt in rec.trail],
-                        coord_space=rec.coord_space,
-                        last_seen_ms=rec.last_seen_ms,
+                        global_id=view.global_id,
+                        cls_name=view.cls_name,
+                        status=view.status,
+                        cam_history=view.cam_history,
+                        world_path=view.world_path,
+                        coord_space=view.coord_space,
+                        last_seen_ms=view.last_seen_ms,
                     )
                 )
             return items
 
-    def build_ws_snapshot(self) -> LiveMapSnapshot:
-        """Build a real-time 2D tactical map snapshot of all active tracks."""
+    def get_global_track_detail(self, global_id: str) -> GlobalTrackDetailResponse:
+        """Return detailed cross-camera journey for ``global_id`` or raise CV_API_002."""
         with self._lock:
             now_ms = self._clock_ms()
-            records = sorted(self.active_tracks.values(), key=lambda r: r.global_id)
+            grec = self._global_tracks.get(global_id)
+            if grec is None:
+                raise AppError(
+                    ErrorCode.CV_API_002,
+                    f"Global track {global_id!r} not found",
+                    details={"global_id": global_id},
+                )
+            active_gids = {rec.global_id for rec in self.active_tracks.values()}
+            if (
+                global_id not in active_gids
+                and grec.status == "closed"
+                and now_ms - grec.received_ms > self._track_ttl_ms
+            ):
+                raise AppError(
+                    ErrorCode.CV_API_002,
+                    f"Global track {global_id!r} has expired",
+                    details={"global_id": global_id},
+                )
+
+            lrecs = self._sorted_local_tracklets_unlocked(grec)
+            if not lrecs:
+                raise AppError(
+                    ErrorCode.CV_API_002,
+                    f"Global track {global_id!r} not found",
+                    details={"global_id": global_id},
+                )
+
+            latest = max(lrecs, key=lambda r: (r.end_ts_ms, r.received_ms, r.cam_id, r.local_id))
+            coord_space: CoordSpace = latest.coord_space
+            cam_history = _dedup_consecutive([r.cam_id for r in lrecs])
+
+            merged_pts: list[tuple[int, str, list[float]]] = []
+            local_summaries: list[LocalTrackletSummary] = []
+            for lrec in lrecs:
+                sorted_local_pts = sorted(lrec.timed_points, key=lambda item: item[0])
+                local_summaries.append(
+                    LocalTrackletSummary(
+                        tracklet_instance_uid=lrec.tracklet_instance_uid,
+                        cam_id=lrec.cam_id,
+                        local_id=lrec.local_id,
+                        cls_id=lrec.cls_id,
+                        cls_name=lrec.cls_name,
+                        start_ts_ms=lrec.start_ts_ms,
+                        end_ts_ms=lrec.end_ts_ms,
+                        keyframe_count=lrec.keyframe_count,
+                        best_quality_score=lrec.best_quality_score,
+                        status=lrec.status,
+                        world_path=[list(pt) for _, pt in sorted_local_pts[-MAX_TRAIL_POINTS:]],
+                        coord_space=lrec.coord_space,
+                    )
+                )
+                if lrec.coord_space == coord_space:
+                    for ts_pt, pt in sorted_local_pts:
+                        merged_pts.append((ts_pt, lrec.cam_id, list(pt)))
+
+            merged_pts.sort(key=lambda item: (item[0], item[1]))
+            world_path = [pt for _, _, pt in merged_pts[-_MAX_DETAIL_POINTS:]]
+            return GlobalTrackDetailResponse(
+                global_id=grec.global_id,
+                cls_name=latest.cls_name,
+                status=grec.status,
+                cam_history=cam_history,
+                world_path=world_path,
+                coord_space=coord_space,
+                first_seen_ms=min(r.start_ts_ms for r in lrecs),
+                last_seen_ms=max(r.end_ts_ms for r in lrecs),
+                local_tracklets=local_summaries,
+            )
+
+    def search_reid(self, req: ReIDSearchRequest) -> ReIDSearchResponse:
+        """Query the vector gallery by embedding similarity outside TrackStore._lock."""
+        if self._associator is None:
+            raise AppError(
+                ErrorCode.CV_MTMC_002,
+                "MTMC vector gallery is not enabled",
+            )
+        if not self._associator.gallery_healthy:
+            raise AppError(
+                ErrorCode.CV_MTMC_002,
+                "Vector gallery is currently unavailable",
+            )
+
+        query_vec = req.get_embedding()
+        cls_names = [req.cls_name] if req.cls_name is not None else None
+        try:
+            hits = self._associator.search_by_embedding(
+                query_vec,
+                top_k=req.top_k,
+                cls_names=cls_names,
+                cam_ids=req.cam_ids,
+                since_ms=req.since_ms,
+                until_ms=req.until_ms,
+            )
+        except AppError:
+            raise
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.CV_MTMC_002,
+                f"Vector gallery search failed: {exc}",
+            ) from exc
+
+        if not self._associator.gallery_healthy:
+            raise AppError(
+                ErrorCode.CV_MTMC_002,
+                "Vector gallery search degraded",
+            )
+
+        with self._lock:
+            result_hits: list[ReIDSearchHit] = []
+            for hit in hits:
+                grec = self._global_tracks.get(hit.global_id)
+                if grec is not None and grec.local_uids:
+                    lrecs = self._sorted_local_tracklets_unlocked(grec)
+                    cam_history = _dedup_consecutive([r.cam_id for r in lrecs]) or [hit.cam_id]
+                else:
+                    cam_history = [hit.cam_id]
+                result_hits.append(
+                    ReIDSearchHit(
+                        global_id=hit.global_id,
+                        cam_id=hit.cam_id,
+                        local_id=hit.local_id,
+                        cls_name=hit.cls_name,
+                        score=hit.score,
+                        start_ts_ms=hit.start_ts_ms,
+                        end_ts_ms=hit.end_ts_ms,
+                        cam_history=cam_history,
+                    )
+                )
+            return ReIDSearchResponse(hits=result_hits)
+
+    def get_topology_response(self) -> TopologyResponse:
+        """Return configured topology schema, or an empty TopologyResponse if unconfigured."""
+        if self._topology is None:
+            return TopologyResponse(cameras=[], overlap_pairs=[], transition_edges=[])
+
+        cameras_out = [
+            TopologyCameraItem(
+                cam_id=calib.cam_id,
+                homography_3x3=(
+                    calib.homography_3x3.tolist() if calib.homography_3x3 is not None else None
+                ),
+                ground_z0=calib.ground_z0,
+                cam_origin_xyz=(
+                    list(calib.cam_origin_xyz) if calib.cam_origin_xyz is not None else None
+                ),
+            )
+            for _, calib in sorted(self._topology.cameras.items())
+        ]
+        canonical_pairs = sorted(
+            {
+                (u, v) if u <= v else (v, u)
+                for u, v in self._topology.overlap_pairs
+            }
+        )
+        overlaps_out = [[u, v] for u, v in canonical_pairs]
+        edges_out = [
+            TopologyEdgeItem(
+                from_cam=edge.from_cam,
+                to_cam=edge.to_cam,
+                t_min_ms=edge.t_min_ms,
+                t_max_ms=edge.t_max_ms,
+                mu_ms=edge.mu_ms,
+                sigma_ms=edge.sigma_ms,
+                distance_m=edge.distance_m,
+            )
+            for _, edge in sorted(self._topology.transition_edges.items())
+        ]
+        return TopologyResponse(
+            cameras=cameras_out,
+            overlap_pairs=overlaps_out,
+            transition_edges=edges_out,
+        )
+
+    def build_ws_snapshot(self) -> LiveMapSnapshot:
+        """Build a real-time 2D tactical map snapshot aggregated by global_id."""
+        with self._lock:
+            now_ms = self._clock_ms()
+            views = self._aggregate_active_groups_unlocked()
             active_items = [
                 LiveMapTrackItem(
-                    global_id=rec.global_id,
-                    cls_name=rec.cls_name,
-                    cam_id=rec.cam_id,
-                    world_xy=list(rec.trail[-1]) if rec.trail else None,
-                    trail=[list(pt) for pt in rec.trail],
-                    coord_space=rec.coord_space,
+                    global_id=view.global_id,
+                    cls_name=view.cls_name,
+                    cam_id=view.cam_id,
+                    world_xy=list(view.world_path[-1]) if view.world_path else None,
+                    trail=view.world_path,
+                    coord_space=view.coord_space,
                 )
-                for rec in records
+                for view in views
             ]
             return LiveMapSnapshot(
                 ts_ms=now_ms,

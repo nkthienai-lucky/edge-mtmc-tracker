@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
-from common.errors import ErrorCode, Severity
+from common.errors import AppError, ErrorCode, Severity
+from tracking.reid.embedder import decode_embedding_f16_b64
+
+if TYPE_CHECKING:
+    import numpy as np
 
 CoordSpace = Literal["world", "pixel"]
 
@@ -154,3 +165,185 @@ class ErrorEnvelope(BaseModel):
 
     schema_version: Literal["1.0"] = "1.0"
     error: ErrorDetail
+
+
+class TrackletKeyframeEvent(BaseModel):
+    """Quality-gated keyframe event carrying a 512-dim float16 Base64 embedding."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    event_type: Literal["tracklet.keyframe"] = "tracklet.keyframe"
+    cam_id: str = Field(min_length=1)
+    local_id: NonBoolInt = Field(ge=1)
+    cls_name: str = Field(min_length=1)
+    frame_id: NonBoolInt = Field(ge=1)
+    ts_ms: NonBoolInt = Field(ge=0)
+    trigger_reason: Literal[
+        "TRACK_BIRTH", "OCCLUSION_RECOVERY", "QUALITY_REFRESH", "EXIT_ROI"
+    ]
+    quality_score: FiniteFloat = Field(ge=0.0, le=1.0)
+    occlusion_iou: FiniteFloat = Field(ge=0.0, le=1.0)
+    world_xy: Point2D | None = None
+    emb_dim: NonBoolInt = Field(default=512, ge=1)
+    emb_dtype: Literal["float16"] = "float16"
+    emb_norm: Literal["l2"] = "l2"
+    emb_b64: str
+    _decoded_embedding: Any = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def _validate_embedding(self) -> TrackletKeyframeEvent:
+        if self.emb_dim != 512:
+            raise AppError(
+                ErrorCode.CV_MTMC_001,
+                f"Unsupported embedding dimension {self.emb_dim}; expected 512",
+                details={
+                    "cam_id": self.cam_id,
+                    "local_id": self.local_id,
+                    "frame_id": self.frame_id,
+                    "emb_dim": self.emb_dim,
+                },
+            )
+        try:
+            self._decoded_embedding = decode_embedding_f16_b64(
+                self.emb_b64, expected_dim=self.emb_dim
+            )
+        except ValueError as exc:
+            raise AppError(
+                ErrorCode.CV_MTMC_001,
+                str(exc),
+                details={
+                    "cam_id": self.cam_id,
+                    "local_id": self.local_id,
+                    "frame_id": self.frame_id,
+                },
+            ) from exc
+        return self
+
+    def get_embedding(self) -> np.ndarray:
+        """Return cached float32 unit embedding vector, decoding lazily if needed."""
+        if self._decoded_embedding is None:
+            self._validate_embedding()
+        return self._decoded_embedding
+
+
+class LocalTrackletSummary(BaseModel):
+    """Per-camera tracklet segment belonging to a GlobalTrackDetailResponse."""
+
+    tracklet_instance_uid: str = Field(min_length=1)
+    cam_id: str = Field(min_length=1)
+    local_id: NonBoolInt = Field(ge=1)
+    cls_id: NonBoolInt | None = Field(default=None, ge=0)
+    cls_name: str = Field(min_length=1)
+    start_ts_ms: NonBoolInt = Field(ge=0)
+    end_ts_ms: NonBoolInt = Field(ge=0)
+    keyframe_count: NonBoolInt = Field(default=0, ge=0)
+    best_quality_score: FiniteFloat = Field(default=0.0, ge=0.0, le=1.0)
+    status: str = "active"
+    world_path: list[Point2D] = Field(default_factory=list)
+    coord_space: CoordSpace = "pixel"
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> LocalTrackletSummary:
+        if self.end_ts_ms < self.start_ts_ms:
+            raise ValueError("end_ts_ms must be >= start_ts_ms")
+        return self
+
+
+class GlobalTrackDetailResponse(BaseModel):
+    """Detailed cross-camera journey response for GET /api/v1/tracks/global/{global_id}."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    global_id: str = Field(min_length=1)
+    cls_name: str = Field(min_length=1)
+    status: str = "active"
+    cam_history: list[str] = Field(default_factory=list)
+    world_path: list[Point2D] = Field(default_factory=list)
+    coord_space: CoordSpace = "pixel"
+    first_seen_ms: NonBoolInt = Field(ge=0)
+    last_seen_ms: NonBoolInt = Field(ge=0)
+    local_tracklets: list[LocalTrackletSummary] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_time_range(self) -> GlobalTrackDetailResponse:
+        if self.last_seen_ms < self.first_seen_ms:
+            raise ValueError("last_seen_ms must be >= first_seen_ms")
+        return self
+
+
+class ReIDSearchRequest(BaseModel):
+    """Request payload for POST /api/v1/search/reid."""
+
+    emb_b64: str = Field(min_length=1)
+    emb_dim: NonBoolInt = Field(default=512, ge=1)
+    top_k: NonBoolInt = Field(default=10, ge=1, le=100)
+    since_ms: NonBoolInt | None = Field(default=None, ge=0)
+    until_ms: NonBoolInt | None = Field(default=None, ge=0)
+    cam_ids: list[str] | None = None
+    cls_name: str | None = None
+    _decoded_embedding: Any = PrivateAttr(default=None)
+
+    @model_validator(mode="after")
+    def _validate_request(self) -> ReIDSearchRequest:
+        if self.since_ms is not None and self.until_ms is not None and self.until_ms < self.since_ms:
+            raise ValueError("until_ms must be >= since_ms")
+        if self.emb_dim != 512:
+            raise ValueError(f"Unsupported embedding dimension {self.emb_dim}; expected 512")
+        self._decoded_embedding = decode_embedding_f16_b64(
+            self.emb_b64, expected_dim=self.emb_dim
+        )
+        return self
+
+    def get_embedding(self) -> np.ndarray:
+        """Return cached float32 unit query vector, decoding lazily if needed."""
+        if self._decoded_embedding is None:
+            self._validate_request()
+        return self._decoded_embedding
+
+
+class ReIDSearchHit(BaseModel):
+    """Single tracklet match returned by POST /api/v1/search/reid."""
+
+    global_id: str = Field(min_length=1)
+    cam_id: str = Field(min_length=1)
+    local_id: NonBoolInt = Field(ge=1)
+    cls_name: str = Field(min_length=1)
+    score: FiniteFloat
+    start_ts_ms: NonBoolInt = Field(ge=0)
+    end_ts_ms: NonBoolInt = Field(ge=0)
+    cam_history: list[str] = Field(default_factory=list)
+
+
+class ReIDSearchResponse(BaseModel):
+    """Response envelope for POST /api/v1/search/reid."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    hits: list[ReIDSearchHit] = Field(default_factory=list)
+
+
+class TopologyCameraItem(BaseModel):
+    """Camera calibration entry returned by GET /api/v1/cameras/topology."""
+
+    cam_id: str = Field(min_length=1)
+    homography_3x3: list[list[FiniteFloat]] | None = None
+    ground_z0: FiniteFloat = 0.0
+    cam_origin_xyz: list[FiniteFloat] | None = None
+
+
+class TopologyEdgeItem(BaseModel):
+    """Directed spatio-temporal transition edge between two cameras."""
+
+    from_cam: str = Field(min_length=1)
+    to_cam: str = Field(min_length=1)
+    t_min_ms: NonBoolInt = Field(ge=0)
+    t_max_ms: NonBoolInt = Field(ge=0)
+    mu_ms: FiniteFloat
+    sigma_ms: FiniteFloat = Field(gt=0.0)
+    distance_m: FiniteFloat | None = Field(default=None, ge=0.0)
+
+
+class TopologyResponse(BaseModel):
+    """Response envelope for GET /api/v1/cameras/topology."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    cameras: list[TopologyCameraItem] = Field(default_factory=list)
+    overlap_pairs: list[list[str]] = Field(default_factory=list)
+    transition_edges: list[TopologyEdgeItem] = Field(default_factory=list)

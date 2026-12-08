@@ -19,10 +19,15 @@ from pydantic import ValidationError
 
 from central.store import TrackStore
 from common import nats_utils
-from common.errors import ErrorCode
+from common.errors import AppError, ErrorCode
 from common.logging import StructuredLogger, get_logger
 from common.nats_utils import ensure_jetstream_stream
-from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpdateEvent
+from common.schemas import (
+    EdgeHeartbeatEvent,
+    TrackletClosedEvent,
+    TrackletKeyframeEvent,
+    TrackletUpdateEvent,
+)
 
 _CLOCK_SKEW_THRESHOLD_MS = 500
 
@@ -45,6 +50,7 @@ class CentralNATSConsumer:
         match_latency_hist: Histogram | None = None,
         active_tracks_gauge: Gauge | None = None,
         consumed_counter: Counter | None = None,
+        offload_blocking: bool = False,
     ) -> None:
         self._store = store
         self._nats_url = nats_url
@@ -55,6 +61,7 @@ class CentralNATSConsumer:
         self._match_latency_hist = match_latency_hist
         self._active_tracks_gauge = active_tracks_gauge
         self._consumed_counter = consumed_counter
+        self._offload_blocking = bool(offload_blocking)
 
         self._nc: NATSClient | None = None
         self._sub: Any = None
@@ -217,7 +224,10 @@ class CentralNATSConsumer:
                     await nc.close()
 
     async def _on_nats_message(self, msg: Any) -> None:
-        self.process_payload(msg.data)
+        if self._offload_blocking:
+            await asyncio.to_thread(self.process_payload, msg.data)
+        else:
+            self.process_payload(msg.data)
 
     def _record_metrics(self, latency_ms: float) -> None:
         if self._consumed_counter is not None:
@@ -270,6 +280,10 @@ class CentralNATSConsumer:
                 ev_update = TrackletUpdateEvent.model_validate(payload)
                 self._store.apply_update(ev_update)
                 return True
+            if event_type == "tracklet.keyframe":
+                ev_kf = TrackletKeyframeEvent.model_validate(payload)
+                self._store.apply_keyframe(ev_kf, recv_ts_ms=recv_ts_ms)
+                return True
             if event_type == "tracklet.closed":
                 ev_closed = TrackletClosedEvent.model_validate(payload)
                 self._store.apply_closed(ev_closed)
@@ -295,6 +309,14 @@ class CentralNATSConsumer:
                 f"Unknown or unsupported event_type {event_type!r}",
                 cam_id=cam_id_hint,
                 error_code=ErrorCode.CV_BUS_003,
+            )
+            return False
+        except AppError as exc:
+            self._log.warning(
+                f"MTMC event processing failed for event_type={event_type!r}: {exc.message}",
+                cam_id=cam_id_hint,
+                error_code=exc.code,
+                context=exc.details or None,
             )
             return False
         except ValidationError as exc:

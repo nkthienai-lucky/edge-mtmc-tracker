@@ -158,47 +158,55 @@ edge-mtmc-tracker/
 ├── .python-version                # 3.12 (uv pinned)
 ├── pyproject.toml                 # Python 3.12 + torch cu128 + runtime/eval deps
 ├── configs/
-│   ├── datasets/                  # YAML định nghĩa Synthehicle, CityFlow, VisDrone, Wildtrack
-│   ├── trackers/                  # Config B0 (ByteTrack), E1 (C-BIoU), E2 (NSA), E3-E5
-│   └── topologies/                # Camera topology graph & Homography H matrices
+│   ├── datasets/                  # YAML định nghĩa Synthehicle & VisDrone-MOT
+│   ├── edge/                      # YAML Edge worker (walking_skeleton_2cam.yaml, ...)
+│   ├── mtmc/                      # Config M-Base, E3, E4, E5 Synthehicle MTMC
+│   └── trackers/                  # Config B0 (ByteTrack), E1 (C-BIoU), E2 (NSA Kalman), E2+CMC
 ├── tracking/                      # Lõi thuật toán độc lập (pure Python/NumPy/SciPy)
+│   ├── types.py                   # Kiểu dữ liệu tracklet, TrackState, ClosedTrackEvent
 │   ├── sct/
+│   │   ├── base.py                # Interface BaseSCTTracker
+│   │   ├── bytetrack_adapter.py   # Wrapper Baseline B0 (ByteTrack)
 │   │   ├── cbiou.py               # Cascaded Buffered IoU matching + size-ratio guard
-│   │   ├── nsa_kalman.py          # Scale-proportional NSA Kalman + w,h clamp
-│   │   ├── cmc.py                 # Sparse Optical Flow / ORB Camera Motion Compensation
-│   │   ├── mod_gate.py            # Dual-rate / Frame-diff Moving Object Detection Gate
-│   │   └── tracker.py             # Improved SCT orchestrator
+│   │   ├── kalman.py              # Scale-proportional NSA Kalman + w,h clamp
+│   │   ├── cmc.py                 # Sparse Optical Flow Camera Motion Compensation
+│   │   ├── mod_gate.py            # Dual-rate / MOG2 Moving Object Detection Gate
+│   │   ├── improved_tracker.py    # Improved SCT orchestrator (C-BIoU + NSA + CMC + MOD)
+│   │   └── factory.py             # Factory create_tracker() cho EdgeWorker & eval
 │   ├── reid/
 │   │   ├── quality_gate.py        # Lazy Quality-Aware keyframe scoring & trigger logic
-│   │   └── pooling.py             # Quality-weighted tracklet embedding pooling
+│   │   ├── embedder.py            # BaseReIDEmbedder (OnnxReIDEmbedder / TorchReIDEmbedder, f16 codec)
+│   │   └── cache.py               # Pickle-free .npz ReIDEmbeddingCache
 │   └── mtmc/
-│       ├── spatio_temporal.py     # Camera Topology Graph & bounded transition priors
-│       ├── reranking.py           # Mask-before-rerank k-Reciprocal Re-ranking
-│       ├── online_associator.py   # Sliding-window Qdrant/USearch + Hungarian MTMC
-│       └── offline_cluster.py     # Constrained Complete-Linkage HAC (benchmark mode)
+│       ├── pooling.py             # Quality-weighted tracklet embedding pooling
+│       ├── topology.py            # CameraTopology & SpatioTemporalGraph (homography + bounds)
+│       ├── gallery.py             # VectorGallery (InMemory & Qdrant với shadow fallback)
+│       ├── online_associator.py   # Sliding-window Qdrant + ST + Hungarian MTMC
+│       └── offline_associator.py  # Constrained HAC & Masked k-Reciprocal Re-ranking
 ├── edge/                          # Native WSL2 Single-Process Batched GPU Worker
-│   ├── ingest.py                  # MediaMTX RTSP / FFmpeg NVDEC / PyNvVideoCodec reader
-│   ├── detectors/                 # BaseDetector: PyTorch / ONNX / TensorRT 10.8+
-│   ├── embedders/                 # Standalone TRT FP16 OSNet-AIN / ResNet18-IBN (512-dim)
-│   ├── publisher.py               # NATS JetStream float16 serializer + metrics
-│   └── main.py                    # Batched Multi-Stream Edge Worker entrypoint
-├── central/                       # Central MTMC Server & Smart City Rules (Docker CPU)
-│   ├── consumer.py                # NATS JetStream consumer + tracklet state store
-│   ├── gallery.py                 # Qdrant / USearch gallery + TTL eviction
-│   ├── rules/                     # Anti-False-Alarm state machine & Smart City modules
-│   ├── db.py                      # SQLite / DuckDB persistence
-│   └── api.py                     # FastAPI REST + WebSocket + /metrics
+│   ├── ingest.py                  # MediaMTX RTSP / VideoFileSource reader
+│   ├── detectors/                 # BaseDetector, UltralyticsDetector, CachedDetector
+│   ├── publisher.py               # NATS JetStream serializer (5Hz coalesced updates + f16 keyframes)
+│   └── main.py                    # EdgeWorker batched GPU inference + Lazy Re-ID loop
+├── central/                       # Central MTMC Server (Docker CPU / Local FastAPI)
+│   ├── store.py                   # TrackStore RAM sliding-window + MTMC state + lock-free Qdrant I/O
+│   ├── consumer.py                # NATS JetStream consumer + schema dispatch
+│   ├── api.py                     # FastAPI REST + WebSocket /ws/live-map + /metrics
+│   └── rules/                     # (M5) Anti-False-Alarm state machine & Smart City modules
 ├── eval/                          # Benchmark & Evaluator Harness
-│   ├── prepare_datasets.py        # Chuẩn hóa GT sang format TrackEval & gt_mtmc.txt
-│   ├── run_sct_eval.py            # Chạy Ablation B0 -> E2 +CMC trên VisDrone/MOT17
-│   ├── run_mtmc_eval.py           # Chạy Ablation E3 -> E5 (py-motmetrics / AI City adapter)
-│   └── bench_edge.py              # Benchmark FP32 vs FP16 vs INT8, VRAM, Bandwidth
+│   ├── prepare_datasets.py        # Chuẩn hóa VisDrone-MOT & track GT
+│   ├── prepare_synthehicle.py     # Tải/chuẩn hóa Synthehicle + CARLA Z=0 homography topology
+│   ├── class_mapping.py           # Ánh xạ 6/4 lớp chuẩn & lọc phương tiện
+│   ├── trackeval_shim.py          # NumPy 2.x shim cho JonathonLuiten/TrackEval
+│   ├── mtmc_metrics.py            # Bộ chấm MTMC thuần NumPy/SciPy (IDF1, HOTA, MOTA, IDSW w/x)
+│   ├── run_sct_eval.py            # Chạy Ablation B0 -> E2+CMC trên VisDrone-MOT
+│   ├── run_mtmc_eval.py           # Chạy Ablation M-Base -> E5 (Offline HAC & Online Qdrant)
+│   └── bench_edge.py              # (M4) Benchmark FP32 vs FP16 vs INT8, VRAM, Bandwidth
 ├── ops/                           # CPU Infra & TRT Export (no --gpus all on WSL2)
-│   ├── docker-compose.yml         # MediaMTX + NATS JetStream + Qdrant + Central + UI
+│   ├── docker-compose.yml         # MediaMTX + NATS JetStream + Qdrant
 │   ├── mediamtx.yml               # Cấu hình VMS Media Plane RTSP/WebRTC
-│   ├── Dockerfile.central         # Lightweight CPU central aggregator
-│   └── export_trt.py              # ONNX (onnxslim) -> Python trt.Builder FP16/INT8
-├── ui/                            # 2D Tactical Map & Rerun.io (.rrd) Demo Viewer
-├── tests/                         # Unit tests (SCT, Re-ID gate, ST graph, API) & NATS/Qdrant integration
+│   └── export_trt.py              # (M4) ONNX (onnxslim) -> Python trt.Builder FP16/INT8
+├── ui/                            # (M5) 2D Tactical Map & Rerun.io (.rrd) Demo Viewer
+├── tests/                         # Unit tests (tests/unit/) & live NATS/Qdrant integration (tests/integration/)
 └── (v2 optional layout: crates/edge-rs/, cloudflare/, go2rtc/)
 ```

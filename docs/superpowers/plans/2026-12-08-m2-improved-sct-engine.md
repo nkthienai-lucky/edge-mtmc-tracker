@@ -251,7 +251,7 @@
   Compare `B0` (`HOTA 31.74%`, `IDF1 33.47%`, `MOTA 21.20%`, `IDSW 238`), `B0_internal`, `E1`, `E2`, and `E2+CMC` across all 7 sequences (`DetA`, `AssA`, `HOTA`, `IDF1`, `IDSW`, `Frag`). If short of `+2.0% IDF1` / `-20% IDSW`, diagnose concrete per-sequence root cause honestly (never fabricate metrics or alter `B0` detection inputs).
 
 - [ ] **Step 3: Update `STATUS.md`, `LESSONS.md`, `README.md`, `docs/01`, `docs/08`**
-  Record directly measured `E1`, `E2`, `E2+CMC` numbers in [STATUS.md](STATUS.md) (`M2` row marked **DONE** with measured KPI / Go-No-Go note, `tracker_fps` and `(cached det, cold CMC)` clearly noted), log concrete M2 experimental lessons + `B0_internal` & Go/No-Go summary in `LESSONS.md`, and sync status markers in `README.md`, `docs/01-PRD-AND-SCOPE.md`, `docs/08-EVALUATION-TESTING-AND-ROADMAP.md`.
+  Record directly measured `E1`, `E2`, `E2+CMC` numbers in [STATUS.md](../../../STATUS.md) (`M2` row marked **DONE** with measured KPI / Go-No-Go note, `tracker_fps` and `(cached det, cold CMC)` clearly noted), log concrete M2 experimental lessons + `B0_internal` & Go/No-Go summary in `LESSONS.md`, and sync status markers in `README.md`, `docs/01-PRD-AND-SCOPE.md`, `docs/08-EVALUATION-TESTING-AND-ROADMAP.md`.
 
 - [ ] **Step 4: Run full unit + integration + ruff verification**
   Run `.venv/bin/pytest tests/unit -v && .venv/bin/pytest tests/integration/test_walking_skeleton.py -v && .venv/bin/ruff check . && git status --short`.

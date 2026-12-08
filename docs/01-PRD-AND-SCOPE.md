@@ -1,6 +1,6 @@
 # 01 — Product Requirements Document (PRD) & Scope
 
-> **Trạng thái:** `M2 Complete — Improved SCT Engine (E1–E2+CMC & MOD Gate) & VisDrone Ablation (M3–M5 Pending)`  
+> **Trạng thái:** `M3 Complete — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5 & Synthehicle Ablation) (M4–M5 Pending)`  
 > **Mục tiêu cốt lõi:** Xây dựng hệ thống **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC)** kết hợp **cải tiến lõi thuật toán Tracking** và **tối ưu suy luận Edge (`TensorRT FP16/INT8`)** cho bài toán **Smart City / ITS / Building Security**, đồng thời chứng minh định lượng bằng `TrackEval` (`HOTA`, `IDF1`, `MOTA`, `IDSW`) và benchmark hệ thống (`FPS`, `VRAM`, `Bandwidth`).
 
 ---
@@ -38,7 +38,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 
 | Nhánh | Bài toán đại diện | Dataset có Global GT (MTMC) | Dataset Single-Cam (SCT) | Ứng dụng Smart City mục tiêu |
 |---|---|---|---|---|
-| **Track A — Smart Traffic & ITS *(Primary v1)*** | Theo dõi phương tiện xuyên ngã tư, nội khu đô thị, bãi xe | **`Synthehicle`** *(khởi điểm không chồng lấn)*, **`CityFlow`** (`AI City Challenge`) | **`VisDrone-MOT`** (góc cao, vật thể nhỏ), `UA-DETRAC` | Đếm xe đa làn, phát hiện đỗ xe sai quy định, truy vết xe xuyên cổng–hầm |
+| **Track A — Smart Traffic & ITS *(Primary v1)*** | Theo dõi phương tiện xuyên ngã tư, nội khu đô thị, bãi xe | **`Synthehicle`** *(M3 đã benchmark `Town01-N-day` & `Town01-O-day`)*, **`CityFlow`** (`AI City Challenge`) | **`VisDrone-MOT`** (góc cao, vật thể nhỏ), `UA-DETRAC` | Đếm xe đa làn, phát hiện đỗ xe sai quy định, truy vết xe xuyên cổng–hầm |
 | **Track B — Building & Retail Security *(Optional v1)*** | Theo dõi người đi bộ xuyên sảnh, hành lang, TTTM | **`Wildtrack`** *(400 frame @ 2 FPS chồng lấn)*, **`MMPTrack`** *(NDA)*, `AI City People` | **`MOT17`**, `MOT20`, `DanceTrack` | Truy vết người lạc/đối tượng nghi vấn xuyên camera, phát hiện xâm nhập, lảng vảng, vật thể bỏ quên |
 
 *(Ghi chú phạm vi: Các bài toán chuyên biệt hóa giao thông VN như **LPR Temporal Voting**, fine-tuning xe máy/người lái và **VN Traffic Proxy Metrics** được tách sang **Project 2 `smart-traffic-vn`** để không chồng lấn với `edge-mtmc-tracker`.)*
@@ -72,7 +72,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 | Hạng mục | Chỉ số đo | Mục tiêu thiết kế (Target) | Ghi chú đo lường & Go/No-Go |
 |---|---|---|---|
 | **Single-Cam SCT** | `Δ IDF1` & `Δ IDSW` vs `ByteTrack` gốc | `IDF1` tăng `>= +2.0%` và `IDSW` giảm `>= 20%` trên `VisDrone-MOT` / `MOT17` | Đo bằng `TrackEval` cùng một bộ detections *(nếu `< +2.0%`, phân tích lỗi detector/tuning trước khi qua M3)* |
-| **Multi-Cam MTMC** | `MTMC IDF1` / `HOTA` | Cải thiện `>= +4.0% IDF1` khi bật `Quality Pooling + ST Graph + Re-ranking` so với Cosine Naive | Đo bằng MTMC evaluator (`py-motmetrics`/AI City) trên `Synthehicle` / `CityFlow` / `Wildtrack` |
+| **Multi-Cam MTMC** | `MTMC IDF1` / `HOTA` | Cải thiện `>= +4.0% IDF1` khi bật `Quality Pooling + ST Graph + Re-ranking` so với Cosine Naive | Đo bằng `eval/mtmc_metrics.py` (thuần NumPy/SciPy + `TrackEval` shim) trên `Synthehicle` *(đã đo `M-Base → E5` ở M3)* / `CityFlow` / `Wildtrack` |
 | **Lazy Re-ID Efficiency** | Tỷ lệ giảm suy luận Re-ID | Giảm `>= 80%` số crop phải chạy qua mạng Re-ID so với *Every-frame* | Đếm trực tiếp số forward pass |
 | **Edge Throughput** | FPS & Multi-stream VRAM (`RTX 5060 8 GiB`) | `>= 25 FPS/luồng` (khi chạy 4 luồng batched TRT `FP16`), Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`) | Đo `nvidia-smi` + telemetry worker |
 | **Network Bandwidth** | Băng thông truyền lên Central | `<= 10 KB/s` mỗi camera (tiết kiệm `~99%` so với RTSP 1080p) | Đo kích thước payload `NATS JetStream` / giây |
@@ -86,7 +86,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 - **M0 (Done):** Hoàn tất bộ tài liệu nghiên cứu, kiến trúc, công thức toán học và hợp đồng dữ liệu (`docs/01..11`, `ADR-001..005`) và đồng bộ hóa ngăn xếp `v1`.
 - **M1 (Tuần 1–2 — Done):** Dựng môi trường `uv` (`Python 3.12`) trên WSL2 tương thích `RTX 5060 (sm_120)`; tải & chuẩn hóa `VisDrone-MOT` (`Synthehicle` lùi sang M3); dựng Baseline `B0` (`TrackEval`) **và 2-cam Walking Skeleton** (`MediaMTX → Native Batched Worker → NATS → FastAPI`).
 - **M2 (Tuần 3–4 — Done):** Triển khai cải tiến lõi SCT (`C-BIoU` đã vá cascade, scale-proportional `NSA Kalman`, `Scale/FPS-invariant`, `CMC`, `MOD Motion Gate`), tích hợp `create_tracker()` cho `EdgeWorker` và `eval/`, full Unit Tests và đo Ablation `B0_internal / E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%` `238 → 60`, `AssA +2.94%`; Go/No-Go Diagnostic `IDF1` ghi nhận tại `STATUS.md` & `LESSONS.md`).
-- **M3 (Tuần 5–7):** Chuẩn hóa `Synthehicle`, triển khai `Lazy Quality-Aware Re-ID` (`512-dim` standalone TRT `FP16`) + `Central MTMC Aggregator` (`ST Graph`, `Qdrant`, `k-Reciprocal` + Constrained `HAC`), tích hợp MTMC evaluator và đo Ablation `E3–E5`.
+- **M3 (Tuần 5–7 — Done):** Chuẩn hóa `Synthehicle` (`Town01-N-day`, `Town01-O-day`), triển khai `LazyQualityGate` (`OnnxReIDEmbedder`/`TorchReIDEmbedder` `ResNet34-VeRi776`, `512-dim f16`) + `Central MTMC Engine` (`QualityWeightedPooler`, `SpatioTemporalGraph`, `QdrantVectorGallery`, `OnlineMTMCAssociator`, `OfflineMTMCAssociator` $k$-Reciprocal + Constrained `HAC`), nối thông `Edge ↔ NATS ↔ Qdrant ↔ Central`, hoàn tất MTMC evaluator (NumPy/SciPy + `TrackEval`) và đo Ablation `M-Base → E5` (`-95.86%` Re-ID, `8.40 KB/s/cam`, `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` `gallery>=100`, `MTMC IDF1 35.45% → 39.18%` / `Town01-N +8.20%`; Go/No-Go Diagnostic ghi tại `STATUS.md` & `LESSONS.md`).
 - **M4 (Tuần 8–9):** Tối ưu `ONNX (onnxslim)` / Python `trt.Builder` `FP16` (& thử nghiệm mixed-precision `INT8`) trên `RTX 5060`, chạy **1 Native WSL2 4-Stream Batched Worker + Docker CPU Infra**, pass `tests/integration` và soak test 30 phút.
 - **M5 (Tuần 10–11):** Hoàn thiện 4 `Smart City Rule Engine` (Anti-False-Alarm), `FastAPI + 2D Map / Rerun.io`, chạy toàn bộ regression tests và cập nhật `STATUS.md`.
 - **v2 (Post-M5, Optional):** Mở rộng Rust `edge-rs` / `PyO3`, `Axum`, `$0` Cloudflare Workers/D1/R2, `go2rtc` và Tier-2 `gemini-decision-1`.

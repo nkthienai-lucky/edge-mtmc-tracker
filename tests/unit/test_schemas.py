@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 from pydantic import ValidationError
 
@@ -6,13 +7,22 @@ from common.schemas import (
     EdgeHeartbeatEvent,
     ErrorDetail,
     ErrorEnvelope,
+    GlobalTrackDetailResponse,
     GlobalTrackItem,
     GlobalTracksResponse,
     HealthResponse,
     LiveMapSnapshot,
+    LocalTrackletSummary,
+    ReIDSearchHit,
+    ReIDSearchRequest,
+    ReIDSearchResponse,
+    TopologyCameraItem,
+    TopologyResponse,
     TrackletClosedEvent,
+    TrackletKeyframeEvent,
     TrackletUpdateEvent,
 )
+from tracking.reid.embedder import encode_embedding_f16_b64
 
 
 def test_wire_schemas_require_valid_bbox_and_schema_version():
@@ -417,3 +427,228 @@ def test_schemas_reject_bool_nan_inf_and_enforce_domain_bounds() -> None:
             ts_ms=10,
             active_tracks=[{"global_id": "g1", "cls_name": "car", "cam_id": ""}],
         )
+
+
+def _valid_emb_b64(seed: int = 1, dim: int = 512) -> str:
+    rng = np.random.default_rng(seed)
+    vec = rng.normal(size=(dim,)).astype(np.float32)
+    return encode_embedding_f16_b64(vec, expected_dim=dim)
+
+
+def test_tracklet_keyframe_event_valid_and_raises_app_error_directly_on_bad_embedding() -> None:
+    import base64
+    import json
+
+    b64 = _valid_emb_b64(seed=7, dim=512)
+    for reason in ("TRACK_BIRTH", "OCCLUSION_RECOVERY", "QUALITY_REFRESH", "EXIT_ROI"):
+        ev = TrackletKeyframeEvent(
+            cam_id="C01",
+            local_id=12,
+            cls_name="car",
+            frame_id=100,
+            ts_ms=10000,
+            trigger_reason=reason,  # type: ignore[arg-type]
+            quality_score=0.87,
+            occlusion_iou=0.02,
+            world_xy=[12.4, -3.5],
+            emb_b64=b64,
+        )
+        assert ev.schema_version == "1.0"
+        assert ev.event_type == "tracklet.keyframe"
+        assert ev.emb_dim == 512
+        assert ev.emb_dtype == "float16"
+        assert ev.emb_norm == "l2"
+        vec = ev.get_embedding()
+        assert vec.shape == (512,)
+        assert vec.dtype == np.float32
+        assert np.linalg.norm(vec) == pytest.approx(1.0, abs=1e-3)
+        # Cached vector should be reused without re-decoding and omitted from serialized JSON
+        assert ev.get_embedding() is vec
+        dumped = json.loads(ev.model_dump_json())
+        assert set(dumped.keys()) >= {
+            "schema_version",
+            "event_type",
+            "cam_id",
+            "local_id",
+            "cls_name",
+            "frame_id",
+            "ts_ms",
+            "trigger_reason",
+            "quality_score",
+            "occlusion_iou",
+            "world_xy",
+            "emb_dim",
+            "emb_dtype",
+            "emb_norm",
+            "emb_b64",
+        }
+        assert "_decoded_embedding" not in dumped
+
+    # Embedding failures MUST raise AppError(CV_MTMC_001) directly (not wrapped in ValidationError)
+    nan_bytes = np.full((512,), np.float16("nan"), dtype=np.dtype("<f2")).tobytes()
+    zero_bytes = np.zeros((512,), dtype=np.dtype("<f2")).tobytes()
+    bad_embedding_cases = [
+        {"emb_dim": 256, "emb_b64": _valid_emb_b64(seed=1, dim=256)},
+        {"emb_dim": 512, "emb_b64": _valid_emb_b64(seed=1, dim=256)},
+        {"emb_dim": 512, "emb_b64": "!!!not-base64!!!"},
+        {"emb_dim": 512, "emb_b64": ""},
+        {"emb_dim": 512, "emb_b64": base64.b64encode(nan_bytes).decode("ascii")},
+        {"emb_dim": 512, "emb_b64": base64.b64encode(zero_bytes).decode("ascii")},
+    ]
+    for override in bad_embedding_cases:
+        payload = {
+            "cam_id": "C01",
+            "local_id": 1,
+            "cls_name": "car",
+            "frame_id": 1,
+            "ts_ms": 0,
+            "trigger_reason": "TRACK_BIRTH",
+            "quality_score": 0.9,
+            "occlusion_iou": 0.0,
+            **override,
+        }
+        with pytest.raises(AppError) as exc_info:
+            TrackletKeyframeEvent(**payload)
+        assert exc_info.value.code == ErrorCode.CV_MTMC_001
+
+    # Structural errors MUST still raise Pydantic ValidationError
+    structural_bad_cases = [
+        {"local_id": 0},
+        {"local_id": True},
+        {"frame_id": 0},
+        {"ts_ms": -1},
+        {"cam_id": ""},
+        {"cls_name": ""},
+        {"trigger_reason": "MANUAL"},
+        {"quality_score": 1.2},
+        {"quality_score": float("nan")},
+        {"occlusion_iou": -0.1},
+        {"emb_dtype": "float32"},
+        {"emb_norm": "none"},
+        {"emb_dim": True},
+        {"world_xy": [1.0]},
+    ]
+    for override in structural_bad_cases:
+        payload = {
+            "cam_id": "C01",
+            "local_id": 1,
+            "cls_name": "car",
+            "frame_id": 1,
+            "ts_ms": 0,
+            "trigger_reason": "TRACK_BIRTH",
+            "quality_score": 0.9,
+            "occlusion_iou": 0.0,
+            "emb_b64": b64,
+            **override,
+        }
+        with pytest.raises(ValidationError):
+            TrackletKeyframeEvent(**payload)
+
+
+def test_reid_search_and_m3_rest_response_schemas() -> None:
+    b64 = _valid_emb_b64(seed=3, dim=512)
+    req = ReIDSearchRequest(
+        emb_b64=b64,
+        top_k=5,
+        since_ms=1000,
+        until_ms=2000,
+        cam_ids=["C01", "C02"],
+        cls_name="car",
+    )
+    assert req.top_k == 5
+    assert req.get_embedding().shape == (512,)
+
+    # Equal since_ms == until_ms is valid
+    req_eq = ReIDSearchRequest(emb_b64=b64, since_ms=1000, until_ms=1000)
+    assert req_eq.until_ms == 1000
+
+    # until_ms < since_ms or bad emb_b64 must raise ValidationError (for HTTP 400 CV_API_001)
+    with pytest.raises(ValidationError):
+        ReIDSearchRequest(emb_b64=b64, since_ms=2000, until_ms=1000)
+    with pytest.raises(ValidationError):
+        ReIDSearchRequest(emb_b64="bad-b64!")
+    with pytest.raises(ValidationError):
+        ReIDSearchRequest(emb_b64=_valid_emb_b64(seed=1, dim=256), emb_dim=256)
+
+    summary = LocalTrackletSummary(
+        tracklet_instance_uid="C01:1#1",
+        cam_id="C01",
+        local_id=1,
+        cls_id=None,
+        cls_name="car",
+        start_ts_ms=100,
+        end_ts_ms=500,
+        keyframe_count=2,
+        best_quality_score=0.9,
+        status="active",
+        world_path=[[1.0, 2.0]],
+        coord_space="world",
+    )
+    assert summary.cls_id is None
+    with pytest.raises(ValidationError):
+        LocalTrackletSummary(
+            tracklet_instance_uid="C01:1#1",
+            cam_id="C01",
+            local_id=1,
+            cls_name="car",
+            start_ts_ms=500,
+            end_ts_ms=100,
+        )
+
+    detail = GlobalTrackDetailResponse(
+        global_id="G000001",
+        cls_name="car",
+        status="active",
+        cam_history=["C01"],
+        world_path=[[1.0, 2.0]],
+        coord_space="world",
+        first_seen_ms=100,
+        last_seen_ms=500,
+        local_tracklets=[summary],
+    )
+    assert detail.schema_version == "1.0"
+    assert len(detail.local_tracklets) == 1
+
+    search_resp = ReIDSearchResponse(
+        hits=[
+            ReIDSearchHit(
+                global_id="G000001",
+                cam_id="C01",
+                local_id=1,
+                cls_name="car",
+                score=0.94,
+                start_ts_ms=100,
+                end_ts_ms=500,
+                cam_history=["C01", "C02"],
+            )
+        ]
+    )
+    assert search_resp.schema_version == "1.0"
+    assert search_resp.hits[0].score == pytest.approx(0.94)
+
+    topo_empty = TopologyResponse(cameras=[], overlap_pairs=[], transition_edges=[])
+    assert topo_empty.schema_version == "1.0"
+    topo_pop = TopologyResponse(
+        cameras=[
+            TopologyCameraItem(
+                cam_id="C01",
+                homography_3x3=[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                ground_z0=0.0,
+                cam_origin_xyz=[0.0, 0.0, 5.0],
+            )
+        ],
+        overlap_pairs=[["C01", "C02"]],
+        transition_edges=[
+            {
+                "from_cam": "C01",
+                "to_cam": "C02",
+                "t_min_ms": 0,
+                "t_max_ms": 15000,
+                "mu_ms": 5000.0,
+                "sigma_ms": 3750.0,
+                "distance_m": 50.0,
+            }
+        ],
+    )
+    assert topo_pop.cameras[0].cam_id == "C01"
+    assert topo_pop.transition_edges[0].t_max_ms == 15000

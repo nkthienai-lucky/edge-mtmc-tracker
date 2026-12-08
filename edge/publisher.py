@@ -18,7 +18,12 @@ from common import nats_utils
 from common.errors import ErrorCode
 from common.logging import StructuredLogger, get_logger
 from common.nats_utils import ensure_jetstream_stream
-from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpdateEvent
+from common.schemas import (
+    EdgeHeartbeatEvent,
+    TrackletClosedEvent,
+    TrackletKeyframeEvent,
+    TrackletUpdateEvent,
+)
 
 _CRITICAL_BUFFER_MAXLEN = 200
 _DEFAULT_PUBLISH_TIMEOUT_SEC = 0.5
@@ -187,6 +192,12 @@ class EdgeNATSPublisher:
     def stage_update(self, ev: TrackletUpdateEvent) -> None:
         """Overwrite the per-camera coalesced slot with the latest TrackletUpdateEvent."""
         self.latest_update[ev.cam_id] = ev
+
+    def queue_keyframe(self, ev: TrackletKeyframeEvent) -> None:
+        """Buffer a non-coalesced TrackletKeyframeEvent onto the shared critical FIFO."""
+        subject = f"{self._subject_prefix}.keyframes"
+        payload = ev.model_dump_json().encode("utf-8")
+        self._critical_queue.append((subject, payload))
 
     def queue_closed(self, ev: TrackletClosedEvent) -> None:
         """Strip ev.local_id from staged updates and buffer critical TrackletClosedEvent."""

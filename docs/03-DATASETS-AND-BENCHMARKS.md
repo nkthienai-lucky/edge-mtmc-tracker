@@ -95,7 +95,7 @@ data/
 ## 5. Bộ chỉ số đánh giá chuẩn (`TrackEval` SCT & MTMC Evaluator)
 
 - **Single-Camera MOT (`JonathonLuiten/TrackEval`):** Tính `HOTA`, `IDF1`, `MOTA`, `IDSW`, `Frag` cho `VisDrone-MOT` / `MOT17` *(lưu ý: `TrackEval` gốc dùng `np.int`/`np.float`/`np.bool` đã bị bỏ trên NumPy 2.x, cần thêm compatibility shim trước khi import)*.
-- **Multi-Camera MTMC (`py-motmetrics` / AI City `eval.py` adapter):** Vì `TrackEval` mặc định chỉ đánh giá single-camera MOT, hệ thống tích hợp bộ chấm MTMC chuẩn cho schema `gt_mtmc.txt` (`<cam_id, global_id, ...>`) kèm unit test kiểm chứng trước khi chạy bảng `M-Base → E5`.
+- **Multi-Camera MTMC (`eval/mtmc_metrics.py` thuần NumPy/SciPy + `TrackEval` shim):** Thay cho `py-motmetrics` (không tương thích `NumPy 2.x`), hệ thống triển khai bộ chấm MTMC chuẩn cho schema `gt_mtmc.txt` (`<cam_id, global_id, ...>`) với unit test kiểm chứng trước khi chạy bảng `M-Base → E5` trên `Synthehicle` ở M3.
 
 1. **HOTA (*Higher Order Tracking Accuracy*):** Chỉ số chính cân bằng công bằng giữa độ chính xác phát hiện (`DetA`) và độ chính xác liên kết quỹ đạo (`AssA`):
    $$\text{HOTA} = \sqrt{\text{DetA} \cdot \text{AssA}}$$
