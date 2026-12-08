@@ -21,9 +21,24 @@ _H: np.ndarray = np.hstack((_I4, np.zeros((4, 4), dtype=np.float64)))
 _IDENTITY_WARP: np.ndarray = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
 
 
+def _has_bool_element(value: object) -> bool:
+    """Return True if value is or contains a bool, np.bool_, or boolean ndarray."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.bool_):
+            return True
+        if value.dtype == np.dtype("O"):
+            return any(_has_bool_element(item) for item in value.flat)
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_has_bool_element(item) for item in value)
+    return False
+
+
 def _to_finite_float(value: float, name: str) -> float:
     """Convert a non-bool numeric scalar to a finite float."""
-    if isinstance(value, (bool, np.bool_)):
+    if _has_bool_element(value):
         raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
     val = float(value)
     if not math.isfinite(val):
@@ -59,13 +74,9 @@ def _validate_bool(value: bool, name: str) -> bool:
 
 def _validate_array(values: np.ndarray, expected_shape: tuple[int, ...], name: str) -> np.ndarray:
     """Validate shape, finiteness, and numeric dtype of an array-like input."""
-    raw = np.asarray(values)
-    if np.issubdtype(raw.dtype, np.bool_) or (
-        raw.dtype == np.dtype("O")
-        and any(isinstance(item, (bool, np.bool_)) for item in raw.flat)
-    ):
+    if _has_bool_element(values):
         raise TypeError(f"{name} must be numeric, got boolean element/dtype")
-    arr = np.asarray(raw, dtype=np.float64)
+    arr = np.asarray(values, dtype=np.float64)
     if arr.shape != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
     if not np.isfinite(arr).all():
@@ -79,7 +90,8 @@ def _clamp_state_dimensions(state: np.ndarray) -> np.ndarray:
     for size_idx, vel_idx in ((2, 6), (3, 7)):
         if out[size_idx] <= _MIN_BOX_SIZE:
             out[size_idx] = _MIN_BOX_SIZE
-            out[vel_idx] = max(out[vel_idx], 0.0)
+            # Keep 0.0 first so Python max(0.0, -0.0) normalizes IEEE -0.0 to +0.0.
+            out[vel_idx] = max(0.0, out[vel_idx])
     return out
 
 
@@ -161,20 +173,26 @@ class ScaleProportionalKalman:
         w_safe = max(w, _MIN_BOX_SIZE)
         h_safe = max(h, _MIN_BOX_SIZE)
         cfg = self._config
-        std = np.array(
-            [
-                pos_scale * cfg.sigma_qp * w_safe,
-                pos_scale * cfg.sigma_qp * h_safe,
-                pos_scale * cfg.sigma_qs * w_safe,
-                pos_scale * cfg.sigma_qs * h_safe,
-                vel_scale * cfg.sigma_qv * w_safe,
-                vel_scale * cfg.sigma_qv * h_safe,
-                vel_scale * cfg.sigma_qvs * w_safe,
-                vel_scale * cfg.sigma_qvs * h_safe,
-            ],
-            dtype=np.float64,
-        )
-        return np.diag(std * std)
+        with np.errstate(over="ignore", invalid="ignore"):
+            std = np.array(
+                [
+                    pos_scale * cfg.sigma_qp * w_safe,
+                    pos_scale * cfg.sigma_qp * h_safe,
+                    pos_scale * cfg.sigma_qs * w_safe,
+                    pos_scale * cfg.sigma_qs * h_safe,
+                    vel_scale * cfg.sigma_qv * w_safe,
+                    vel_scale * cfg.sigma_qv * h_safe,
+                    vel_scale * cfg.sigma_qvs * w_safe,
+                    vel_scale * cfg.sigma_qvs * h_safe,
+                ],
+                dtype=np.float64,
+            )
+            diag_var = std * std
+        if not np.isfinite(diag_var).all():
+            raise ValueError(
+                f"State covariance variance overflowed to non-finite values for w={w!r}, h={h!r}"
+            )
+        return np.diag(diag_var)
 
     def initiate(self, z_xc_yc_w_h: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Initialize state mean and covariance from measurement [xc, yc, w, h]."""
@@ -307,7 +325,7 @@ def warp_kalman_state(
         )
 
     if float(np.max(np.abs(warp_arr - _IDENTITY_WARP))) < _IDENTITY_WARP_ATOL:
-        return _clamp_state_dimensions(mean_arr), cov_arr.astype(np.float64, copy=True)
+        return _clamp_state_dimensions(mean_arr), _symmetrize(cov_arr.astype(np.float64, copy=True))
 
     scale = math.sqrt(det_a)
     scale_i2 = scale * _I2

@@ -8,7 +8,7 @@
 
 ---
 
-## Quickstart (M1)
+## Quickstart (M1–M2)
 
 ```bash
 # 1. Cài đặt môi trường Python 3.12 qua uv & chạy unit tests
@@ -23,8 +23,9 @@ docker compose -f ops/docker-compose.yml up -d mediamtx nats
 .venv/bin/uvicorn central.api:app --host 0.0.0.0 --port 8000
 .venv/bin/python -m edge.main --config configs/edge/walking_skeleton_2cam.yaml
 
-# 4. Chạy lại Baseline B0 (YOLO11s + Vanilla ByteTrack trên VisDrone2019-MOT-val)
+# 4. Chạy lại Baseline B0 và M2 Improved SCT (E2+CMC trên VisDrone2019-MOT-val)
 .venv/bin/python -m eval.run_sct_eval --config configs/trackers/b0_bytetrack_visdrone.yaml
+.venv/bin/python -m eval.run_sct_eval --config configs/trackers/e2_cmc_visdrone.yaml
 ```
 
 ---

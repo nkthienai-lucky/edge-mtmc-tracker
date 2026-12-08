@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ast
+import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -494,3 +496,115 @@ def test_clamp_uniformity_and_validation_rejects_bool_and_bad_bounds() -> None:
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imported_roots.add(node.module.split(".")[0])
     assert imported_roots <= {"__future__", "dataclasses", "math", "numpy"}
+
+
+def test_kalman_hardening_bool_negative_zero_damping_override_det_and_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kf = ScaleProportionalKalman(KalmanConfig(coasting_velocity_damping=0.5))
+
+    # 1. 0-D bool ndarray & mixed Python lists/object arrays rejected with TypeError before np.asarray.
+    bad_z_inputs: list[Any] = [
+        np.array(True),
+        [10.0, 20.0, True, 40.0],
+        [10.0, 20.0, np.bool_(False), 40.0],
+        np.array([10.0, 20.0, True, 40.0], dtype=object),
+    ]
+    for bad_z in bad_z_inputs:
+        with pytest.raises(TypeError):
+            kf.initiate(bad_z)
+        with pytest.raises(TypeError):
+            kf.update(np.zeros(8), np.eye(8), bad_z, conf=0.8)
+
+    bad_mean_inputs: list[Any] = [
+        np.array(True),
+        [10.0, 20.0, 30.0, 40.0, 0.0, 0.0, True, 0.0],
+        np.array([10.0, 20.0, 30.0, 40.0, 0.0, 0.0, False, 0.0], dtype=object),
+    ]
+    for bad_mean in bad_mean_inputs:
+        with pytest.raises(TypeError):
+            kf.predict(bad_mean, np.eye(8))
+        with pytest.raises(TypeError):
+            warp_kalman_state(bad_mean, np.eye(8), np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+
+    with pytest.raises(TypeError):
+        warp_kalman_state(
+            np.zeros(8),
+            np.eye(8),
+            [[1.0, 0.0, True], [0.0, 1.0, 0.0]],  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError):
+        KalmanConfig(sigma_p=np.array(True))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        kf.predict(np.zeros(8), np.eye(8), coasting_velocity_damping=np.array(True))  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        kf.update(
+            np.zeros(8),
+            np.eye(8),
+            np.array([10.0, 20.0, 30.0, 40.0]),
+            conf=np.array(True),  # type: ignore[arg-type]
+        )
+
+    # 2. -0.0 velocity sign normalization when clamped at w, h <= 1.0.
+    neg_zero_state = np.array([10.0, 20.0, 1.0, 0.5, 0.0, 0.0, -0.0, -0.0], dtype=np.float64)
+    m_nz, _ = kf.predict(neg_zero_state, np.eye(8), is_lost=False)
+    assert m_nz[2] == 1.0 and m_nz[3] == 1.0
+    assert m_nz[6] == 0.0 and math.copysign(1.0, float(m_nz[6])) == 1.0
+    assert m_nz[7] == 0.0 and math.copysign(1.0, float(m_nz[7])) == 1.0
+
+    # 3. Non-default coasting_velocity_damping override in predict() applies without mutating config.
+    state_damp = np.array([50.0, 60.0, 20.0, 20.0, 1.0, 1.0, -4.0, -8.0], dtype=np.float64)
+    m_override, _ = kf.predict(state_damp, np.eye(8), is_lost=True, coasting_velocity_damping=0.25)
+    assert m_override[6] == pytest.approx(-1.0)
+    assert m_override[7] == pytest.approx(-2.0)
+    assert m_override[2] == pytest.approx(19.0)
+    assert m_override[3] == pytest.approx(18.0)
+    assert kf.config.coasting_velocity_damping == pytest.approx(0.5)
+
+    # 4. Exact det == 1e-6 boundary vs > 1e-6 and S + 1e-6 * I regularization matrix check.
+    m_base = np.array([10.0, 20.0, 40.0, 20.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    c_base = np.eye(8, dtype=np.float64)
+    with pytest.raises(ValueError):
+        warp_kalman_state(m_base, c_base, np.array([[0.999999e-3, 0.0, 0.0], [0.0, 1e-3, 0.0]]))
+    with monkeypatch.context() as mp:
+        mp.setattr(kalman_mod.np.linalg, "det", lambda _mat: 1e-6)
+        with pytest.raises(ValueError):
+            warp_kalman_state(m_base, c_base, np.array([[1e-3, 0.0, 0.0], [0.0, 1e-3, 0.0]]))
+    m_ok, _ = warp_kalman_state(
+        m_base, c_base, np.array([[1e-3, 0.0, 0.0], [0.0, 1.000001e-3, 0.0]])
+    )
+    assert np.isfinite(m_ok).all()
+
+    seen_a: list[np.ndarray] = []
+    real_solve = np.linalg.solve
+
+    def _capture_reg_solve(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        seen_a.append(a.copy())
+        if len(seen_a) == 1:
+            raise np.linalg.LinAlgError("force regularization")
+        return real_solve(a, b)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(kalman_mod.np.linalg, "solve", _capture_reg_solve)
+        kf.update(m_base, c_base, np.array([12.0, 22.0, 40.0, 20.0]), conf=0.5)
+    assert len(seen_a) == 2
+    assert np.allclose(seen_a[1] - seen_a[0], 1e-6 * np.eye(4), rtol=1e-12, atol=1e-12)
+
+    # 5. Near-identity warp symmetrizes covariance.
+    asym_cov = np.eye(8, dtype=np.float64)
+    asym_cov[0, 1] = 0.4
+    asym_cov[1, 0] = 0.2
+    _, c_near_sym = warp_kalman_state(
+        m_base, asym_cov, np.array([[1.0 + 1e-8, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    )
+    assert np.allclose(c_near_sym, 0.5 * (asym_cov + asym_cov.T), rtol=1e-12, atol=1e-12)
+    assert np.allclose(c_near_sym, c_near_sym.T, rtol=1e-12, atol=1e-12)
+
+    # 6. Extreme w, h producing non-finite std**2 in _state_cov_diag raises ValueError cleanly.
+    with pytest.raises(ValueError):
+        kf.initiate(np.array([0.0, 0.0, 1e200, 1e200], dtype=np.float64))
+    with pytest.raises(ValueError):
+        kf.predict(
+            np.array([0.0, 0.0, 1e200, 1e200, 0.0, 0.0, 0.0, 0.0], dtype=np.float64),
+            np.eye(8, dtype=np.float64),
+        )

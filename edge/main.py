@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from wsgiref.simple_server import WSGIServer
 
+import numpy as np
 import yaml
 from prometheus_client import CollectorRegistry, Counter, Gauge, start_http_server
 
@@ -100,6 +101,35 @@ def read_process_vram_mb(pid: int | None = None) -> float:
     return 0.0
 
 
+def _validate_positive_float(value: Any, name: str) -> float:
+    """Validate a non-boolean finite float > 0.0."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {value!r}")
+    return val
+
+
+def _validate_non_bool_int(value: Any, name: str) -> int:
+    """Validate a non-boolean integer scalar."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__} ({value!r})")
+    return int(value)
+
+
+def _validate_metrics_port(value: Any) -> int | None:
+    """Validate metrics_port as None or a non-boolean integer in 0..65535."""
+    if value is None:
+        return None
+    port = _validate_non_bool_int(value, "metrics_port")
+    if port < 0 or port > 65535:
+        raise ValueError(f"metrics_port must be None or in 0..65535, got {value!r}")
+    return port
+
+
 def _normalize_cameras(
     cameras: Sequence[CameraConfig | Mapping[str, str]] | Mapping[str, str],
 ) -> list[CameraConfig]:
@@ -139,22 +169,16 @@ class EdgeWorker:
     ) -> None:
         self._cameras = _normalize_cameras(cameras)
         self._cam_ids = [cam.cam_id for cam in self._cameras]
+        if len(set(self._cam_ids)) != len(self._cam_ids):
+            raise ValueError(f"Duplicate camera IDs are not allowed: {self._cam_ids!r}")
         self._edge_node_id = edge_node_id
-        self._target_fps = float(target_fps)
-        self._publish_hz = float(publish_hz)
-        self._heartbeat_interval_sec = float(heartbeat_interval_sec)
-        if not math.isfinite(self._target_fps) or self._target_fps <= 0.0:
-            raise ValueError(f"target_fps must be finite and > 0, got {target_fps!r}")
-        if not math.isfinite(self._publish_hz) or self._publish_hz <= 0.0:
-            raise ValueError(f"publish_hz must be finite and > 0, got {publish_hz!r}")
-        if not math.isfinite(self._heartbeat_interval_sec) or self._heartbeat_interval_sec <= 0.0:
-            raise ValueError(
-                f"heartbeat_interval_sec must be finite and > 0, got {heartbeat_interval_sec!r}"
-            )
-        self._read_timeout_ms = int(read_timeout_ms)
-        if metrics_port is not None and (metrics_port < 0 or metrics_port > 65535):
-            raise ValueError(f"metrics_port must be None or in 0..65535, got {metrics_port!r}")
-        self._metrics_port = metrics_port
+        self._target_fps = _validate_positive_float(target_fps, "target_fps")
+        self._publish_hz = _validate_positive_float(publish_hz, "publish_hz")
+        self._heartbeat_interval_sec = _validate_positive_float(
+            heartbeat_interval_sec, "heartbeat_interval_sec"
+        )
+        self._read_timeout_ms = _validate_non_bool_int(read_timeout_ms, "read_timeout_ms")
+        self._metrics_port = _validate_metrics_port(metrics_port)
         self._log = logger if logger is not None else get_logger("edge.worker", edge_node_id=edge_node_id)
 
         self._detector: BaseDetector = detector if detector is not None else UltralyticsDetector()
@@ -309,11 +333,23 @@ class EdgeWorker:
 
                 mod_gate_factory = _make_mod_gate
 
-        metrics_port: Any = (
+        if not isinstance(worker_cfg, Mapping):
+            raise TypeError(f"worker config must be a YAML mapping, got {type(worker_cfg).__name__}")
+
+        metrics_port_raw: Any = (
             worker_cfg.get("metrics_port", 9101)
             if metrics_port_override is _UNSET
             else metrics_port_override
         )
+        target_fps = _validate_positive_float(worker_cfg.get("target_fps", 15.0), "target_fps")
+        publish_hz = _validate_positive_float(worker_cfg.get("publish_hz", 5.0), "publish_hz")
+        heartbeat_interval_sec = _validate_positive_float(
+            worker_cfg.get("heartbeat_interval_sec", 5.0), "heartbeat_interval_sec"
+        )
+        read_timeout_ms = _validate_non_bool_int(
+            worker_cfg.get("read_timeout_ms", 5000), "read_timeout_ms"
+        )
+        metrics_port = _validate_metrics_port(metrics_port_raw)
 
         return cls(
             cameras=cfg["cameras"],
@@ -324,11 +360,11 @@ class EdgeWorker:
             nats_url=str(nats_cfg.get("url", "nats://localhost:4222")),
             stream_name=str(nats_cfg.get("stream_name", "MTMC")),
             subject_prefix=str(nats_cfg.get("subject_prefix", "mtmc")),
-            target_fps=float(worker_cfg.get("target_fps", 15.0)),
-            publish_hz=float(worker_cfg.get("publish_hz", 5.0)),
-            heartbeat_interval_sec=float(worker_cfg.get("heartbeat_interval_sec", 5.0)),
-            read_timeout_ms=int(worker_cfg.get("read_timeout_ms", 5000)),
-            metrics_port=None if metrics_port is None else int(metrics_port),
+            target_fps=target_fps,
+            publish_hz=publish_hz,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            read_timeout_ms=read_timeout_ms,
+            metrics_port=metrics_port,
         )
 
     @property

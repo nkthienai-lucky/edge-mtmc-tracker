@@ -11,6 +11,10 @@
 ### Tầng 1 — Unit Tests (`tests/unit/`, chạy nhanh `< 5s` không cần GPU)
 - **`test_cbiou.py`:** Kiểm tra công thức nở box giữ nguyên tâm ($w^\beta = w(1+\beta)$), kiểm chứng 2 box tách rời khớp ở Stage 2 ($\beta_2 = 0.85$), xác nhận High-Conf $\beta_2$ chạy **trước** Low-Conf Rescue ($\beta_1 = 0.50$), và kiểm tra **size-ratio guard** ($> 2.5\times$).
 - **`test_nsa_kalman.py`:** Kiểm tra $R_{\text{base}}/Q$ scale theo $(w, h)$, độ lệch cập nhật khi `conf = 0.95` vs `0.20`, kẹp $\alpha_{\min} = 0.15$ và **clamp `w, h > 0`** khi coasting.
+- **`test_cmc_and_mod_gate.py`:** Kiểm tra `SparseOpticalFlowCMC` (foreground masking, similarity 4-DoF, fallback reason, pickle-free `.npz` cache) và `MOG2MotionGate` (warmup, quiet streak, `max_skip_frames` safety refresh, fail-safe non-uint8).
+- **`test_improved_tracker.py`:** Kiểm tra `ImprovedSCTTracker` (4-stage C-BIoU cascade, per-class isolation, CMC warp trên `TRACKED`/`LOST`/`TENTATIVE`, `buffer_seconds` FPS-invariant, `create_tracker()` factory).
+- **`test_edge_publisher.py`:** Kiểm tra `EdgeNATSPublisher` (reconnect, coalescing, critical deque) và `EdgeWorker` (1 CUDA thread, xung đột `mod_gate` + `use_cmc`, truyền `frame_bgr`, validate config).
+- **`test_prepare_and_eval_runner.py`:** Kiểm tra chuẩn hóa `VisDrone-MOT` (0-indexed -> 1-indexed, ZipSlip), cache detector/CMC, lan truyền `seqinfo.ini` `frameRate`, và runner `TrackEval`.
 - **`test_quality_gate.py`:** Kiểm tra 4 trigger của `Lazy Quality Gate`, chặn keyframe khi `occlusion_iou` cao, công thức $Q_t$ có trọng số không tụt về `0`, và giới hạn trần $M_{\max}$ keyframe/tracklet.
 - **`test_spatio_temporal.py`:** Kiểm tra đồ thị camera `cannot-link`, loại cặp sai khoảng thời gian $[t_{\min}, t_{\max}]$, chuẩn hóa $P_{\text{time}} \in [0, 1]$, và kiểm tra khoảng cách mặt đất `world_xy`.
 - **`test_reranking.py`:** Kiểm tra `cannot-link` mask được áp dụng **trước** $k$-Reciprocal Re-ranking, và kiểm tra `Constrained Complete-Linkage HAC` không nhận `inf` và không gộp cặp `cannot-link`.
@@ -45,15 +49,18 @@ detector:
   model: "yolo11s"
   precision: "fp16"
   imgsz: 640
+  conf_floor: 0.10
+tracker:
+  type: "improved"
   conf_low: 0.15
-  conf_high: 0.55
-sct:
-  target_fps: 15.0
+  track_activation_threshold: 0.55
+  high_conf_det_threshold: 0.55
+  frame_rate: 15.0
   buffer_seconds: 2.0
   cbiou_beta1: 0.50
   cbiou_beta2: 0.85
   size_ratio_max: 2.5
-  nsa_kalman: true
+  use_nsa_kalman: true
   use_cmc: false
 lazy_reid:
   model: "osnet_x0_25"

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -126,14 +126,28 @@ def _validate_size_ratio_max(size_ratio_max: float | None) -> float | None:
     return val
 
 
+def _has_bool_element(value: Any) -> bool:
+    """Return True if value is or contains a bool, np.bool_, or boolean ndarray."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.bool_):
+            return True
+        if value.dtype == np.dtype("O"):
+            return any(_has_bool_element(item) for item in value.flat)
+        return False
+    if isinstance(value, (str, bytes, bytearray, range, memoryview)):
+        return False
+    if isinstance(value, Sequence):
+        return any(_has_bool_element(item) for item in value)
+    return False
+
+
 def _ensure_numeric_array(raw: Any, name: str) -> np.ndarray:
     """Convert array-like input to ndarray while rejecting boolean dtypes/elements."""
-    arr = np.asarray(raw)
-    if np.issubdtype(arr.dtype, np.bool_) or (
-        arr.dtype == np.dtype("O") and any(isinstance(v, (bool, np.bool_)) for v in arr.flat)
-    ):
+    if _has_bool_element(raw):
         raise TypeError(f"{name} must be numeric, got boolean element/dtype")
-    return arr
+    return np.asarray(raw)
 
 
 def _validate_warp_matrix(warp_matrix: Any) -> np.ndarray:

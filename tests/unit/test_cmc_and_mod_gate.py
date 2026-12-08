@@ -824,3 +824,127 @@ def test_cmc_and_mod_gate_lazy_import_cv2_and_isolation() -> None:
     )
     assert proc.returncode == 0, f"stderr: {proc.stderr}\nstdout: {proc.stdout}"
     assert proc.stdout.strip() == "OK"
+
+
+def test_cmc_hardening_object_bool_zero_mask_float32_det_cache_key_and_mod_gate_edges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+
+    # 1. filter_cmc_mask_boxes object-dtype [2.5, np.nan, 2] and bool rejection.
+    obj_det = Detection(
+        xyxy=np.array(
+            [
+                [10.0, 10.0, 50.0, 50.0],
+                [20.0, 20.0, 60.0, 60.0],
+                [30.0, 30.0, 70.0, 70.0],
+            ],
+            dtype=np.float32,
+        ),
+        conf=np.array([0.9, 0.9, 0.9], dtype=np.float32),
+        cls_id=np.array([2.5, np.nan, 2], dtype=object),
+    )
+    filtered_obj = filter_cmc_mask_boxes(obj_det, min_conf=0.15)
+    assert filtered_obj.shape == (1, 4)
+    assert np.allclose(filtered_obj[0], [30.0, 30.0, 70.0, 70.0])
+
+    for bad_cls in (
+        [True],
+        np.array([True], dtype=object),
+        np.array([True], dtype=bool),
+    ):
+        with pytest.raises(TypeError):
+            filter_cmc_mask_boxes(
+                Detection(
+                    xyxy=np.array([[10.0, 10.0, 50.0, 50.0]], dtype=np.float32),
+                    conf=np.array([0.9], dtype=np.float32),
+                    cls_id=bad_cls,  # type: ignore[arg-type]
+                ),
+                min_conf=0.15,
+            )
+
+    with pytest.raises(TypeError):
+        filter_cmc_mask_boxes(
+            Detection(
+                xyxy=[[10.0, 20.0, True, 40.0]],  # type: ignore[arg-type]
+                conf=np.array([0.9], dtype=np.float32),
+                cls_id=np.array([2], dtype=np.int32),
+            ),
+            min_conf=0.15,
+        )
+
+    # _build_bg_mask rejects boolean sequences/object arrays before np.asarray.
+    cmc = SparseOpticalFlowCMC.from_config(None)
+    assert cmc.config == CMCConfig()
+    frame_tex = _make_textured_background(240, 320, seed=17)
+    for bad_mask_boxes in (
+        [[10.0, 20.0, True, 40.0]],
+        np.array([[10.0, 20.0, True, 40.0]], dtype=object),
+        np.ones((1, 4), dtype=bool),
+    ):
+        with pytest.raises(TypeError):
+            cmc.estimate(frame_tex, bad_mask_boxes, frame_id=1, ts_ms=0)  # type: ignore[arg-type]
+
+    # 2. All-zero prev_bg_mask on textured frame -> "insufficient_features".
+    cmc.reset()
+    full_box = np.array([[0.0, 0.0, 320.0, 240.0]], dtype=np.float32)
+    assert np.allclose(cmc.estimate(frame_tex, full_box, frame_id=1, ts_ms=0), identity)
+    assert cmc.last_fallback_reason is None
+    assert np.allclose(cmc.estimate(frame_tex, None, frame_id=2, ts_ms=33), identity)
+    assert cmc.last_fallback_reason == "insufficient_features"
+
+    # 3. Post-float32-cast determinant re-verification catches float64 > 1e-6 -> float32 <= 1e-6.
+    cmc_tiny = SparseOpticalFlowCMC(downscale=1, min_scale=0.0005, max_scale=1.5)
+    frame_tex_2 = _make_textured_background(240, 320, seed=18)
+    _ = cmc_tiny.estimate(frame_tex, frame_id=1, ts_ms=0)
+    a_edge = 0.00099999998
+    c_edge = 0.00000021
+    edge_mat64 = np.array([[a_edge, -c_edge, 0.0], [c_edge, a_edge, 0.0]], dtype=np.float64)
+    assert float(np.linalg.det(edge_mat64[:, :2])) > 1e-6
+    assert float(np.linalg.det(edge_mat64[:, :2].astype(np.float32).astype(np.float64))) <= 1e-6
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cv2,
+            "estimateAffinePartial2D",
+            lambda *args, **kwargs: (edge_mat64.copy(), np.ones((20, 1), dtype=np.uint8)),
+        )
+        out_tiny = cmc_tiny.estimate(frame_tex_2, frame_id=2, ts_ms=33)
+        assert np.allclose(out_tiny, identity)
+        assert cmc_tiny.last_fallback_reason == "invalid_affine"
+
+    # 4. Explicit cache_key traversal / empty rejection in SparseOpticalFlowCMCCache.__init__.
+    meta = cmc.meta_dict("063a048ee68f033f")
+    for bad_key in ("", ".", "..", "../evil", "sub/dir", "sub\\dir", "abc..def"):
+        with pytest.raises(ValueError):
+            SparseOpticalFlowCMCCache(tmp_path, expected_meta=meta, cache_key=bad_key)
+
+    # 5. MOG2MotionGate.from_config(None), detect_shadows=False, and max_skip_frames=0.
+    gate_default = MOG2MotionGate.from_config(None)
+    assert gate_default.enabled is True
+
+    class _ShadowMask127:
+        def apply(self, frame: np.ndarray, learningRate: float = -1.0) -> np.ndarray:
+            return np.full(frame.shape[:2], 127, dtype=np.uint8)
+
+    gate_noshadow = MOG2MotionGate(detect_shadows=False, warmup_frames=0)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cv2,
+            "createBackgroundSubtractorMOG2",
+            lambda **kwargs: _ShadowMask127(),
+        )
+        should_det_ns, ratio_ns = gate_noshadow.should_detect(frame_tex, live_track_count=0)
+        assert should_det_ns is True
+        assert ratio_ns == pytest.approx(1.0)
+
+    gate_noskip = MOG2MotionGate(
+        warmup_frames=0,
+        min_quiet_frames=1,
+        max_skip_frames=0,
+        motion_ratio_threshold=0.05,
+    )
+    static_img = np.full((120, 160, 3), 100, dtype=np.uint8)
+    for _ in range(5):
+        should_det_0, _ = gate_noskip.should_detect(static_img, live_track_count=0)
+        assert should_det_0 is True

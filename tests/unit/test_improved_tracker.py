@@ -715,3 +715,192 @@ def test_fps_invariant_buffer_and_factory_validation() -> None:
     for bad_cfg, bad_fps in bad_type_configs:
         with pytest.raises(TypeError):
             create_tracker(bad_cfg, fps=bad_fps)
+
+
+def test_improved_tracker_cmc_warps_all_states_cascade_isolation_and_bool_rejection() -> None:
+    import cv2
+
+    from tracking.sct.base import BaseTracker
+    from tracking.sct.improved_tracker import ImprovedSCTTracker
+
+    # 1. Direct 3-arg BaseTracker subclass honors defaults and 3-arg update contract.
+    class _DirectThreeArgTracker(BaseTracker):
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            return [], []
+
+        def flush_closed(self):
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    direct_sub = _DirectThreeArgTracker()
+    assert isinstance(direct_sub, BaseTracker)
+    assert direct_sub.requires_frame_bgr is False
+    assert direct_sub.alive_track_count == 0
+    assert direct_sub.pending_track_count == 0
+    assert direct_sub.last_cmc_fallback_reason is None
+    assert direct_sub.update(_empty_det(), 1, 0) == ([], [])
+
+    # 2. Non-identity explicit warp_matrix & online use_cmc=True textured-frame warps
+    # move TRACKED, LOST, and TENTATIVE tracks coherently across a (dx=18, dy=-10) camera pan.
+    def _run_three_state_warp_scenario(*, use_online_cmc: bool) -> None:
+        trk = ImprovedSCTTracker(
+            minimum_consecutive_frames=2,
+            lost_track_buffer=4,
+            cbiou_beta1=0.0,
+            cbiou_beta2=0.0,
+            stage1_iou_threshold=0.50,
+            stage2_iou_threshold=0.50,
+            tentative_iou_threshold=0.50,
+            use_cmc=use_online_cmc,
+            cmc={"downscale": 1, "min_inliers": 6, "mask_margin_px": 4} if use_online_cmc else None,
+        )
+        rng = np.random.default_rng(1234)
+        coarse = rng.integers(30, 190, size=(45, 60, 3), dtype=np.uint8)
+        canvas = cv2.resize(coarse, (480, 360), interpolation=cv2.INTER_CUBIC)
+        canvas = cv2.GaussianBlur(canvas, (5, 5), 1.0)
+        for _ in range(120):
+            xx = int(rng.integers(8, 450))
+            yy = int(rng.integers(8, 330))
+            sw = int(rng.integers(8, 24))
+            sh = int(rng.integers(8, 24))
+            color = tuple(int(c) for c in rng.integers(15, 245, size=3))
+            cv2.rectangle(canvas, (xx, yy), (xx + sw, yy + sh), color, -1)
+            cv2.rectangle(canvas, (xx, yy), (xx + sw, yy + sh), (20, 20, 20), 1)
+
+        ox, oy = 40, 40
+        f_static = canvas[oy : oy + 240, ox : ox + 360].copy()
+        dx_pan, dy_pan = 12, -8
+        f_panned = canvas[oy - dy_pan : oy - dy_pan + 240, ox - dx_pan : ox - dx_pan + 360].copy()
+        id_warp = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+        pan_warp = np.array([[1.0, 0.0, float(dx_pan)], [0.0, 1.0, float(dy_pan)]], dtype=np.float32)
+
+        def _step(det: Detection, fid: int, ts: int, *, panned: bool = False) -> list[Any]:
+            if use_online_cmc:
+                img = f_panned if panned else f_static
+                active, _ = trk.update(det, frame_id=fid, ts_ms=ts, frame_bgr=img)
+                assert trk.last_cmc_fallback_reason is None
+                return active
+            active, _ = trk.update(
+                det, frame_id=fid, ts_ms=ts, warp_matrix=pan_warp if panned else id_warp
+            )
+            return active
+
+        # Frames 1-2: confirm cls 0 (id=1) at [100, 100] and cls 2 (id=2) at [200, 100].
+        _step(_det([[100.0, 100.0, 120.0, 120.0], [200.0, 100.0, 220.0, 120.0]], [0.9, 0.9], [0, 2]), 1, 33)
+        a2 = _step(_det([[100.0, 100.0, 120.0, 120.0], [200.0, 100.0, 220.0, 120.0]], [0.9, 0.9], [0, 2]), 2, 66)
+        assert sorted(t.local_id for t in a2) == [1, 2]
+
+        # Frame 3: keep id=1 (cls 0) TRACKED, drop id=2 (cls 2) -> LOST, spawn cls 3 TENTATIVE at [280, 100].
+        a3 = _step(_det([[100.0, 100.0, 120.0, 120.0], [280.0, 100.0, 300.0, 120.0]], [0.9, 0.9], [0, 3]), 3, 99)
+        assert [t.local_id for t in a3] == [1]
+        assert trk.alive_track_count == 2
+        assert trk.pending_track_count == 1
+
+        # Frame 4: camera pans (+18, -10); boxes move by (+18, -10) -> all 3 lifecycle states match!
+        a4 = _step(
+            _det(
+                [
+                    [100.0 + dx_pan, 100.0 + dy_pan, 120.0 + dx_pan, 120.0 + dy_pan],
+                    [200.0 + dx_pan, 100.0 + dy_pan, 220.0 + dx_pan, 120.0 + dy_pan],
+                    [280.0 + dx_pan, 100.0 + dy_pan, 300.0 + dx_pan, 120.0 + dy_pan],
+                ],
+                [0.9, 0.9, 0.9],
+                [0, 2, 3],
+            ),
+            4,
+            132,
+            panned=True,
+        )
+        assert sorted(t.local_id for t in a4) == [1, 2, 3]
+        assert trk.alive_track_count == 3
+        assert trk.pending_track_count == 0
+
+    _run_three_state_warp_scenario(use_online_cmc=False)
+    _run_three_state_warp_scenario(use_online_cmc=True)
+
+    # 3. Stage 3 low_dets active rescue keeps TRACKED track alive with low-conf detection.
+    trk_s3 = ImprovedSCTTracker(
+        conf_low=0.15,
+        high_conf_det_threshold=0.55,
+        track_activation_threshold=0.55,
+        minimum_consecutive_frames=1,
+    )
+    a_s3_1, _ = trk_s3.update(_det([[100.0, 100.0, 120.0, 120.0]], [0.90], [2]), frame_id=1, ts_ms=33)
+    assert [t.local_id for t in a_s3_1] == [1]
+    a_s3_2, _ = trk_s3.update(_det([[100.0, 100.0, 120.0, 120.0]], [0.30], [2]), frame_id=2, ts_ms=66)
+    assert len(a_s3_2) == 1
+    assert a_s3_2[0].local_id == 1
+    assert a_s3_2[0].conf == pytest.approx(0.30)
+
+    # 4. Asymmetric high_conf_det_threshold < track_activation_threshold:
+    # mid-conf det (0.50) cannot spawn new track (<0.65), yet rescues LOST track (>=0.40).
+    trk_asym = ImprovedSCTTracker(
+        conf_low=0.15,
+        high_conf_det_threshold=0.40,
+        track_activation_threshold=0.65,
+        minimum_consecutive_frames=1,
+        lost_track_buffer=3,
+    )
+    assert trk_asym.update(_det([[50.0, 50.0, 90.0, 90.0]], [0.50], [2]), 1, 33) == ([], [])
+    assert trk_asym.alive_track_count == 0 and trk_asym.pending_track_count == 0
+    a_asym, _ = trk_asym.update(_det([[50.0, 50.0, 90.0, 90.0]], [0.75], [2]), 2, 66)
+    assert [t.local_id for t in a_asym] == [1]
+    assert trk_asym.update(_empty_det(), 3, 99) == ([], [])
+    a_rescued, _ = trk_asym.update(_det([[50.0, 50.0, 90.0, 90.0]], [0.50], [2]), 4, 132)
+    assert len(a_rescued) == 1 and a_rescued[0].local_id == 1 and a_rescued[0].conf == pytest.approx(0.50)
+
+    # 5. minimum_consecutive_frames=1 immediately confirms on frame 1; cross-class isolation blocks match.
+    trk_cls = ImprovedSCTTracker(minimum_consecutive_frames=1, lost_track_buffer=3)
+    a_car, _ = trk_cls.update(_det([[100.0, 100.0, 140.0, 140.0]], [0.9], [2]), frame_id=1, ts_ms=33)
+    assert len(a_car) == 1 and a_car[0].local_id == 1 and a_car[0].cls_id == 2
+    assert trk_cls.pending_track_count == 0 and trk_cls.alive_track_count == 1
+    # Exact same box with cls 0 (person) must NOT match cls 2 (car).
+    a_person, _ = trk_cls.update(_det([[100.0, 100.0, 140.0, 140.0]], [0.9], [0]), frame_id=2, ts_ms=66)
+    assert len(a_person) == 1 and a_person[0].local_id == 2 and a_person[0].cls_id == 0
+    assert trk_cls.alive_track_count == 2  # car (LOST) + person (TRACKED)
+
+    # 6. use_cmc=True with empty frame sets last_cmc_fallback_reason == "empty_frame".
+    trk_empty = ImprovedSCTTracker(use_cmc=True)
+    trk_empty.update(
+        _empty_det(),
+        frame_id=1,
+        ts_ms=33,
+        frame_bgr=np.zeros((0, 0, 3), dtype=np.uint8),
+    )
+    assert trk_empty.last_cmc_fallback_reason == "empty_frame"
+
+    # 7. Mixed Python sequence & object-array boolean rejection in Detection and warp_matrix.
+    for bad_det in (
+        Detection(
+            xyxy=[[10.0, 20.0, True, 40.0]],  # type: ignore[arg-type]
+            conf=np.array([0.9], dtype=np.float32),
+            cls_id=np.array([2], dtype=np.int32),
+        ),
+        Detection(
+            xyxy=np.array([[10.0, 20.0, 30.0, 40.0]], dtype=np.float32),
+            conf=[True],  # type: ignore[arg-type]
+            cls_id=np.array([2], dtype=np.int32),
+        ),
+        Detection(
+            xyxy=np.array([[10.0, 20.0, 30.0, 40.0]], dtype=np.float32),
+            conf=np.array([0.9], dtype=np.float32),
+            cls_id=[True],  # type: ignore[arg-type]
+        ),
+        Detection(
+            xyxy=np.array([[10.0, 20.0, False, 40.0]], dtype=object),
+            conf=np.array([0.9], dtype=np.float32),
+            cls_id=np.array([2], dtype=np.int32),
+        ),
+    ):
+        with pytest.raises(TypeError):
+            trk_cls.update(bad_det, frame_id=3, ts_ms=99)
+
+    with pytest.raises(TypeError):
+        trk_cls.update(
+            _empty_det(),
+            frame_id=3,
+            ts_ms=99,
+            warp_matrix=[[1.0, 0.0, True], [0.0, 1.0, 0.0]],  # type: ignore[arg-type]
+        )

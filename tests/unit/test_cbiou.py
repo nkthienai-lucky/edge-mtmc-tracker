@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import ast
+import warnings
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pytest
 from scipy.optimize import linear_sum_assignment as scipy_linear_sum_assignment
@@ -289,3 +294,84 @@ def test_linear_match_empty_inputs_and_no_inf_cost(monkeypatch: pytest.MonkeyPat
     assert matched_forced == []
     assert ur_forced == [0, 1]
     assert uc_forced == [0, 1]
+
+
+def test_cbiou_rejects_boolean_arrays_scalars_and_mixed_sequences() -> None:
+    valid = np.array([[0.0, 0.0, 20.0, 20.0]], dtype=np.float64)
+    bad_box_inputs: list[Any] = [
+        np.array(True),
+        np.array(False),
+        np.ones((1, 4), dtype=bool),
+        [[10.0, 20.0, True, 40.0]],
+        [[10.0, 20.0, np.bool_(False), 40.0]],
+        [[10.0, 20.0, np.array(True), 40.0]],
+        np.array([[10.0, 20.0, True, 40.0]], dtype=object),
+    ]
+    for bad in bad_box_inputs:
+        with pytest.raises(TypeError):
+            compute_iou_matrix(bad, valid)
+        with pytest.raises(TypeError):
+            compute_biou_matrix(valid, bad, beta=0.5)
+        with pytest.raises(TypeError):
+            compute_size_ratio_rejection(bad, valid, 2.5)
+        with pytest.raises(TypeError):
+            linear_match(valid, bad)
+
+    for bad_scalar in (np.array(True), np.array(False), np.array(True, dtype=object)):
+        with pytest.raises(TypeError):
+            compute_biou_matrix(valid, valid, beta=bad_scalar)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            compute_size_ratio_rejection(valid, valid, bad_scalar)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            linear_match(valid, valid, min_biou=bad_scalar)  # type: ignore[arg-type]
+
+
+def test_cbiou_extreme_finite_coordinates_without_overflow_or_warnings() -> None:
+    extreme_cases = [
+        np.array([[0.0, 0.0, 1e200, 1e200]], dtype=np.float64),
+        np.array([[0.0, 0.0, 1e308, 1e308]], dtype=np.float64),
+        np.array([[1e308, 1e308, 1.5e308, 1.5e308]], dtype=np.float64),
+        np.array([[-1e308, -1e308, 1e308, 1e308]], dtype=np.float64),
+    ]
+    zero_box = np.array([[0.0, 0.0, 0.0, 0.0]], dtype=np.float64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for arr in extreme_cases:
+            iou = compute_iou_matrix(arr, arr)
+            assert iou.shape == (1, 1)
+            assert np.isfinite(iou).all()
+            assert iou[0, 0] == pytest.approx(1.0)
+
+            for beta in (0.5, 0.85, 2.0):
+                biou = compute_biou_matrix(arr, arr, beta=beta)
+                assert biou.shape == (1, 1)
+                assert np.isfinite(biou).all()
+                assert biou[0, 0] == pytest.approx(1.0)
+
+            assert compute_size_ratio_rejection(arr, arr, 2.5).tolist() == [[False]]
+            assert compute_size_ratio_rejection(arr, zero_box, 2.5).tolist() == [[True]]
+
+            matched, ur, uc = linear_match(arr, arr, beta=0.85, min_biou=0.20, size_ratio_max=2.5)
+            assert matched == [(0, 0)]
+            assert ur == []
+            assert uc == []
+
+        mixed = np.array([[0.0, 0.0, 1e200, 1e200], [0.0, 0.0, 20.0, 20.0]], dtype=np.float64)
+        mixed_iou = compute_iou_matrix(mixed, mixed)
+        assert np.allclose(mixed_iou, np.eye(2, dtype=np.float64))
+        mixed_biou = compute_biou_matrix(mixed, mixed, beta=0.85)
+        assert np.allclose(np.diag(mixed_biou), [1.0, 1.0])
+
+
+def test_cbiou_strict_ast_import_allowlist() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    source = (repo_root / "tracking" / "sct" / "cbiou.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported_roots: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported_roots.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            imported_roots.add(node.module.split(".")[0])
+    assert imported_roots <= {"__future__", "collections", "math", "numpy", "scipy", "typing"}

@@ -955,3 +955,110 @@ def test_run_sct_eval_cmc_timing_cache_and_sequence_reset(
     assert pre_cmc_key_split != post_cmc_key_split
     assert res_split["sequences"]["seq_a"]["cmc_cache_key"] == pre_cmc_key_split
     assert res_split["sequences"]["seq_b"]["cmc_cache_key"] == post_cmc_key_split
+
+
+def test_run_sct_eval_rejects_tampered_cmc_metadata_and_propagates_seqinfo_framerate_to_buffer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import eval.run_sct_eval as eval_runner
+    from tracking.sct.improved_tracker import ImprovedSCTTracker
+
+    raw_dir = tmp_path / "raw"
+    prepared_dir = tmp_path / "prepared"
+    _build_textured_shifting_sequence(raw_dir, "seq_15", num_frames=5, shift_x=4, shift_y=0, seed=31)
+    prepare_visdrone_mot(raw_dir, prepared_dir)
+
+    # Set frameRate=15 in seqinfo.ini and ensure buffer_seconds=2.0 -> lost_track_buffer=30.
+    seqinfo_path = prepared_dir / "seq_15" / "seqinfo.ini"
+    seqinfo_path.write_text(
+        seqinfo_path.read_text(encoding="utf-8").replace("frameRate=30", "frameRate=15"),
+        encoding="utf-8",
+    )
+
+    ds_cfg_path = tmp_path / "ds15.yaml"
+    ds_cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "dataset_name": "synth_15fps",
+                "frame_rate": 15,
+                "prepared_dir": str(prepared_dir),
+                "sequences": ["seq_15"],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "e2_15fps.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "experiment_id": "E2_15fps_test",
+                "dataset_config": str(ds_cfg_path),
+                "detector": {"batch_size": 2},
+                "tracker": {
+                    "type": "improved",
+                    "buffer_seconds": 2.0,
+                    "use_cmc": True,
+                    "cmc": {"downscale": 1, "min_features": 6, "min_inliers": 4},
+                },
+                "cache_dir": str(tmp_path / "cache"),
+                "output_dir": str(tmp_path / "tmp"),
+                "results_dir": str(tmp_path / "results"),
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+
+    class _Det15(BaseDetector):
+        def cache_metadata(self) -> dict[str, Any]:
+            return {"model_name": "fake15", "weights_sha256_prefix": "abc123", "class_map_version": 1}
+
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames: Sequence[np.ndarray]) -> list[Detection]:
+            return [
+                Detection(
+                    xyxy=np.asarray([[100.0, 90.0, 160.0, 130.0]], dtype=np.float32),
+                    conf=np.asarray([0.9], dtype=np.float32),
+                    cls_id=np.asarray([2], dtype=np.int32),
+                )
+                for _ in frames
+            ]
+
+    seen_buffers: list[tuple[float, int]] = []
+    orig_create = eval_runner.create_tracker
+
+    def _spy_create_tracker(trk_cfg: Any, *, fps: float) -> Any:
+        tracker = orig_create(trk_cfg, fps=fps)
+        if isinstance(tracker, ImprovedSCTTracker):
+            seen_buffers.append((tracker.frame_rate, tracker.lost_track_buffer))
+        return tracker
+
+    monkeypatch.setattr(eval_runner, "create_tracker", _spy_create_tracker)
+    res = run_sct_eval(cfg_path, detector=_Det15(), dataset_dir=prepared_dir)
+    # _validate_tracker_config uses default 30.0 -> 60, then _track_sequence uses seqinfo frameRate=15 -> 30.
+    assert (15.0, 30) in seen_buffers
+
+    # Tamper CMC cache metadata -> run_sct_eval must raise ValueError (not silently recompute).
+    cmc_npz = (
+        tmp_path
+        / "cache"
+        / "synth_15fps"
+        / f"cmc_{res['cmc_cache_key']}"
+        / "seq_15.npz"
+    )
+    with np.load(cmc_npz, allow_pickle=False) as arc:
+        bad_meta = json.loads(arc["meta_json"].tobytes().decode("utf-8"))
+        bad_meta["downscale"] = 4
+        np.savez(
+            cmc_npz,
+            warps=arc["warps"].copy(),
+            meta_json=np.frombuffer(json.dumps(bad_meta).encode("utf-8"), dtype=np.uint8),
+        )
+
+    with pytest.raises(ValueError, match="CMC cache metadata mismatch"):
+        run_sct_eval(cfg_path, detector=_Det15(), dataset_dir=prepared_dir)

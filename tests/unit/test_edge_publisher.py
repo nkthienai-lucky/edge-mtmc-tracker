@@ -1568,3 +1568,75 @@ def test_edge_worker_rejects_cmc_with_mod_gate_and_mismatched_frame_rate(tmp_pat
     )
     w_matched = EdgeWorker.from_config(matched_cfg)
     assert w_matched._trackers["cam_01"].frame_rate == pytest.approx(15.0)
+
+
+def test_edge_worker_rejects_duplicate_cam_ids_and_boolean_numeric_params(tmp_path: Path) -> None:
+    # 1. Duplicate cam_id rejected in __init__ and from_config.
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        EdgeWorker(
+            cameras=[
+                {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"},
+                {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/2"},
+            ],
+            detector=ColorBoxDetector(),
+            metrics_port=None,
+        )
+
+    dup_cfg = tmp_path / "dup_cams.yaml"
+    dup_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"target_fps": 15.0, "metrics_port": None},
+                "detector": {"type": "color_box"},
+                "cameras": [
+                    {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"},
+                    {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/2"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="[Dd]uplicate"):
+        EdgeWorker.from_config(dup_cfg)
+
+    # 2. bool rejected on target_fps, publish_hz, heartbeat_interval_sec, metrics_port in __init__.
+    cams = [{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}]
+    for field, bad_bool in (
+        ("target_fps", True),
+        ("target_fps", False),
+        ("publish_hz", True),
+        ("heartbeat_interval_sec", True),
+        ("metrics_port", True),
+        ("metrics_port", False),
+    ):
+        kwargs: dict[str, object] = {
+            "cameras": cams,
+            "detector": ColorBoxDetector(),
+            "metrics_port": None,
+            field: bad_bool,
+        }
+        with pytest.raises(TypeError):
+            EdgeWorker(**kwargs)  # type: ignore[arg-type]
+
+    # 3. YAML bool / bad-type numeric worker fields rejected in from_config() before float()/int() cast.
+    for worker_patch in (
+        {"target_fps": True, "metrics_port": None},
+        {"publish_hz": False, "metrics_port": None},
+        {"heartbeat_interval_sec": True, "metrics_port": None},
+        {"target_fps": 15.0, "metrics_port": True},
+        {"target_fps": 15.0, "metrics_port": False},
+        {"target_fps": 15.0, "metrics_port": 9101.5},
+    ):
+        bad_worker_cfg = tmp_path / "bad_worker.yaml"
+        bad_worker_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "worker": worker_patch,
+                    "detector": {"type": "color_box"},
+                    "cameras": cams,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(TypeError):
+            EdgeWorker.from_config(bad_worker_cfg)

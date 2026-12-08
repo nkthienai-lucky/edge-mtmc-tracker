@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
@@ -109,6 +109,23 @@ def _validate_float(
     return val
 
 
+def _has_bool_element(value: Any) -> bool:
+    """Return True if value is or contains a bool, np.bool_, or boolean ndarray."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.bool_):
+            return True
+        if value.dtype == np.dtype("O"):
+            return any(_has_bool_element(item) for item in value.flat)
+        return False
+    if isinstance(value, (str, bytes, bytearray, range, memoryview)):
+        return False
+    if isinstance(value, Sequence):
+        return any(_has_bool_element(item) for item in value)
+    return False
+
+
 def _validate_seq_name(seq_name: str) -> str:
     """Validate sequence identifier for safe flat file naming."""
     if not isinstance(seq_name, str) or not seq_name:
@@ -209,6 +226,13 @@ def filter_cmc_mask_boxes(detections: Detection, *, min_conf: float) -> np.ndarr
     if not isinstance(detections, Detection):
         raise TypeError(f"detections must be Detection, got {type(detections).__name__}")
 
+    if (
+        _has_bool_element(detections.xyxy)
+        or _has_bool_element(detections.conf)
+        or _has_bool_element(detections.cls_id)
+    ):
+        raise TypeError("detections arrays must be numeric, not boolean")
+
     xyxy_raw = np.asarray(detections.xyxy)
     conf_raw = np.asarray(detections.conf)
     cls_raw = np.asarray(detections.cls_id)
@@ -219,12 +243,6 @@ def filter_cmc_mask_boxes(detections: Detection, *, min_conf: float) -> np.ndarr
         raise ValueError("detections.conf and detections.cls_id must be 1D arrays")
     if len(conf_raw) != len(xyxy_raw) or len(cls_raw) != len(xyxy_raw):
         raise ValueError("detections arrays must have identical leading length")
-    if (
-        np.issubdtype(xyxy_raw.dtype, np.bool_)
-        or np.issubdtype(conf_raw.dtype, np.bool_)
-        or np.issubdtype(cls_raw.dtype, np.bool_)
-    ):
-        raise TypeError("detections arrays must be numeric, not boolean")
 
     if len(xyxy_raw) == 0:
         return np.zeros((0, 4), dtype=np.float32)
@@ -236,7 +254,7 @@ def filter_cmc_mask_boxes(detections: Detection, *, min_conf: float) -> np.ndarr
     positive_area = (xyxy[:, 2] > xyxy[:, 0]) & (xyxy[:, 3] > xyxy[:, 1])
     conf_ok = conf >= min_conf_val
 
-    if np.issubdtype(cls_raw.dtype, np.floating):
+    if np.issubdtype(cls_raw.dtype, np.floating) or cls_raw.dtype == np.dtype("O"):
         cls_ok = np.array(
             [
                 math.isfinite(float(c))
@@ -436,9 +454,9 @@ class SparseOpticalFlowCMC:
         if dets_xyxy is None:
             return mask
 
-        boxes = np.asarray(dets_xyxy)
-        if np.issubdtype(boxes.dtype, np.bool_):
+        if _has_bool_element(dets_xyxy):
             raise TypeError("dets_xyxy must be numeric, not boolean")
+        boxes = np.asarray(dets_xyxy)
         if boxes.ndim != 2 or boxes.shape[1] != 4:
             raise ValueError(f"dets_xyxy must have shape (N, 4), got {boxes.shape}")
         if len(boxes) == 0:
@@ -624,9 +642,20 @@ class SparseOpticalFlowCMC:
                 "invalid_affine", curr_small, curr_bg_mask, orig_shape, frame_id, ts_ms
             )
 
+        m_out = np.ascontiguousarray(m_arr, dtype=np.float32)
+        if not np.isfinite(m_out).all():
+            return self._fallback_with_prev(
+                "invalid_affine", curr_small, curr_bg_mask, orig_shape, frame_id, ts_ms
+            )
+        det_out = float(np.linalg.det(m_out[:, :2].astype(np.float64)))
+        if not math.isfinite(det_out) or det_out <= _MIN_AFFINE_DET:
+            return self._fallback_with_prev(
+                "invalid_affine", curr_small, curr_bg_mask, orig_shape, frame_id, ts_ms
+            )
+
         self._last_fallback_reason = None
         self._update_prev(curr_small, curr_bg_mask, orig_shape, frame_id, ts_ms)
-        return np.ascontiguousarray(m_arr, dtype=np.float32)
+        return m_out
 
 
 def compute_cmc_cache_key(meta: Mapping[str, Any]) -> str:
@@ -693,8 +722,17 @@ class SparseOpticalFlowCMCCache:
         self._cache_dir = Path(cache_dir)
         self._expected_meta = _validate_cmc_meta(expected_meta)
         if cache_key is not None:
-            if not isinstance(cache_key, str) or not cache_key:
-                raise ValueError(f"cache_key must be a non-empty string, got {cache_key!r}")
+            if (
+                not isinstance(cache_key, str)
+                or not cache_key
+                or "/" in cache_key
+                or "\\" in cache_key
+                or ".." in cache_key
+                or cache_key == "."
+            ):
+                raise ValueError(
+                    f"cache_key must be a safe non-empty identifier without path separators, got {cache_key!r}"
+                )
             self._cache_key = cache_key
         else:
             self._cache_key = compute_cmc_cache_key(self._expected_meta)
