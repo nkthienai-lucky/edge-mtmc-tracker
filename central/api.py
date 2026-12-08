@@ -6,7 +6,7 @@ import asyncio
 import math
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
@@ -118,13 +118,16 @@ def create_app(
         topology = associator.st_graph.topology
 
     resolved_associator = associator
+    owned_qdrant_gallery: QdrantVectorGallery | None = None
     if resolved_associator is None and (enable_mtmc or qdrant_url is not None):
         st_graph = SpatioTemporalGraph(topology=topology)
-        gallery = (
-            QdrantVectorGallery(url=qdrant_url, logger=logger, auto_connect=True)
-            if qdrant_url is not None
-            else InMemoryVectorGallery()
-        )
+        if qdrant_url is not None:
+            owned_qdrant_gallery = QdrantVectorGallery(
+                url=qdrant_url, logger=logger, auto_connect=True
+            )
+            gallery = owned_qdrant_gallery
+        else:
+            gallery = InMemoryVectorGallery()
         resolved_associator = OnlineMTMCAssociator(
             st_graph=st_graph,
             gallery=gallery,
@@ -190,8 +193,13 @@ def create_app(
                 except asyncio.CancelledError:
                     pass
             finally:
-                if enable_nats:
-                    await consumer.stop()
+                try:
+                    if enable_nats:
+                        await consumer.stop()
+                finally:
+                    if owned_qdrant_gallery is not None:
+                        with suppress(Exception):
+                            owned_qdrant_gallery.close()
 
     app_instance = FastAPI(title="Edge-MTMC Central Server", version="0.1.0", lifespan=lifespan)
     app_instance.state.store = store

@@ -216,12 +216,20 @@ class TrackStore:
             return [wx, wy], "world", (wx, wy)
         return [float(foot_xy[0]), float(foot_xy[1])], "pixel", None
 
+    def _sorted_local_tracklets_unlocked(
+        self, grec: GlobalTrackRecord
+    ) -> list[LocalTrackletRecord]:
+        return sorted(
+            (
+                self._local_tracklets[uid]
+                for uid in grec.local_uids
+                if uid in self._local_tracklets
+            ),
+            key=lambda r: (r.start_ts_ms, r.end_ts_ms, r.cam_id, r.local_id),
+        )
+
     def _refresh_global_record_unlocked(self, grec: GlobalTrackRecord) -> None:
-        lrecs = [
-            self._local_tracklets[uid]
-            for uid in grec.local_uids
-            if uid in self._local_tracklets
-        ]
+        lrecs = self._sorted_local_tracklets_unlocked(grec)
         if not lrecs:
             return
         grec.first_seen_ms = min(r.start_ts_ms for r in lrecs)
@@ -396,6 +404,7 @@ class TrackStore:
                     local_rec.start_ts_ms = min(local_rec.start_ts_ms, ev.ts_ms)
                     local_rec.end_ts_ms = max(local_rec.end_ts_ms, ev.ts_ms)
                     local_rec.received_ms = max(local_rec.received_ms, now_ms)
+                    local_rec.status = "active"
                     local_rec.coord_space = coord_space
                 if point is not None:
                     local_rec.append_point(ev.ts_ms, point, avoid_dup_ts=True)
@@ -497,6 +506,7 @@ class TrackStore:
                 local_rec.start_ts_ms = min(local_rec.start_ts_ms, ev.ts_ms)
                 local_rec.end_ts_ms = max(local_rec.end_ts_ms, ev.ts_ms)
                 local_rec.received_ms = max(local_rec.received_ms, now_ms)
+                local_rec.status = "active"
                 if world_xy_tuple is not None and local_rec.coord_space != "world":
                     local_rec.coord_space = "world"
 
@@ -621,14 +631,7 @@ class TrackStore:
 
             grec = self._global_tracks.get(gid)
             if grec is not None and grec.local_uids:
-                lrecs = sorted(
-                    (
-                        self._local_tracklets[uid]
-                        for uid in grec.local_uids
-                        if uid in self._local_tracklets
-                    ),
-                    key=lambda r: (r.start_ts_ms, r.end_ts_ms, r.cam_id, r.local_id),
-                )
+                lrecs = self._sorted_local_tracklets_unlocked(grec)
                 cam_history = _dedup_consecutive([r.cam_id for r in lrecs]) if lrecs else []
             else:
                 cam_history = []
@@ -665,14 +668,7 @@ class TrackStore:
         return views
 
     def _build_closed_view_unlocked(self, grec: GlobalTrackRecord) -> _AggregatedView:
-        lrecs = sorted(
-            (
-                self._local_tracklets[uid]
-                for uid in grec.local_uids
-                if uid in self._local_tracklets
-            ),
-            key=lambda r: (r.start_ts_ms, r.end_ts_ms, r.cam_id, r.local_id),
-        )
+        lrecs = self._sorted_local_tracklets_unlocked(grec)
         latest = (
             max(lrecs, key=lambda r: (r.end_ts_ms, r.received_ms, r.cam_id, r.local_id))
             if lrecs
@@ -773,14 +769,7 @@ class TrackStore:
                     details={"global_id": global_id},
                 )
 
-            lrecs = sorted(
-                (
-                    self._local_tracklets[uid]
-                    for uid in grec.local_uids
-                    if uid in self._local_tracklets
-                ),
-                key=lambda r: (r.start_ts_ms, r.end_ts_ms, r.cam_id, r.local_id),
-            )
+            lrecs = self._sorted_local_tracklets_unlocked(grec)
             if not lrecs:
                 raise AppError(
                     ErrorCode.CV_API_002,
@@ -873,14 +862,7 @@ class TrackStore:
             for hit in hits:
                 grec = self._global_tracks.get(hit.global_id)
                 if grec is not None and grec.local_uids:
-                    lrecs = sorted(
-                        (
-                            self._local_tracklets[uid]
-                            for uid in grec.local_uids
-                            if uid in self._local_tracklets
-                        ),
-                        key=lambda r: (r.start_ts_ms, r.end_ts_ms, r.cam_id, r.local_id),
-                    )
+                    lrecs = self._sorted_local_tracklets_unlocked(grec)
                     cam_history = _dedup_consecutive([r.cam_id for r in lrecs]) or [hit.cam_id]
                 else:
                     cam_history = [hit.cam_id]

@@ -468,11 +468,15 @@ def test_run_mtmc_eval_online_chronological_heap_and_stratified_latency(
     orig_process = OnlineMTMCAssociator.process_keyframe
 
     def _spy_observe(self: Any, cam_id: str, local_id: int, cls_id: int, cls_name: str, ts_ms: int, *args: Any, **kwargs: Any) -> None:
-        observed_by_instance.setdefault(id(self), []).append((int(ts_ms), cam_id))
+        observed_by_instance.setdefault(id(self), []).append(
+            (int(kwargs.get("received_ms", ts_ms)), cam_id)
+        )
         return orig_observe(self, cam_id, local_id, cls_id, cls_name, ts_ms, *args, **kwargs)
 
     def _spy_process(self: Any, **kwargs: Any) -> str:
-        observed_by_instance.setdefault(id(self), []).append((int(kwargs["ts_ms"]), str(kwargs["cam_id"])))
+        observed_by_instance.setdefault(id(self), []).append(
+            (int(kwargs["received_ms"]), str(kwargs["cam_id"]))
+        )
         return orig_process(self, **kwargs)
 
     monkeypatch.setattr(OnlineMTMCAssociator, "observe_tracklet_state", _spy_observe)
@@ -827,3 +831,116 @@ def test_simulate_gate_fails_fast_when_sharpness_weight_nonzero() -> None:
             available_embeddings={},
             collect_missing_from_gate=True,
         )
+
+
+def test_replay_online_chronological_preserves_fallback_and_closed_timestamps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eval.run_mtmc_eval import (
+        _CameraPipelineOutput,
+        _CommittedKeyframe,
+        _replay_online_chronological,
+    )
+    from tracking.mtmc.online_associator import OnlineAssociatorConfig, OnlineMTMCAssociator
+    from tracking.mtmc.pooling import QualityWeightedPooler
+    from tracking.mtmc.topology import CameraTopology, SpatioTemporalGraph
+    from tracking.types import ClosedTrackEvent
+
+    eye3 = np.eye(3, dtype=float).tolist()
+    topology = CameraTopology.from_dict(
+        {
+            "cameras": {"C01": {"homography_3x3": eye3}},
+            "overlap_pairs": [],
+            "transition_edges": [],
+        }
+    )
+    st_graph = SpatioTemporalGraph(topology=topology, use_cross_cam_st=False)
+    pooler = QualityWeightedPooler(expected_dim=512)
+    gallery = InMemoryVectorGallery(embedding_dim=512)
+
+    emb1 = np.zeros(512, dtype=np.float32)
+    emb1[0] = 1.0
+    emb2 = np.zeros(512, dtype=np.float32)
+    emb2[1] = 1.0
+
+    # local_id=1: fallback captured at ts_ms=100, closed at frame 25 (dispatch ts_ms=2400 > end_ts_ms=400)
+    # local_id=2: fallback captured at ts_ms=1900, flushed at seq_length=30 (last_ts_ms=2900 > end_ts_ms=2100)
+    kfs = [
+        _CommittedKeyframe(
+            cam_id="C01",
+            local_id=1,
+            cls_id=2,
+            cls_name="car",
+            frame_id=2,
+            ts_ms=100,
+            trigger_reason="FALLBACK_ON_CLOSE",
+            quality_score=0.55,
+            occlusion_iou=0.0,
+            world_xy=(30.0, 40.0),
+            embedding=emb1,
+            is_fallback=True,
+        ),
+        _CommittedKeyframe(
+            cam_id="C01",
+            local_id=2,
+            cls_id=2,
+            cls_name="car",
+            frame_id=20,
+            ts_ms=1900,
+            trigger_reason="FALLBACK_ON_CLOSE",
+            quality_score=0.60,
+            occlusion_iou=0.0,
+            world_xy=(50.0, 60.0),
+            embedding=emb2,
+            is_fallback=True,
+        ),
+    ]
+    cev1 = ClosedTrackEvent(local_id=1, start_ts_ms=0, end_ts_ms=400, total_frames=5)
+    cev2 = ClosedTrackEvent(local_id=2, start_ts_ms=1800, end_ts_ms=2100, total_frames=4)
+    cam_out = _CameraPipelineOutput(
+        cam_id="C01",
+        fps=10.0,
+        seq_length=30,
+        frame_wh=(320, 240),
+        det_cache_hit=True,
+        reid_cache_hit=True,
+        reid_forward_passes=2,
+        reid_skipped_boxes=0,
+        wire_bytes=0,
+        frame_tracks=[(25, 2400, [], [cev1])],
+        flushed_closed=[cev2],
+        keyframes=kfs,
+        tracklet_summaries=[],
+        unembedded_local_ids=[],
+    )
+
+    kf_calls: dict[int, tuple[int, int | None]] = {}
+    closed_calls: dict[int, int | None] = {}
+    orig_process = OnlineMTMCAssociator.process_keyframe
+    orig_closed = OnlineMTMCAssociator.mark_closed
+
+    def _spy_process(self: Any, **kwargs: Any) -> str:
+        kf_calls[int(kwargs["local_id"])] = (int(kwargs["ts_ms"]), kwargs.get("received_ms"))
+        return orig_process(self, **kwargs)
+
+    def _spy_closed(self: Any, cam_id: str, local_id: int, *, end_ts_ms: int | None = None) -> None:
+        closed_calls[int(local_id)] = end_ts_ms
+        return orig_closed(self, cam_id, local_id, end_ts_ms=end_ts_ms)
+
+    monkeypatch.setattr(OnlineMTMCAssociator, "process_keyframe", _spy_process)
+    monkeypatch.setattr(OnlineMTMCAssociator, "mark_closed", _spy_closed)
+
+    _replay_online_chronological(
+        cam_outputs={"C01": cam_out},
+        topology=topology,
+        st_graph=st_graph,
+        pooler=pooler,
+        gallery=gallery,
+        online_cfg=OnlineAssociatorConfig(use_cross_cam_st=False),
+        record_ge_100=False,
+    )
+
+    assert kf_calls == {1: (100, 2400), 2: (1900, 2900)}
+    assert closed_calls == {1: 400, 2: 2100}
+    by_local = {e.local_id: (e.start_ts_ms, e.end_ts_ms, e.received_ms) for e in gallery.entries()}
+    assert by_local == {1: (100, 400, 2400), 2: (1900, 2100, 2900)}

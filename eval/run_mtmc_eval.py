@@ -1198,7 +1198,7 @@ def _replay_online_chronological(
                 cam_id=kf.cam_id,
                 local_id=kf.local_id,
                 cls_name=kf.cls_name,
-                ts_ms=ts_ms,
+                ts_ms=kf.ts_ms,
                 embedding=emb_f16,
                 quality_score=kf.quality_score,
                 is_occluded=is_occ,
@@ -1216,7 +1216,7 @@ def _replay_online_chronological(
             final_gid = associator.get_global_id(cam_id, cev.local_id)
             if final_gid is not None:
                 uid_to_gid[f"{cam_id}:{cev.local_id}#1"] = final_gid
-            associator.mark_closed(cam_id, cev.local_id, end_ts_ms=ts_ms)
+            associator.mark_closed(cam_id, cev.local_id, end_ts_ms=cev.end_ts_ms)
 
     return uid_to_gid, all_latencies_ms, ge_100_latencies_ms
 

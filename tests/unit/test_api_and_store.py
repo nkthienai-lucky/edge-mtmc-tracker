@@ -1341,3 +1341,106 @@ transition_edges:
         )
         assert r_search_down.status_code == 503
         assert r_search_down.json()["error"]["code"] == "CV_MTMC_002"
+
+
+def test_create_app_closes_owned_qdrant_gallery_on_shutdown(monkeypatch) -> None:
+    close_calls: list[str] = []
+
+    class FakeOwnedGallery:
+        def __init__(self, *, url: str | None = None, logger=None, auto_connect: bool = True) -> None:
+            self.url = url
+            self.closed = False
+
+        @property
+        def is_healthy(self) -> bool:
+            return True
+
+        def size(self) -> int:
+            return 0
+
+        def close(self) -> None:
+            self.closed = True
+            close_calls.append(str(self.url))
+
+    monkeypatch.setattr("central.api.QdrantVectorGallery", FakeOwnedGallery)
+
+    app_owned = create_app(
+        enable_nats=False,
+        qdrant_url="http://127.0.0.1:6333",
+        cleanup_interval_sec=10.0,
+    )
+    with TestClient(app_owned):
+        assert close_calls == []
+    assert close_calls == ["http://127.0.0.1:6333"]
+
+
+def test_store_resets_local_tracklet_status_active_after_concurrent_evict(monkeypatch) -> None:
+    now_holder = [1000]
+    topo = CameraTopology.from_dict(
+        {"cameras": {"C01": {}, "C02": {}}, "overlap_pairs": [["C01", "C02"]], "transition_edges": []}
+    )
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topo, use_cross_cam_st=False),
+        gallery=InMemoryVectorGallery(),
+    )
+    store = TrackStore(
+        track_ttl_ms=500,
+        clock_ms=lambda: now_holder[0],
+        associator=associator,
+    )
+    _, emb_b64 = _make_unit_emb(seed=41)
+
+    store.apply_update(_make_update(cam_id="C01", local_id=1, ts_ms=1000, foot_xy=[1.0, 2.0]))
+    gid = store.apply_keyframe(
+        _make_keyframe(cam_id="C01", local_id=1, cls_name="car", ts_ms=1000, emb_b64=emb_b64)
+    )
+
+    # Second camera keeps the same global_id alive when C01:1 expires by TTL
+    now_holder[0] = 1400
+    store.apply_update(_make_update(cam_id="C02", local_id=2, ts_ms=1400, foot_xy=[1.0, 2.0]))
+    gid_c02 = store.apply_keyframe(
+        _make_keyframe(cam_id="C02", local_id=2, cls_name="car", ts_ms=1400, emb_b64=emb_b64)
+    )
+    assert gid_c02 == gid
+
+    # Simulate concurrent evict_expired() running while apply_keyframe holds no lock across I/O
+    orig_process = associator.process_keyframe
+    evict_counts: list[int] = []
+
+    def _process_with_concurrent_evict(**kwargs):
+        res = orig_process(**kwargs)
+        evict_counts.append(store.evict_expired())
+        return res
+
+    monkeypatch.setattr(associator, "process_keyframe", _process_with_concurrent_evict)
+    now_holder[0] = 1600
+    gid2 = store.apply_keyframe(
+        _make_keyframe(cam_id="C01", local_id=1, cls_name="car", ts_ms=1600, emb_b64=emb_b64)
+    )
+    assert gid2 == gid
+    assert evict_counts == [1]
+    by_cam_after_kf = {
+        lt.cam_id: lt.status for lt in store.get_global_track_detail(gid).local_tracklets
+    }
+    assert by_cam_after_kf == {"C01": "active", "C02": "active"}
+
+    # Same concurrent race during apply_update: C01:1 expired in active_tracks while C02:2 stays alive
+    now_holder[0] = 1700
+    store.apply_update(_make_update(cam_id="C01", local_id=1, ts_ms=1700, foot_xy=[2.0, 3.0]))
+    now_holder[0] = 2000
+    store.apply_update(_make_update(cam_id="C02", local_id=2, ts_ms=2000, foot_xy=[1.0, 2.0]))
+    orig_observe = associator.observe_tracklet_state
+    evict_counts.clear()
+
+    def _observe_with_concurrent_evict(*args, **kwargs):
+        orig_observe(*args, **kwargs)
+        evict_counts.append(store.evict_expired())
+
+    monkeypatch.setattr(associator, "observe_tracklet_state", _observe_with_concurrent_evict)
+    now_holder[0] = 2300
+    store.apply_update(_make_update(cam_id="C01", local_id=1, ts_ms=2300, foot_xy=[3.0, 4.0]))
+    assert evict_counts == [1]
+    by_cam_after_upd = {
+        lt.cam_id: lt.status for lt in store.get_global_track_detail(gid).local_tracklets
+    }
+    assert by_cam_after_upd == {"C01": "active", "C02": "active"}
