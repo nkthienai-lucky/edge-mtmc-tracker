@@ -8,7 +8,7 @@ import math
 import os
 import signal
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -24,8 +24,10 @@ from prometheus_client import CollectorRegistry, Counter, Gauge, start_http_serv
 from common.errors import ErrorCode
 from common.logging import StructuredLogger, get_logger
 from common.schemas import (
+    CoordSpace,
     EdgeHeartbeatEvent,
     TrackletClosedEvent,
+    TrackletKeyframeEvent,
     TrackletObject,
     TrackletUpdateEvent,
 )
@@ -34,6 +36,20 @@ from edge.detectors.color_box_detector import ColorBoxDetector
 from edge.detectors.ultralytics_detector import UltralyticsDetector
 from edge.ingest import FrameSource, RTSPThreadedSource
 from edge.publisher import EdgeNATSPublisher
+from tracking.mtmc.topology import CameraTopology
+from tracking.reid.embedder import (
+    BaseReIDEmbedder,
+    create_reid_embedder,
+    detect_embedding_collapse,
+    encode_embedding_f16_b64,
+    extract_bbox_crop,
+    normalize_and_validate_embeddings,
+)
+from tracking.reid.quality_gate import (
+    FallbackKeyframeCandidate,
+    LazyQualityGate,
+    QualityGateConfig,
+)
 from tracking.sct.base import BaseTracker
 from tracking.sct.factory import create_tracker
 from tracking.types import ClosedTrackEvent, Detection, FramePacket, TrackState
@@ -53,7 +69,28 @@ except ImportError:  # pragma: no cover - dependency declared in pyproject.toml
 
 _FPS_WINDOW_SEC = 2.0
 _METRICS_SHUTDOWN_TIMEOUT_SEC = 2.0
+_MAX_FALLBACK_CROPS = 256
+_REID_EMBEDDING_DIM = 512
 _UNSET = object()
+
+
+@dataclass(slots=True)
+class _PendingReIDItem:
+    """Intermediate Re-ID candidate queued for batched extraction in the current tick/flush."""
+
+    kind: str  # "active" | "fallback"
+    pkt_idx: int
+    cam_id: str
+    local_id: int
+    cls_name: str
+    frame_id: int
+    ts_ms: int
+    trigger_reason: Any
+    quality_score: float
+    occlusion_iou: float
+    world_xy: list[float] | None
+    crop_bgr: np.ndarray
+    closed_event: ClosedTrackEvent | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +203,9 @@ class EdgeWorker:
         logger: StructuredLogger | None = None,
         source_factory: Callable[[str, str, int, StructuredLogger], FrameSource] | None = None,
         mod_gate_factory: Callable[[str], MOG2MotionGate] | None = None,
+        reid_embedder: BaseReIDEmbedder | None = None,
+        lazy_gate_factory: Callable[[str], LazyQualityGate] | None = None,
+        topology: CameraTopology | None = None,
     ) -> None:
         self._cameras = _normalize_cameras(cameras)
         self._cam_ids = [cam.cam_id for cam in self._cameras]
@@ -204,6 +244,23 @@ class EdgeWorker:
                         f"mod_gate cannot be enabled together with frame-BGR/CMC tracker on {cam_id!r}"
                     )
         self._last_motion_active: bool = True
+
+        self._reid_embedder: BaseReIDEmbedder | None = reid_embedder
+        if lazy_gate_factory is not None:
+            self._lazy_gates: dict[str, LazyQualityGate] | None = {
+                cam.cam_id: lazy_gate_factory(cam.cam_id) for cam in self._cameras
+            }
+        elif reid_embedder is not None:
+            self._lazy_gates = {cam.cam_id: LazyQualityGate() for cam in self._cameras}
+        else:
+            self._lazy_gates = None
+        self._topology: CameraTopology | None = topology
+        self._max_fallback_crops = _MAX_FALLBACK_CROPS
+        self._fallback_crops: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
+        self._pending_batch_keyframes: dict[
+            int, tuple[list[TrackletKeyframeEvent], list[TrackletKeyframeEvent]]
+        ] = {}
+        self._pending_batch_world_xy: dict[tuple[int, int], list[float] | None] = {}
 
         make_source = (
             source_factory
@@ -251,6 +308,33 @@ class EdgeWorker:
             "Current GPU VRAM used by this edge worker process in MiB",
             registry=self.registry,
         )
+        self._reid_forward_passes_counter = Counter(
+            "edge_reid_forward_passes_total",
+            "Total Re-ID crops forwarded through the embedder per camera",
+            ("cam_id",),
+            registry=self.registry,
+        )
+        self._reid_skipped_counter = Counter(
+            "edge_reid_skipped_total",
+            "Total active track evaluations skipped by LazyQualityGate per camera",
+            ("cam_id",),
+            registry=self.registry,
+        )
+        self._reid_collapse_warnings_counter = Counter(
+            "edge_reid_collapse_warnings_total",
+            "Total Re-ID embedding collapse warnings detected across worker batches",
+            registry=self.registry,
+        )
+        self._homography_oob_counter = Counter(
+            "edge_homography_out_of_bounds_total",
+            "Total foot-point homography projections rejected as out-of-bounds per camera",
+            ("cam_id",),
+            registry=self.registry,
+        )
+        for cam_id in self._cam_ids:
+            self._reid_forward_passes_counter.labels(cam_id=cam_id)
+            self._reid_skipped_counter.labels(cam_id=cam_id)
+            self._homography_oob_counter.labels(cam_id=cam_id)
 
         self._publisher = EdgeNATSPublisher(
             nats_url=nats_url,
@@ -291,6 +375,9 @@ class EdgeWorker:
         det_cfg = cfg.get("detector") or {}
         trk_cfg = cfg.get("tracker")
         mod_gate_cfg = cfg.get("mod_gate")
+        reid_cfg = cfg.get("reid")
+        lazy_reid_cfg = cfg.get("lazy_reid")
+        topology_path_raw = cfg.get("topology_path")
 
         detector_type = (
             detector_type_override
@@ -333,6 +420,68 @@ class EdgeWorker:
 
                 mod_gate_factory = _make_mod_gate
 
+        reid_embedder: BaseReIDEmbedder | None = None
+        if reid_cfg is not None:
+            if not isinstance(reid_cfg, Mapping):
+                raise TypeError(
+                    f"reid config must be a YAML mapping, got {type(reid_cfg).__name__}"
+                )
+            reid_enabled = reid_cfg.get("enabled", True)
+            if not isinstance(reid_enabled, bool):
+                raise TypeError(
+                    f"reid.enabled must be a bool, got {type(reid_enabled).__name__}"
+                )
+            if reid_enabled:
+                reid_embedder = create_reid_embedder(
+                    {k: v for k, v in reid_cfg.items() if k != "enabled"}
+                )
+
+        lazy_gate_factory: Callable[[str], LazyQualityGate] | None = None
+        if lazy_reid_cfg is not None:
+            if not isinstance(lazy_reid_cfg, Mapping):
+                raise TypeError(
+                    f"lazy_reid config must be a YAML mapping, got {type(lazy_reid_cfg).__name__}"
+                )
+            exit_rois_by_cam = lazy_reid_cfg.get("exit_rois_by_cam")
+            base_gate_kwargs = {
+                k: v for k, v in lazy_reid_cfg.items() if k != "exit_rois_by_cam"
+            }
+            # Eagerly validate config before constructing per-camera gates.
+            QualityGateConfig(**base_gate_kwargs)
+            per_cam_gate_configs: dict[str, QualityGateConfig] = {}
+            if exit_rois_by_cam is not None:
+                if not isinstance(exit_rois_by_cam, Mapping):
+                    raise TypeError(
+                        "lazy_reid.exit_rois_by_cam must be a mapping of cam_id -> polygons"
+                    )
+                for cam_key, rois in exit_rois_by_cam.items():
+                    per_cam_gate_configs[str(cam_key)] = QualityGateConfig(
+                        **{**base_gate_kwargs, "exit_rois": rois}
+                    )
+
+            def _make_lazy_gate(cam_id: str) -> LazyQualityGate:
+                gate_cfg = per_cam_gate_configs.get(cam_id)
+                if gate_cfg is None:
+                    gate_cfg = QualityGateConfig(**base_gate_kwargs)
+                return LazyQualityGate(gate_cfg)
+
+            lazy_gate_factory = _make_lazy_gate
+
+        topology: CameraTopology | None = None
+        if topology_path_raw is not None:
+            if isinstance(topology_path_raw, bool) or not isinstance(
+                topology_path_raw, (str, Path)
+            ):
+                raise TypeError(
+                    f"topology_path must be a string or Path, got {type(topology_path_raw).__name__}"
+                )
+            topo_path = Path(topology_path_raw)
+            if not topo_path.is_file() and not topo_path.is_absolute():
+                rel_candidate = Path(config_path).parent / topo_path
+                if rel_candidate.is_file():
+                    topo_path = rel_candidate
+            topology = CameraTopology.from_yaml(topo_path)
+
         if not isinstance(worker_cfg, Mapping):
             raise TypeError(f"worker config must be a YAML mapping, got {type(worker_cfg).__name__}")
 
@@ -356,6 +505,9 @@ class EdgeWorker:
             detector=detector,
             tracker_factory=_make_tracker,
             mod_gate_factory=mod_gate_factory,
+            reid_embedder=reid_embedder,
+            lazy_gate_factory=lazy_gate_factory,
+            topology=topology,
             edge_node_id=str(cfg.get("edge_node_id", "edge-box-01")),
             nats_url=str(nats_cfg.get("url", "nats://localhost:4222")),
             stream_name=str(nats_cfg.get("stream_name", "MTMC")),
@@ -416,10 +568,188 @@ class EdgeWorker:
                 packets_to_detect.append((idx, pkt))
         return any_motion_triggered, packets_to_detect
 
+    def _project_world_xy(
+        self,
+        cam_id: str,
+        foot_xy: tuple[float, float],
+        *,
+        count_oob: bool = True,
+    ) -> list[float] | None:
+        if self._topology is None or not self._topology.has_homography(cam_id):
+            return None
+        projected = self._topology.project_foot_to_world(cam_id, foot_xy)
+        if projected is None:
+            if count_oob:
+                self._homography_oob_counter.labels(cam_id=cam_id).inc()
+            return None
+        return [float(projected[0]), float(projected[1])]
+
+    def _cache_fallback_crops(
+        self,
+        cam_id: str,
+        frame_bgr: np.ndarray,
+        updates: Sequence[FallbackKeyframeCandidate],
+    ) -> None:
+        for fb in updates:
+            crop = extract_bbox_crop(frame_bgr, fb.bbox_xywh)
+            if crop is None:
+                continue
+            key = (cam_id, fb.local_id)
+            if key in self._fallback_crops:
+                self._fallback_crops.move_to_end(key)
+            self._fallback_crops[key] = crop
+            while len(self._fallback_crops) > self._max_fallback_crops:
+                self._fallback_crops.popitem(last=False)
+
+    def _collect_closed_fallbacks(
+        self,
+        *,
+        pkt_idx: int,
+        cam_id: str,
+        closed_events: Sequence[ClosedTrackEvent],
+        pending_items: list[_PendingReIDItem],
+        active_keys: set[tuple[str, int]] | None = None,
+    ) -> None:
+        if self._lazy_gates is None or not closed_events:
+            return
+        gate = self._lazy_gates.get(cam_id)
+        if gate is None:
+            return
+        fallbacks, sent_counts = gate.on_tracks_closed(closed_events)
+        closed_by_id = {closed.local_id: closed for closed in closed_events}
+        for closed in closed_events:
+            closed.keyframes_sent = sent_counts.get(closed.local_id, closed.keyframes_sent)
+        fb_ids = {fb.local_id for fb in fallbacks}
+        for closed in closed_events:
+            if closed.local_id not in fb_ids:
+                self._fallback_crops.pop((cam_id, closed.local_id), None)
+        for fb in fallbacks:
+            crop = self._fallback_crops.pop((cam_id, fb.local_id), None)
+            if crop is None:
+                continue
+            if active_keys is not None and (cam_id, fb.local_id) in active_keys:
+                continue
+            world_xy = self._project_world_xy(cam_id, fb.foot_xy, count_oob=False)
+            pending_items.append(
+                _PendingReIDItem(
+                    kind="fallback",
+                    pkt_idx=pkt_idx,
+                    cam_id=cam_id,
+                    local_id=fb.local_id,
+                    cls_name=fb.cls_name,
+                    frame_id=fb.frame_id,
+                    ts_ms=fb.ts_ms,
+                    trigger_reason=fb.trigger_reason,
+                    quality_score=fb.quality_score,
+                    occlusion_iou=fb.occlusion_iou,
+                    world_xy=world_xy,
+                    crop_bgr=crop,
+                    closed_event=closed_by_id.get(fb.local_id),
+                )
+            )
+
+    def _run_reid_batch_sync(
+        self,
+        pending_items: Sequence[_PendingReIDItem],
+        *,
+        check_collapse: bool = True,
+        raise_on_extract_error: bool = False,
+    ) -> list[tuple[_PendingReIDItem, TrackletKeyframeEvent]]:
+        if not pending_items or self._reid_embedder is None:
+            return []
+
+        crops = [item.crop_bgr for item in pending_items]
+        try:
+            raw_embs = self._reid_embedder.extract_batch(crops)
+        except Exception as exc:
+            if raise_on_extract_error:
+                raise
+            self._log.warning(
+                f"Re-ID batch extraction failed: {exc}",
+                error_code=ErrorCode.CV_MTMC_001,
+                context={"batch_size": len(crops)},
+            )
+            return []
+
+        raw_arr = np.asarray(raw_embs, dtype=np.float32)
+        if raw_arr.ndim != 2 or raw_arr.shape[0] != len(pending_items):
+            if raise_on_extract_error:
+                raise ValueError(
+                    f"Re-ID embedder returned invalid shape {raw_arr.shape} for batch size {len(pending_items)}"
+                )
+            self._log.warning(
+                f"Re-ID embedder returned invalid shape {raw_arr.shape} for batch size {len(pending_items)}",
+                error_code=ErrorCode.CV_MTMC_001,
+                context={"batch_size": len(pending_items), "shape": list(raw_arr.shape)},
+            )
+            return []
+
+        for item in pending_items:
+            self._reid_forward_passes_counter.labels(cam_id=item.cam_id).inc()
+
+        normed_embs, valid_mask = normalize_and_validate_embeddings(
+            raw_arr, expected_dim=_REID_EMBEDDING_DIM
+        )
+
+        if check_collapse and bool(np.any(valid_mask)):
+            seen_tracks: set[tuple[str, int]] = set()
+            distinct_vecs: list[np.ndarray] = []
+            for idx, item in enumerate(pending_items):
+                if bool(valid_mask[idx]):
+                    trk_key = (item.cam_id, item.local_id)
+                    if trk_key not in seen_tracks:
+                        seen_tracks.add(trk_key)
+                        distinct_vecs.append(normed_embs[idx])
+            if len(distinct_vecs) >= 4:
+                collapsed, mean_cos = detect_embedding_collapse(np.stack(distinct_vecs, axis=0))
+                if collapsed:
+                    self._reid_collapse_warnings_counter.inc()
+                    self._log.warning(
+                        f"Re-ID embedding collapse detected (mean_cos={mean_cos:.4f})",
+                        error_code=ErrorCode.CV_MTMC_001,
+                        context={
+                            "mean_cos": round(mean_cos, 4),
+                            "distinct_tracks": len(distinct_vecs),
+                        },
+                    )
+
+        validated: list[tuple[_PendingReIDItem, TrackletKeyframeEvent]] = []
+        for idx, item in enumerate(pending_items):
+            if not bool(valid_mask[idx]):
+                self._log.warning(
+                    f"Invalid Re-ID embedding for {item.cam_id} local_id={item.local_id}",
+                    cam_id=item.cam_id,
+                    frame_id=item.frame_id,
+                    error_code=ErrorCode.CV_MTMC_001,
+                    context={"local_id": item.local_id},
+                )
+                continue
+            emb_b64 = encode_embedding_f16_b64(normed_embs[idx], expected_dim=_REID_EMBEDDING_DIM)
+            kf_ev = TrackletKeyframeEvent(
+                cam_id=item.cam_id,
+                local_id=item.local_id,
+                cls_name=item.cls_name,
+                frame_id=item.frame_id,
+                ts_ms=item.ts_ms,
+                trigger_reason=item.trigger_reason,
+                quality_score=item.quality_score,
+                occlusion_iou=item.occlusion_iou,
+                world_xy=item.world_xy,
+                emb_dim=_REID_EMBEDDING_DIM,
+                emb_dtype="float16",
+                emb_norm="l2",
+                emb_b64=emb_b64,
+            )
+            validated.append((item, kf_ev))
+        return validated
+
     def _process_batch_sync(
         self,
         packets: list[FramePacket],
     ) -> list[tuple[FramePacket, int, list[TrackState], list[ClosedTrackEvent]]]:
+        self._pending_batch_keyframes.clear()
+        self._pending_batch_world_xy.clear()
+
         any_motion_triggered, packets_to_detect = self._select_packets_to_detect(packets)
 
         detections_by_idx: dict[int, Detection] = {}
@@ -469,7 +799,86 @@ class EdgeWorker:
                     context={"reason": str(reason)},
                 )
 
+            pkt_id = id(pkt)
+            for trk in active_tracks:
+                self._pending_batch_world_xy[(pkt_id, trk.local_id)] = self._project_world_xy(
+                    pkt.cam_id, trk.foot_xy, count_oob=True
+                )
+
             batch_outputs.append((pkt, event_ts_ms, active_tracks, closed_events))
+
+        if self._reid_embedder is not None and self._lazy_gates is not None:
+            pending_items: list[_PendingReIDItem] = []
+            active_keys: set[tuple[str, int]] = set()
+            for pkt_idx, (pkt, event_ts_ms, active_tracks, closed_events) in enumerate(batch_outputs):
+                gate = self._lazy_gates[pkt.cam_id]
+                frame_h, frame_w = pkt.image_bgr.shape[:2]
+                candidates = gate.evaluate(
+                    active_tracks,
+                    frame_id=pkt.frame_id,
+                    ts_ms=event_ts_ms,
+                    frame_wh=(frame_w, frame_h),
+                    frame_bgr=pkt.image_bgr,
+                )
+                skipped_count = max(0, len(active_tracks) - len(candidates))
+                self._cache_fallback_crops(
+                    pkt.cam_id, pkt.image_bgr, gate.consume_fallback_updates()
+                )
+                pkt_id = id(pkt)
+                for cand in candidates:
+                    crop = extract_bbox_crop(pkt.image_bgr, cand.bbox_xywh)
+                    if crop is None:
+                        skipped_count += 1
+                        continue
+                    active_keys.add((pkt.cam_id, cand.local_id))
+                    pending_items.append(
+                        _PendingReIDItem(
+                            kind="active",
+                            pkt_idx=pkt_idx,
+                            cam_id=pkt.cam_id,
+                            local_id=cand.local_id,
+                            cls_name=cand.cls_name,
+                            frame_id=cand.frame_id,
+                            ts_ms=cand.ts_ms,
+                            trigger_reason=cand.trigger_reason,
+                            quality_score=cand.quality_score,
+                            occlusion_iou=cand.occlusion_iou,
+                            world_xy=self._pending_batch_world_xy.get((pkt_id, cand.local_id)),
+                            crop_bgr=crop,
+                        )
+                    )
+                if skipped_count > 0:
+                    self._reid_skipped_counter.labels(cam_id=pkt.cam_id).inc(skipped_count)
+
+                self._collect_closed_fallbacks(
+                    pkt_idx=pkt_idx,
+                    cam_id=pkt.cam_id,
+                    closed_events=closed_events,
+                    pending_items=pending_items,
+                    active_keys=active_keys,
+                )
+
+            results = self._run_reid_batch_sync(
+                pending_items, check_collapse=True, raise_on_extract_error=False
+            )
+            for item, kf_ev in results:
+                pkt_id = id(batch_outputs[item.pkt_idx][0])
+                active_kfs, fallback_kfs = self._pending_batch_keyframes.setdefault(
+                    pkt_id, ([], [])
+                )
+                if item.kind == "active":
+                    self._lazy_gates[item.cam_id].commit_keyframe(
+                        item.local_id,
+                        ts_ms=item.ts_ms,
+                        quality_score=item.quality_score,
+                        trigger_reason=item.trigger_reason,
+                    )
+                    self._fallback_crops.pop((item.cam_id, item.local_id), None)
+                    active_kfs.append(kf_ev)
+                else:
+                    assert item.closed_event is not None
+                    item.closed_event.keyframes_sent += 1
+                    fallback_kfs.append(kf_ev)
 
         self._last_motion_active = bool(
             any_motion_triggered
@@ -484,6 +893,41 @@ class EdgeWorker:
             if events:
                 flushed.append((cam_id, events))
         return flushed
+
+    def _flush_and_finalize_sync(
+        self,
+    ) -> tuple[list[TrackletKeyframeEvent], list[tuple[str, list[ClosedTrackEvent]]]]:
+        fallback_keyframes: list[TrackletKeyframeEvent] = []
+        try:
+            flushed = self._flush_all_trackers_sync()
+            if self._lazy_gates is not None and flushed:
+                pending_fallbacks: list[_PendingReIDItem] = []
+                for pkt_idx, (cam_id, closed_list) in enumerate(flushed):
+                    self._collect_closed_fallbacks(
+                        pkt_idx=pkt_idx,
+                        cam_id=cam_id,
+                        closed_events=closed_list,
+                        pending_items=pending_fallbacks,
+                    )
+                if pending_fallbacks and self._reid_embedder is not None:
+                    with suppress(Exception):
+                        results = self._run_reid_batch_sync(
+                            pending_fallbacks,
+                            check_collapse=False,
+                            raise_on_extract_error=True,
+                        )
+                        for item, kf_ev in results:
+                            assert item.closed_event is not None
+                            item.closed_event.keyframes_sent += 1
+                            fallback_keyframes.append(kf_ev)
+            return fallback_keyframes, flushed
+        finally:
+            if self._lazy_gates is not None:
+                for gate in self._lazy_gates.values():
+                    gate.reset()
+            self._fallback_crops.clear()
+            self._pending_batch_keyframes.clear()
+            self._pending_batch_world_xy.clear()
 
     def _sync_ingest_metrics(self, now: float) -> tuple[float, dict[str, float]]:
         per_cam_fps: dict[str, float] = {}
@@ -518,20 +962,31 @@ class EdgeWorker:
         per_cam_fps: Mapping[str, float],
     ) -> None:
         for pkt, event_ts_ms, active_tracks, closed_events in outputs:
+            pkt_id = id(pkt)
             cam_fps = per_cam_fps.get(pkt.cam_id, 0.0)
-            objects = [
-                TrackletObject(
-                    local_id=trk.local_id,
-                    cls_id=trk.cls_id,
-                    cls_name=trk.cls_name,
-                    conf=trk.conf,
-                    bbox_xywh=list(trk.bbox_xywh),
-                    foot_xy=list(trk.foot_xy),
-                    world_xy=None,
-                    is_occluded=trk.is_occluded,
+            has_homography = bool(
+                self._topology is not None and self._topology.has_homography(pkt.cam_id)
+            )
+            coord_space: CoordSpace = "world" if has_homography else "pixel"
+            objects: list[TrackletObject] = []
+            for trk in active_tracks:
+                cache_key = (pkt_id, trk.local_id)
+                if cache_key in self._pending_batch_world_xy:
+                    world_xy = self._pending_batch_world_xy.pop(cache_key)
+                else:
+                    world_xy = self._project_world_xy(pkt.cam_id, trk.foot_xy, count_oob=True)
+                objects.append(
+                    TrackletObject(
+                        local_id=trk.local_id,
+                        cls_id=trk.cls_id,
+                        cls_name=trk.cls_name,
+                        conf=trk.conf,
+                        bbox_xywh=list(trk.bbox_xywh),
+                        foot_xy=list(trk.foot_xy),
+                        world_xy=world_xy,
+                        is_occluded=trk.is_occluded,
+                    )
                 )
-                for trk in active_tracks
-            ]
             self._publisher.stage_update(
                 TrackletUpdateEvent(
                     cam_id=pkt.cam_id,
@@ -539,10 +994,15 @@ class EdgeWorker:
                     frame_id=pkt.frame_id,
                     ts_ms=event_ts_ms,
                     fps=float(cam_fps if cam_fps > 0.0 else pkt.fps),
-                    coord_space="pixel",
+                    coord_space=coord_space,
                     objects=objects,
                 )
             )
+            active_kfs, fallback_kfs = self._pending_batch_keyframes.pop(pkt_id, ([], []))
+            for kf in active_kfs:
+                self._publisher.queue_keyframe(kf)
+            for kf in fallback_kfs:
+                self._publisher.queue_keyframe(kf)
             for closed in closed_events:
                 self._publisher.queue_closed(
                     TrackletClosedEvent(
@@ -555,8 +1015,13 @@ class EdgeWorker:
                     )
                 )
 
+    def _warmup_models_sync(self) -> None:
+        self._detector.warmup()
+        if self._reid_embedder is not None:
+            self._reid_embedder.warmup()
+
     async def start(self) -> None:
-        """Start metrics server, single CUDA thread executor, detector warmup, sources, and NATS."""
+        """Start metrics server, single CUDA thread executor, detector/ReID warmup, sources, and NATS."""
         if self._started:
             return
 
@@ -572,7 +1037,7 @@ class EdgeWorker:
                 self._metrics_thread = thread
 
             self._gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="edge-gpu")
-            await loop.run_in_executor(self._gpu_executor, self._detector.warmup)
+            await loop.run_in_executor(self._gpu_executor, self._warmup_models_sync)
             for src in self._sources.values():
                 src.open()
             await self._publisher.connect()
@@ -596,10 +1061,12 @@ class EdgeWorker:
                 if executor is not None:
                     loop = asyncio.get_running_loop()
                     with suppress(Exception):
-                        flushed = await loop.run_in_executor(
+                        fallback_kfs, flushed = await loop.run_in_executor(
                             executor,
-                            self._flush_all_trackers_sync,
+                            self._flush_and_finalize_sync,
                         )
+                        for kf in fallback_kfs:
+                            self._publisher.queue_keyframe(kf)
                         for cam_id, closed_list in flushed:
                             for closed in closed_list:
                                 self._publisher.queue_closed(

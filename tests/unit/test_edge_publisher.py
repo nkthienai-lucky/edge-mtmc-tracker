@@ -23,13 +23,21 @@ from prometheus_client import CollectorRegistry, Counter, generate_latest
 
 from common.errors import ErrorCode
 from common.logging import get_logger
-from common.schemas import EdgeHeartbeatEvent, TrackletClosedEvent, TrackletUpdateEvent
+from common.schemas import (
+    EdgeHeartbeatEvent,
+    TrackletClosedEvent,
+    TrackletKeyframeEvent,
+    TrackletUpdateEvent,
+)
 from edge.detectors.base import BaseDetector, empty_detection
 from edge.detectors.color_box_detector import ColorBoxDetector
 from edge.ingest import FrameSource
 from edge.main import EdgeWorker, _parse_args, _run_cli, read_process_vram_mb
 from edge.publisher import EdgeNATSPublisher
 from eval.generate_sample_clips import generate_colored_box_clip
+from tracking.mtmc.topology import CameraTopology
+from tracking.reid.embedder import BaseReIDEmbedder, encode_embedding_f16_b64
+from tracking.reid.quality_gate import LazyQualityGate, QualityGateConfig
 from tracking.sct.base import BaseTracker
 from tracking.sct.factory import create_tracker
 from tracking.sct.improved_tracker import ImprovedSCTTracker
@@ -1640,3 +1648,739 @@ def test_edge_worker_rejects_duplicate_cam_ids_and_boolean_numeric_params(tmp_pa
         )
         with pytest.raises(TypeError):
             EdgeWorker.from_config(bad_worker_cfg)
+
+
+def test_publisher_queue_keyframe_shares_fifo_critical_queue_before_closed() -> None:
+    published: list[tuple[str, dict[str, object]]] = []
+
+    class FakeJS:
+        async def stream_info(self, name: str):
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        async def publish(self, subject: str, payload: bytes):
+            published.append((subject, json.loads(payload.decode("utf-8"))))
+            return SimpleNamespace(seq=len(published))
+
+    class FakeNC:
+        is_connected = True
+
+        def jetstream(self) -> FakeJS:
+            return FakeJS()
+
+        async def close(self) -> None:
+            return None
+
+    pub = EdgeNATSPublisher(stream_name="MTMC_KF", subject_prefix="mtmc_kf")
+    pub._nc = FakeNC()  # type: ignore[assignment]
+    pub._js = FakeJS()  # type: ignore[assignment]
+
+    vec = np.ones((512,), dtype=np.float32)
+    b64 = encode_embedding_f16_b64(vec, expected_dim=512)
+    kf = TrackletKeyframeEvent(
+        cam_id="cam_01",
+        local_id=5,
+        cls_name="car",
+        frame_id=10,
+        ts_ms=2000,
+        trigger_reason="TRACK_BIRTH",
+        quality_score=0.88,
+        occlusion_iou=0.0,
+        world_xy=[3.5, 4.5],
+        emb_b64=b64,
+    )
+    pub.queue_keyframe(kf)
+    pub.queue_closed(_make_closed(cam_id="cam_01", local_id=5, end_ts_ms=2500))
+    assert pub.pending_critical_count == 2
+
+    asyncio.run(pub.flush_updates())
+    assert pub.pending_critical_count == 0
+    assert [subj for subj, _ in published] == ["mtmc_kf.keyframes", "mtmc_kf.lifecycle"]
+    assert published[0][1]["event_type"] == "tracklet.keyframe"
+    assert published[0][1]["local_id"] == 5
+    assert published[1][1]["event_type"] == "tracklet.closed"
+    assert published[1][1]["local_id"] == 5
+
+
+def test_edge_worker_batched_reid_single_cuda_thread_metrics_collapse_and_homography(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    thread_ids: list[tuple[str, int]] = []
+    batch_sizes: list[int] = []
+
+    class ThreadSpyDetector(BaseDetector):
+        def warmup(self) -> None:
+            thread_ids.append(("det_warmup", threading.get_ident()))
+
+        def predict_batch(self, frames):
+            thread_ids.append(("det_predict", threading.get_ident()))
+            return [empty_detection() for _ in frames]
+
+    class SpyEmbedder(BaseReIDEmbedder):
+        def __init__(self) -> None:
+            self.mode = "distinct"
+
+        @property
+        def embedding_dim(self) -> int:
+            return 512
+
+        @property
+        def input_size_hw(self) -> tuple[int, int]:
+            return (128, 128)
+
+        def warmup(self) -> None:
+            thread_ids.append(("reid_warmup", threading.get_ident()))
+
+        def extract_batch(self, crops_bgr):
+            thread_ids.append(("reid_extract", threading.get_ident()))
+            batch_sizes.append(len(crops_bgr))
+            out = np.zeros((len(crops_bgr), 512), dtype=np.float32)
+            for idx in range(len(crops_bgr)):
+                if self.mode == "collapse":
+                    # Identical embeddings across >=4 distinct tracks -> trigger collapse
+                    out[idx, 0] = 1.0
+                else:
+                    out[idx, idx % 512] = 1.0
+            return out
+
+    # Scripted per-camera track states:
+    # Frame 1: cam_01 has 2 tracks (valid foot, OOB foot), cam_02 has 2 tracks -> 4 distinct tracks in 1 batch!
+    # Frame 2: cam_01 tracks continue (lazy gate skips quality_refresh since unchanged & <2000ms)
+    frame_tracks: dict[str, list[tuple[list[TrackState], list[ClosedTrackEvent]]]] = {
+        "cam_01": [
+            (
+                [
+                    TrackState(
+                        local_id=1,
+                        bbox_xywh=(10.0, 10.0, 60.0, 80.0),
+                        foot_xy=(40.0, 90.0),  # valid in cam_01 homography
+                        conf=0.95,
+                        cls_id=2,
+                        cls_name="car",
+                    ),
+                    TrackState(
+                        local_id=2,
+                        bbox_xywh=(100.0, 10.0, 60.0, 80.0),
+                        foot_xy=(130.0, 0.0),  # triggers OOB guard via max_world_dist_m
+                        conf=0.95,
+                        cls_id=2,
+                        cls_name="car",
+                    ),
+                ],
+                [],
+            ),
+            (
+                [
+                    TrackState(
+                        local_id=1,
+                        bbox_xywh=(10.0, 10.0, 60.0, 80.0),
+                        foot_xy=(40.0, 90.0),
+                        conf=0.95,
+                        cls_id=2,
+                        cls_name="car",
+                    ),
+                ],
+                [ClosedTrackEvent(local_id=2, start_ts_ms=100, end_ts_ms=100, total_frames=1)],
+            ),
+        ],
+        "cam_02": [
+            (
+                [
+                    TrackState(
+                        local_id=10,
+                        bbox_xywh=(20.0, 20.0, 60.0, 80.0),
+                        foot_xy=(50.0, 100.0),
+                        conf=0.95,
+                        cls_id=2,
+                        cls_name="car",
+                    ),
+                    TrackState(
+                        local_id=11,
+                        bbox_xywh=(120.0, 20.0, 60.0, 80.0),
+                        foot_xy=(150.0, 100.0),
+                        conf=0.95,
+                        cls_id=2,
+                        cls_name="car",
+                    ),
+                ],
+                [],
+            ),
+            ([], []),
+        ],
+    }
+
+    class ScriptedTracker(BaseTracker):
+        def __init__(self, cam_id: str) -> None:
+            self._cam_id = cam_id
+
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            thread_ids.append(("trk_update", threading.get_ident()))
+            return frame_tracks[self._cam_id].pop(0)
+
+        def flush_closed(self):
+            thread_ids.append(("trk_flush", threading.get_ident()))
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    # cam_01 has homography with max_world_dist_m=100; point (130, 0) -> (1300, 0) -> OOB -> None!
+    # cam_02 has NO homography -> coord_space="pixel"
+    topo = CameraTopology.from_dict(
+        {
+            "cameras": {
+                "cam_01": {
+                    "homography_3x3": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    "cam_origin_xyz": [0.0, 0.0, 5.0],
+                    "max_world_dist_m": 120.0,
+                },
+                "cam_02": {},
+            }
+        }
+    )
+
+    published: list[tuple[str, dict[str, object]]] = []
+    frame1_flushed = threading.Event()
+
+    class FakeJS:
+        async def stream_info(self, name: str):
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        async def publish(self, subject: str, payload: bytes):
+            data = json.loads(payload.decode("utf-8"))
+            published.append((subject, data))
+            if subject == "mtmc.updates" and data.get("cam_id") == "cam_01" and data.get("frame_id") == 1:
+                frame1_flushed.set()
+            return SimpleNamespace(seq=len(published))
+
+    class FakeNC:
+        is_connected = True
+
+        def jetstream(self) -> FakeJS:
+            return FakeJS()
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_connect(**kwargs):
+        return FakeNC()
+
+    monkeypatch.setattr("edge.publisher.nats.connect", fake_connect)
+
+    log_buf = io.StringIO()
+    logger = get_logger("edge.worker", clock=lambda: 0.0, stream=log_buf)
+    embedder = SpyEmbedder()
+    embedder.mode = "collapse"  # test collapse detection on batch of 4 distinct tracks
+
+    class ScriptedSource(FrameSource):
+        def __init__(self, cam_id: str) -> None:
+            self.cam_id = cam_id
+            self._fid = 0
+
+        def open(self) -> None:
+            return None
+
+        def read(self) -> FramePacket | None:
+            if self._fid == 1 and not frame1_flushed.is_set():
+                return None
+            self._fid += 1
+            if self._fid <= 2:
+                return FramePacket(
+                    cam_id=self.cam_id,
+                    frame_id=self._fid,
+                    ts_ms=self._fid * 100,
+                    fps=10.0,
+                    image_bgr=np.full((240, 320, 3), 120, dtype=np.uint8),
+                )
+            return None
+
+        def close(self) -> None:
+            return None
+
+    cam_iter = iter(["cam_01", "cam_02"])
+    worker = EdgeWorker(
+        cameras=[
+            {"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"},
+            {"cam_id": "cam_02", "rtsp_url": "rtsp://unused/2"},
+        ],
+        detector=ThreadSpyDetector(),
+        tracker_factory=lambda _fps: ScriptedTracker(next(cam_iter)),
+        source_factory=lambda cid, _u, _t, _l: ScriptedSource(cid),
+        reid_embedder=embedder,
+        lazy_gate_factory=lambda _cid: LazyQualityGate(QualityGateConfig(min_quality=0.45)),
+        topology=topo,
+        metrics_port=None,
+        target_fps=40.0,
+        publish_hz=120.0,
+        logger=logger,
+    )
+
+    main_tid = threading.get_ident()
+
+    async def run_worker() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(worker.run(stop_event=stop))
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if any(
+                    subj == "mtmc.lifecycle" and data.get("event_type") == "tracklet.closed"
+                    for subj, data in published
+                ):
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await task
+
+    asyncio.run(run_worker())
+
+    # Single CUDA thread used for detector + reid + tracker
+    gpu_tids = {tid for _, tid in thread_ids}
+    assert len(gpu_tids) == 1
+    assert main_tid not in gpu_tids
+    assert "reid_warmup" in {op for op, _ in thread_ids}
+    assert "reid_extract" in {op for op, _ in thread_ids}
+
+    # Frame 1 batched all 4 tracks across cam_01 + cam_02 in ONE extract_batch() call
+    assert batch_sizes == [4]
+
+    # Metrics assertions on isolated worker.registry
+    assert worker.registry.get_sample_value(
+        "edge_reid_forward_passes_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(2.0)
+    assert worker.registry.get_sample_value(
+        "edge_reid_forward_passes_total", {"cam_id": "cam_02"}
+    ) == pytest.approx(2.0)
+    # Frame 2 cam_01 track 1 was skipped by LazyQualityGate
+    assert worker.registry.get_sample_value(
+        "edge_reid_skipped_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(1.0)
+    assert worker.registry.get_sample_value(
+        "edge_reid_collapse_warnings_total"
+    ) == pytest.approx(1.0)
+    assert worker.registry.get_sample_value(
+        "edge_homography_out_of_bounds_total", {"cam_id": "cam_01"}
+    ) == pytest.approx(1.0)
+
+    # Check emitted updates & keyframes & closed keyframes_sent
+    updates = [d for s, d in published if s == "mtmc.updates"]
+    c1_updates = [u for u in updates if u["cam_id"] == "cam_01"]
+    c2_updates = [u for u in updates if u["cam_id"] == "cam_02"]
+    assert all(u["coord_space"] == "world" for u in c1_updates)
+    assert all(u["coord_space"] == "pixel" for u in c2_updates)
+    c1_f1_objs = {o["local_id"]: o for o in c1_updates[0]["objects"]}  # type: ignore[index]
+    assert c1_f1_objs[1]["world_xy"] == pytest.approx([40.0, 90.0])
+    assert c1_f1_objs[2]["world_xy"] is None  # OOB
+
+    kfs = [d for s, d in published if s == "mtmc.keyframes"]
+    assert len(kfs) == 4
+    kf_by_key = {(k["cam_id"], k["local_id"]): k for k in kfs}
+    assert kf_by_key[("cam_01", 1)]["world_xy"] == pytest.approx([40.0, 90.0])
+    assert kf_by_key[("cam_01", 2)]["world_xy"] is None
+    assert kf_by_key[("cam_02", 10)]["world_xy"] is None
+
+    closed_evs = [
+        d for s, d in published if s == "mtmc.lifecycle" and d.get("event_type") == "tracklet.closed"
+    ]
+    assert len(closed_evs) == 1
+    assert closed_evs[0]["local_id"] == 2
+    assert closed_evs[0]["keyframes_sent"] == 1
+    assert ErrorCode.CV_MTMC_001.value in log_buf.getvalue()
+
+
+def test_edge_worker_invalid_embedding_does_not_commit_and_stop_flushes_fallback_before_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Invalid embedding (NaN / zero-norm) must NOT call commit_keyframe() or increment keyframes_sent.
+    class BadEmbedder(BaseReIDEmbedder):
+        @property
+        def embedding_dim(self) -> int:
+            return 512
+
+        @property
+        def input_size_hw(self) -> tuple[int, int]:
+            return (64, 64)
+
+        def warmup(self) -> None:
+            return None
+
+        def extract_batch(self, crops_bgr):
+            # Row 0 is NaN -> CV_MTMC_001
+            out = np.full((len(crops_bgr), 512), np.nan, dtype=np.float32)
+            return out
+
+    class SingleTrackTracker(BaseTracker):
+        def __init__(self) -> None:
+            self._step = 0
+
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            self._step += 1
+            if self._step == 1:
+                return [
+                    TrackState(
+                        local_id=7,
+                        bbox_xywh=(10.0, 10.0, 80.0, 80.0),
+                        foot_xy=(50.0, 90.0),
+                        conf=0.95,
+                        cls_id=2,
+                        cls_name="car",
+                    )
+                ], []
+            return [], [ClosedTrackEvent(local_id=7, start_ts_ms=100, end_ts_ms=100, total_frames=1)]
+
+        def flush_closed(self):
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    log_buf = io.StringIO()
+    w_bad = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=ColorBoxDetector(),
+        tracker_factory=lambda _fps: SingleTrackTracker(),
+        reid_embedder=BadEmbedder(),
+        lazy_gate_factory=lambda _cid: LazyQualityGate(QualityGateConfig(min_quality=0.45)),
+        metrics_port=None,
+        logger=get_logger("edge.worker", clock=lambda: 0.0, stream=log_buf),
+    )
+
+    frame = np.zeros((160, 160, 3), dtype=np.uint8)
+    out1 = w_bad._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=1, ts_ms=100, fps=10.0, image_bgr=frame)]
+    )
+    assert len(out1) == 1 and len(out1[0]) == 4
+    w_bad._stage_batch_outputs(out1, {"cam_01": 10.0})
+    assert w_bad._lazy_gates is not None
+    assert w_bad._lazy_gates["cam_01"].keyframes_sent(7) == 0
+    assert w_bad._publisher.pending_critical_count == 0  # NO keyframe queued!
+
+    # Frame 2 closes track 7; fallback also fails with NaN -> keyframes_sent remains 0
+    out2 = w_bad._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=2, ts_ms=200, fps=10.0, image_bgr=frame)]
+    )
+    assert out2[0][3][0].keyframes_sent == 0
+    w_bad._stage_batch_outputs(out2, {"cam_01": 10.0})
+    assert w_bad._publisher.pending_critical_count == 1  # only TrackletClosedEvent
+    subj, payload = w_bad._publisher._critical_queue[0]
+    assert subj == "mtmc.lifecycle"
+    assert json.loads(payload.decode("utf-8"))["keyframes_sent"] == 0
+    assert ErrorCode.CV_MTMC_001.value in log_buf.getvalue()
+
+    # 2. Sub-threshold track flushed in EdgeWorker.stop() queues fallback keyframe BEFORE TrackletClosedEvent
+    published_stop: list[tuple[str, dict[str, object]]] = []
+
+    class FakeJS:
+        async def stream_info(self, name: str):
+            return SimpleNamespace(config=SimpleNamespace(name=name))
+
+        async def publish(self, subject: str, payload: bytes):
+            published_stop.append((subject, json.loads(payload.decode("utf-8"))))
+            return SimpleNamespace(seq=len(published_stop))
+
+    class FakeNC:
+        is_connected = True
+
+        def jetstream(self) -> FakeJS:
+            return FakeJS()
+
+        async def close(self) -> None:
+            return None
+
+    async def fake_connect(**kwargs):
+        return FakeNC()
+
+    monkeypatch.setattr("edge.publisher.nats.connect", fake_connect)
+
+    class GoodEmbedder(BaseReIDEmbedder):
+        @property
+        def embedding_dim(self) -> int:
+            return 512
+
+        @property
+        def input_size_hw(self) -> tuple[int, int]:
+            return (64, 64)
+
+        def warmup(self) -> None:
+            return None
+
+        def extract_batch(self, crops_bgr):
+            out = np.zeros((len(crops_bgr), 512), dtype=np.float32)
+            out[:, 0] = 1.0
+            return out
+
+    class FlushOnStopTracker(BaseTracker):
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            # Low conf & small area -> Q_t < min_quality=0.95 -> stored as fallback only
+            return [
+                TrackState(
+                    local_id=9,
+                    bbox_xywh=(10.0, 10.0, 30.0, 30.0),
+                    foot_xy=(25.0, 40.0),
+                    conf=0.30,
+                    cls_id=2,
+                    cls_name="car",
+                )
+            ], []
+
+        def flush_closed(self):
+            return [ClosedTrackEvent(local_id=9, start_ts_ms=100, end_ts_ms=200, total_frames=2)]
+
+        def reset(self) -> None:
+            return None
+
+    class OneFrameSource(FrameSource):
+        def __init__(self, cam_id: str) -> None:
+            self.cam_id = cam_id
+            self._done = False
+
+        def open(self) -> None:
+            return None
+
+        def read(self) -> FramePacket | None:
+            if not self._done:
+                self._done = True
+                return FramePacket(
+                    cam_id=self.cam_id,
+                    frame_id=1,
+                    ts_ms=100,
+                    fps=10.0,
+                    image_bgr=np.full((160, 160, 3), 50, dtype=np.uint8),
+                )
+            return None
+
+        def close(self) -> None:
+            return None
+
+    w_stop = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=ColorBoxDetector(),
+        tracker_factory=lambda _fps: FlushOnStopTracker(),
+        source_factory=lambda cid, _u, _t, _l: OneFrameSource(cid),
+        reid_embedder=GoodEmbedder(),
+        lazy_gate_factory=lambda _cid: LazyQualityGate(QualityGateConfig(min_quality=0.95)),
+        target_fps=30.0,
+        publish_hz=30.0,
+        metrics_port=None,
+    )
+
+    async def run_and_stop() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(w_stop.run(stop_event=stop))
+        try:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                if any(s == "mtmc.updates" for s, _ in published_stop):
+                    break
+                await asyncio.sleep(0.01)
+        finally:
+            stop.set()
+            await task
+
+    asyncio.run(run_and_stop())
+
+    critical_seq = [
+        (s, d) for s, d in published_stop if s in ("mtmc.keyframes", "mtmc.lifecycle") and d.get("event_type") != "edge.heartbeat"
+    ]
+    assert len(critical_seq) == 2
+    assert critical_seq[0][0] == "mtmc.keyframes"
+    assert critical_seq[0][1]["local_id"] == 9
+    assert critical_seq[1][0] == "mtmc.lifecycle"
+    assert critical_seq[1][1]["event_type"] == "tracklet.closed"
+    assert critical_seq[1][1]["local_id"] == 9
+    assert critical_seq[1][1]["keyframes_sent"] == 1
+    assert len(w_stop._fallback_crops) == 0
+
+    # 3. If reid_embedder failed warmup during start(), stop() suppresses teardown Re-ID error cleanly.
+    class BrokenWarmupEmbedder(BaseReIDEmbedder):
+        @property
+        def embedding_dim(self) -> int:
+            return 512
+
+        @property
+        def input_size_hw(self) -> tuple[int, int]:
+            return (64, 64)
+
+        def warmup(self) -> None:
+            raise RuntimeError("CUDA init failed")
+
+        def extract_batch(self, crops_bgr):
+            raise RuntimeError("never warmed up")
+
+    w_broken = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=ColorBoxDetector(),
+        tracker_factory=lambda _fps: FlushOnStopTracker(),
+        reid_embedder=BrokenWarmupEmbedder(),
+        lazy_gate_factory=lambda _cid: LazyQualityGate(QualityGateConfig(min_quality=0.95)),
+        metrics_port=None,
+    )
+    # Seed a fallback crop before start() fails to verify stop() suppresses extract_batch() failure
+    w_broken._process_batch_sync(
+        [
+            FramePacket(
+                cam_id="cam_01",
+                frame_id=1,
+                ts_ms=100,
+                fps=10.0,
+                image_bgr=np.zeros((160, 160, 3), dtype=np.uint8),
+            )
+        ]
+    )
+    with pytest.raises(RuntimeError, match="CUDA init failed"):
+        asyncio.run(w_broken.start())
+    assert w_broken._gpu_executor is None
+    assert len(w_broken._fallback_crops) == 0
+
+
+def test_edge_worker_from_config_parses_reid_lazy_reid_and_topology_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    topo_path = tmp_path / "topology.yaml"
+    topo_path.write_text(
+        yaml.safe_dump(
+            {
+                "cameras": {
+                    "cam_01": {
+                        "homography_3x3": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class StubEmbedder(BaseReIDEmbedder):
+        @property
+        def embedding_dim(self) -> int:
+            return 512
+
+        @property
+        def input_size_hw(self) -> tuple[int, int]:
+            return (256, 256)
+
+        def warmup(self) -> None:
+            return None
+
+        def extract_batch(self, crops_bgr):
+            return np.zeros((len(crops_bgr), 512), dtype=np.float32)
+
+    captured_reid_cfg: dict[str, object] = {}
+
+    def fake_create_reid_embedder(cfg):
+        captured_reid_cfg.update(cfg)
+        return StubEmbedder()
+
+    monkeypatch.setattr("edge.main.create_reid_embedder", fake_create_reid_embedder)
+
+    cfg_path = tmp_path / "edge_m3.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "edge_node_id": "edge-m3",
+                "worker": {"target_fps": 10.0, "metrics_port": None},
+                "detector": {"type": "color_box"},
+                "reid": {
+                    "backend": "torch",
+                    "model_path": "models/reid.pt",
+                    "max_batch_size": 16,
+                },
+                "lazy_reid": {
+                    "enabled": True,
+                    "min_quality": 0.55,
+                    "max_keyframes_per_track": 6,
+                },
+                "topology_path": "topology.yaml",
+                "cameras": [{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    worker = EdgeWorker.from_config(cfg_path)
+    assert isinstance(worker._reid_embedder, StubEmbedder)
+    assert captured_reid_cfg["max_batch_size"] == 16
+    assert worker._lazy_gates is not None
+    assert worker._lazy_gates["cam_01"].config.min_quality == pytest.approx(0.55)
+    assert worker._lazy_gates["cam_01"].config.max_keyframes_per_track == 6
+    assert worker._topology is not None
+    assert worker._topology.has_homography("cam_01") is True
+
+
+def test_edge_worker_fallback_crop_buffer_evicts_oldest_over_256() -> None:
+    class StubEmbedder(BaseReIDEmbedder):
+        @property
+        def embedding_dim(self) -> int:
+            return 512
+
+        @property
+        def input_size_hw(self) -> tuple[int, int]:
+            return (64, 64)
+
+        def warmup(self) -> None:
+            return None
+
+        def extract_batch(self, crops_bgr):
+            out = np.zeros((len(crops_bgr), 512), dtype=np.float32)
+            out[:, 0] = 1.0
+            return out
+
+    # Emit 260 sub-threshold tracks across frames; buffer must stay capped at 256
+    # and evicted tracks (1..4) close safely with keyframes_sent=0.
+    class ManyTracksTracker(BaseTracker):
+        def __init__(self) -> None:
+            self._step = 0
+
+        def update(self, detections: Detection, frame_id: int, ts_ms: int):
+            self._step += 1
+            if self._step == 1:
+                tracks = [
+                    TrackState(
+                        local_id=lid,
+                        bbox_xywh=(10.0, 10.0, 30.0, 30.0),
+                        foot_xy=(25.0, 40.0),
+                        conf=0.30,
+                        cls_id=2,
+                        cls_name="car",
+                    )
+                    for lid in range(1, 261)
+                ]
+                return tracks, []
+            return [], [
+                ClosedTrackEvent(local_id=lid, start_ts_ms=100, end_ts_ms=100, total_frames=1)
+                for lid in (1, 2, 260)
+            ]
+
+        def flush_closed(self):
+            return []
+
+        def reset(self) -> None:
+            return None
+
+    worker = EdgeWorker(
+        cameras=[{"cam_id": "cam_01", "rtsp_url": "rtsp://unused/1"}],
+        detector=ColorBoxDetector(),
+        tracker_factory=lambda _fps: ManyTracksTracker(),
+        reid_embedder=StubEmbedder(),
+        lazy_gate_factory=lambda _cid: LazyQualityGate(
+            QualityGateConfig(min_quality=0.95, max_occlusion_iou=1.0)
+        ),
+        metrics_port=None,
+    )
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    worker._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=1, ts_ms=100, fps=10.0, image_bgr=frame)]
+    )
+    assert len(worker._fallback_crops) == 256
+    assert ("cam_01", 1) not in worker._fallback_crops
+    assert ("cam_01", 4) not in worker._fallback_crops
+    assert ("cam_01", 5) in worker._fallback_crops
+    assert ("cam_01", 260) in worker._fallback_crops
+
+    out2 = worker._process_batch_sync(
+        [FramePacket(cam_id="cam_01", frame_id=2, ts_ms=200, fps=10.0, image_bgr=frame)]
+    )
+    closed_by_id = {ev.local_id: ev.keyframes_sent for ev in out2[0][3]}
+    assert closed_by_id == {1: 0, 2: 0, 260: 1}
+    assert ("cam_01", 260) not in worker._fallback_crops
