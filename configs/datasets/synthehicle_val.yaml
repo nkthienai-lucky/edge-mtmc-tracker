@@ -1,0 +1,25 @@
+dataset_name: synthehicle_val
+split: train
+frame_rate: 10
+ground_z0: 0.0
+max_direct_edge_distance_m: 250.0
+prepared_dir: data/prepared/synthehicle
+raw_dir: data/raw/synthehicle
+hf_repo_url: https://huggingface.co/datasets/fubel/synthehicle
+scenes:
+  Town01-N-day:
+    cameras:
+      - C01
+      - C02
+      - C03
+      - C04
+      - C05
+      - C06
+    ground_z0: 0.0
+  Town01-O-day:
+    cameras:
+      - C01
+      - C02
+      - C03
+      - C04
+    ground_z0: 0.0

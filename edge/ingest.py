@@ -22,10 +22,40 @@ from common.logging import StructuredLogger, get_logger
 from tracking.types import FramePacket
 
 _DEFAULT_RTSP_FPS = 15.0
+_DEFAULT_VIDEO_FPS = 10.0
 _MAX_VALID_FPS = 240.0
 _INITIAL_BACKOFF_SEC = 1.0
 _MAX_BACKOFF_SEC = 30.0
 _JOIN_TIMEOUT_SEC = 2.0
+
+
+def _strip_git_conflict_markers(raw: str) -> str:
+    """Keep the incoming branch when a text file is wrapped in git conflict markers."""
+    lines = raw.splitlines(keepends=True)
+    if not any(line.startswith(("<<<<<<<", "=======", ">>>>>>>")) for line in lines):
+        return raw
+
+    out: list[str] = []
+    state = "normal"
+    for line in lines:
+        if line.startswith("<<<<<<<"):
+            if state != "normal":
+                raise ValueError("Nested or unexpected '<<<<<<<' git conflict marker.")
+            state = "ours"
+        elif line.startswith("======="):
+            if state != "ours":
+                raise ValueError("Unexpected '=======' git conflict marker without '<<<<<<<'.")
+            state = "theirs"
+        elif line.startswith(">>>>>>>"):
+            if state != "theirs":
+                raise ValueError("Unexpected '>>>>>>>' git conflict marker without '======='.")
+            state = "normal"
+        elif state in ("normal", "theirs"):
+            out.append(line)
+
+    if state != "normal":
+        raise ValueError("Unclosed git conflict marker in text.")
+    return "".join(out)
 
 
 def _is_valid_frame(image: np.ndarray | None) -> bool:
@@ -163,6 +193,150 @@ class ImageSequenceSource(FrameSource):
         """Close the sequence reader."""
         self._opened = False
         self._paths = []
+
+
+class VideoFileSource(FrameSource):
+    """Deterministic frame source over an offline video file (e.g. Synthehicle .mp4)."""
+
+    def __init__(
+        self,
+        video_path: Path | str,
+        cam_id: str,
+        *,
+        fps_override: float | None = None,
+        seqinfo_path: Path | str | None = None,
+        logger: StructuredLogger | None = None,
+    ) -> None:
+        self._video_path = Path(video_path)
+        self._cam_id = cam_id
+        self._log = logger if logger is not None else get_logger("edge.ingest")
+
+        if not self._video_path.is_file():
+            raise FileNotFoundError(f"Missing video file at {self._video_path}")
+
+        self._fps = self._resolve_initial_fps(fps_override, seqinfo_path)
+        self._cap: cv2.VideoCapture | None = None
+        self._opened = False
+        self._frame_idx = 0
+        self._corrupt_frames_count = 0
+
+    @property
+    def cam_id(self) -> str:
+        """Camera identifier."""
+        return self._cam_id
+
+    @property
+    def fps(self) -> float:
+        """Resolved video frame rate."""
+        return self._fps
+
+    @property
+    def corrupt_frames_count(self) -> int:
+        """Number of corrupt or empty frames skipped."""
+        return self._corrupt_frames_count
+
+    def _validate_fps(self, value: float, source_desc: str) -> float:
+        if isinstance(value, bool):
+            raise TypeError(f"Invalid boolean FPS from {source_desc}: {value!r}")
+        fps = float(value)
+        if not math.isfinite(fps) or fps <= 0.0 or fps > _MAX_VALID_FPS:
+            raise ValueError(f"Invalid FPS {fps!r} from {source_desc}")
+        return fps
+
+    def _find_seqinfo_path(self, explicit_seqinfo: Path | str | None) -> Path | None:
+        if explicit_seqinfo is not None:
+            path = Path(explicit_seqinfo)
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing seqinfo.ini at {path}")
+            return path
+
+        for candidate in (
+            self._video_path.parent / "seqinfo.ini",
+            self._video_path.parent.parent / "seqinfo.ini",
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _resolve_initial_fps(
+        self,
+        fps_override: float | None,
+        seqinfo_path: Path | str | None,
+    ) -> float:
+        if fps_override is not None:
+            return self._validate_fps(fps_override, "fps_override")
+
+        resolved_seqinfo = self._find_seqinfo_path(seqinfo_path)
+        if resolved_seqinfo is not None:
+            raw_text = resolved_seqinfo.read_text(encoding="utf-8")
+            cleaned = _strip_git_conflict_markers(raw_text)
+            parser = configparser.ConfigParser()
+            parser.read_string(cleaned)
+            if not parser.has_section("Sequence"):
+                raise ValueError(f"Missing [Sequence] section in {resolved_seqinfo}")
+            return self._validate_fps(
+                float(parser["Sequence"].get("frameRate", _DEFAULT_VIDEO_FPS)),
+                str(resolved_seqinfo),
+            )
+
+        probe = cv2.VideoCapture(str(self._video_path))
+        try:
+            if probe.isOpened():
+                raw_fps = float(probe.get(cv2.CAP_PROP_FPS) or 0.0)
+                if math.isfinite(raw_fps) and 0.0 < raw_fps <= _MAX_VALID_FPS:
+                    return raw_fps
+        finally:
+            probe.release()
+        return _DEFAULT_VIDEO_FPS
+
+    def open(self) -> None:
+        """Open the video file for sequential decoding from frame 1."""
+        self.close()
+        cap = cv2.VideoCapture(str(self._video_path))
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to open video file {self._video_path}")
+        self._cap = cap
+        self._frame_idx = 0
+        self._opened = True
+
+    def read(self) -> FramePacket | None:
+        """Decode and return the next valid frame with 1-based frame_id, or None at EOF."""
+        if not self._opened or self._cap is None:
+            return None
+
+        while True:
+            ok, image = self._cap.read()
+            if not ok:
+                return None
+
+            self._frame_idx += 1
+            frame_id = self._frame_idx
+            if not _is_valid_frame(image):
+                self._corrupt_frames_count += 1
+                self._log.warning(
+                    f"Skipping corrupt video frame {frame_id}",
+                    cam_id=self._cam_id,
+                    frame_id=frame_id,
+                    error_code=ErrorCode.CV_INGEST_002,
+                )
+                continue
+
+            ts_ms = round((frame_id - 1) * 1000.0 / self._fps)
+            return FramePacket(
+                cam_id=self._cam_id,
+                frame_id=frame_id,
+                ts_ms=ts_ms,
+                fps=self._fps,
+                image_bgr=image,
+            )
+
+    def close(self) -> None:
+        """Release the underlying video capture idempotently."""
+        self._opened = False
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
 
 
 class RTSPThreadedSource(FrameSource):
