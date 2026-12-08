@@ -6,6 +6,19 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from tracking.reid.cache import ReIDEmbeddingCache, compute_reid_cache_key
+    from tracking.reid.embedder import (
+        BaseReIDEmbedder,
+        OnnxReIDEmbedder,
+        TorchReIDEmbedder,
+        create_reid_embedder,
+        decode_embedding_f16_b64,
+        detect_embedding_collapse,
+        encode_embedding_f16_b64,
+        extract_bbox_crop,
+        normalize_and_validate_embeddings,
+        preprocess_crops_nchw,
+    )
     from tracking.reid.quality_gate import (
         FallbackKeyframeCandidate,
         KeyframeCandidate,
@@ -15,11 +28,23 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "BaseReIDEmbedder",
     "FallbackKeyframeCandidate",
     "KeyframeCandidate",
     "LazyQualityGate",
+    "OnnxReIDEmbedder",
     "QualityGateConfig",
+    "ReIDEmbeddingCache",
+    "TorchReIDEmbedder",
     "TriggerReason",
+    "compute_reid_cache_key",
+    "create_reid_embedder",
+    "decode_embedding_f16_b64",
+    "detect_embedding_collapse",
+    "encode_embedding_f16_b64",
+    "extract_bbox_crop",
+    "normalize_and_validate_embeddings",
+    "preprocess_crops_nchw",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -28,6 +53,21 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "KeyframeCandidate": ("tracking.reid.quality_gate", "KeyframeCandidate"),
     "FallbackKeyframeCandidate": ("tracking.reid.quality_gate", "FallbackKeyframeCandidate"),
     "LazyQualityGate": ("tracking.reid.quality_gate", "LazyQualityGate"),
+    "BaseReIDEmbedder": ("tracking.reid.embedder", "BaseReIDEmbedder"),
+    "OnnxReIDEmbedder": ("tracking.reid.embedder", "OnnxReIDEmbedder"),
+    "TorchReIDEmbedder": ("tracking.reid.embedder", "TorchReIDEmbedder"),
+    "create_reid_embedder": ("tracking.reid.embedder", "create_reid_embedder"),
+    "extract_bbox_crop": ("tracking.reid.embedder", "extract_bbox_crop"),
+    "preprocess_crops_nchw": ("tracking.reid.embedder", "preprocess_crops_nchw"),
+    "normalize_and_validate_embeddings": (
+        "tracking.reid.embedder",
+        "normalize_and_validate_embeddings",
+    ),
+    "encode_embedding_f16_b64": ("tracking.reid.embedder", "encode_embedding_f16_b64"),
+    "decode_embedding_f16_b64": ("tracking.reid.embedder", "decode_embedding_f16_b64"),
+    "detect_embedding_collapse": ("tracking.reid.embedder", "detect_embedding_collapse"),
+    "ReIDEmbeddingCache": ("tracking.reid.cache", "ReIDEmbeddingCache"),
+    "compute_reid_cache_key": ("tracking.reid.cache", "compute_reid_cache_key"),
 }
 
 
