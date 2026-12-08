@@ -6,6 +6,22 @@ import importlib
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from tracking.mtmc.gallery import (
+        GalleryEntry,
+        GalleryHit,
+        InMemoryVectorGallery,
+        QdrantVectorGallery,
+        VectorGallery,
+    )
+    from tracking.mtmc.offline_associator import (
+        OfflineAssociatorConfig,
+        OfflineDistanceMatrices,
+        OfflineMTMCAssociator,
+    )
+    from tracking.mtmc.online_associator import (
+        OnlineAssociatorConfig,
+        OnlineMTMCAssociator,
+    )
     from tracking.mtmc.pooling import QualityWeightedPooler
     from tracking.mtmc.topology import (
         CameraCalib,
@@ -19,11 +35,21 @@ if TYPE_CHECKING:
 __all__ = [
     "CameraCalib",
     "CameraTopology",
+    "GalleryEntry",
+    "GalleryHit",
+    "InMemoryVectorGallery",
+    "OfflineAssociatorConfig",
+    "OfflineDistanceMatrices",
+    "OfflineMTMCAssociator",
+    "OnlineAssociatorConfig",
+    "OnlineMTMCAssociator",
+    "QdrantVectorGallery",
     "QualityWeightedPooler",
     "STCheckResult",
     "SpatioTemporalGraph",
     "TrackletSummary",
     "TransitionEdge",
+    "VectorGallery",
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
@@ -34,6 +60,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "STCheckResult": ("tracking.mtmc.topology", "STCheckResult"),
     "CameraTopology": ("tracking.mtmc.topology", "CameraTopology"),
     "SpatioTemporalGraph": ("tracking.mtmc.topology", "SpatioTemporalGraph"),
+    "GalleryEntry": ("tracking.mtmc.gallery", "GalleryEntry"),
+    "GalleryHit": ("tracking.mtmc.gallery", "GalleryHit"),
+    "VectorGallery": ("tracking.mtmc.gallery", "VectorGallery"),
+    "InMemoryVectorGallery": ("tracking.mtmc.gallery", "InMemoryVectorGallery"),
+    "QdrantVectorGallery": ("tracking.mtmc.gallery", "QdrantVectorGallery"),
+    "OnlineAssociatorConfig": ("tracking.mtmc.online_associator", "OnlineAssociatorConfig"),
+    "OnlineMTMCAssociator": ("tracking.mtmc.online_associator", "OnlineMTMCAssociator"),
+    "OfflineAssociatorConfig": ("tracking.mtmc.offline_associator", "OfflineAssociatorConfig"),
+    "OfflineDistanceMatrices": ("tracking.mtmc.offline_associator", "OfflineDistanceMatrices"),
+    "OfflineMTMCAssociator": ("tracking.mtmc.offline_associator", "OfflineMTMCAssociator"),
 }
 
 
