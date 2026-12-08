@@ -321,11 +321,19 @@ class OnlineMTMCAssociator:
                 max_points=self.config.max_trajectory_points,
             )
 
+    def _effective_cross_cam_st(self) -> bool:
+        return self.st_graph.use_cross_cam_st and self.config.use_cross_cam_st
+
+    def _effective_same_cam_relink(self) -> bool:
+        return self.st_graph.allow_same_cam_relink or self.config.allow_same_cam_relink
+
+    def _effective_vehicle_group_compatible(self) -> bool:
+        return self.st_graph.vehicle_group_compatible and self.config.vehicle_group_compatible
+
     def _allowed_query_cameras(self, cam_id: str) -> list[str] | None:
         topology = self.st_graph.topology
         if (
-            not self.st_graph.use_cross_cam_st
-            or not self.config.use_cross_cam_st
+            not self._effective_cross_cam_st()
             or topology is None
             or not self.st_graph.reject_unconnected_cameras
         ):
@@ -336,7 +344,7 @@ class OnlineMTMCAssociator:
                 neighbors.add(edge.to_cam)
             elif edge.to_cam == cam_id:
                 neighbors.add(edge.from_cam)
-        if self.st_graph.allow_same_cam_relink or self.config.allow_same_cam_relink:
+        if self._effective_same_cam_relink():
             neighbors.add(cam_id)
         return sorted(neighbors)
 
@@ -344,7 +352,7 @@ class OnlineMTMCAssociator:
         norm = cls_name.strip().lower()
         if not norm:
             return None
-        if self.st_graph.vehicle_group_compatible and norm in _VEHICLE_COMPATIBLE_GROUP:
+        if self._effective_vehicle_group_compatible() and norm in _VEHICLE_COMPATIBLE_GROUP:
             return sorted(_VEHICLE_COMPATIBLE_GROUP)
         return [norm]
 
@@ -359,6 +367,10 @@ class OnlineMTMCAssociator:
             return {}
 
         curr_summary = inst.to_summary()
+        use_cross_cam_st = self._effective_cross_cam_st()
+        allow_same_cam_relink = self._effective_same_cam_relink()
+        vehicle_group_compat = self._effective_vehicle_group_compatible()
+
         hits_by_gid: dict[str, list[GalleryHit]] = {}
         for hit in hits:
             if hit.tracklet_instance_uid == inst.tracklet_instance_uid:
@@ -377,11 +389,33 @@ class OnlineMTMCAssociator:
                 member_inst = self._instances.get(member_uid)
                 if member_inst is None:
                     continue
+                if (
+                    not vehicle_group_compat
+                    and curr_summary.cls_name
+                    and member_inst.cls_name
+                    and curr_summary.cls_name != member_inst.cls_name
+                ):
+                    all_allowed = False
+                    break
                 st_res = self.st_graph.check_pair(
                     curr_summary,
                     member_inst.to_summary(),
                     clock_skew_slack_ms=clock_skew_slack_ms,
+                    use_cross_cam_st=use_cross_cam_st,
                 )
+                if (
+                    not st_res.allowed
+                    and allow_same_cam_relink
+                    and st_res.reason == "same_cam_exceeds_gap"
+                    and st_res.dt_ms is not None
+                    and st_res.dt_ms <= self.st_graph.same_cam_max_gap_ms
+                ):
+                    st_res = STCheckResult(
+                        allowed=True,
+                        penalty=0.0,
+                        reason="same_cam_relink",
+                        dt_ms=st_res.dt_ms,
+                    )
                 if not st_res.allowed:
                     all_allowed = False
                     break

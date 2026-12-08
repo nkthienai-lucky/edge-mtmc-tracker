@@ -639,6 +639,72 @@ def test_offline_associator_masks_cannot_link_before_rerank_and_guards_nan() -> 
     }
 
 
+def test_online_associator_config_overrides_cross_cam_st_class_and_relink() -> None:
+    topo = _make_topology()
+    # SpatioTemporalGraph has cross-cam ST enabled, vehicle_group_compatible=True, allow_same_cam_relink=False
+    st_graph = SpatioTemporalGraph(
+        topo,
+        use_cross_cam_st=True,
+        vehicle_group_compatible=True,
+        allow_same_cam_relink=False,
+        same_cam_max_gap_ms=2000,
+    )
+    v = _unit_vec(808)
+
+    # 1. OnlineAssociatorConfig(use_cross_cam_st=False) bypasses cross-cam ST (C01 -> unconnected C04)
+    #    while STILL blocking same-camera overlapping tracks!
+    assoc_no_st = OnlineMTMCAssociator(
+        st_graph=st_graph,
+        pooler=QualityWeightedPooler(),
+        gallery=InMemoryVectorGallery(),
+        config=OnlineAssociatorConfig(use_cross_cam_st=False, tau_online=0.5),
+    )
+    gid_c01 = assoc_no_st.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=0, embedding=v, quality_score=0.9
+    )
+    gid_c04 = assoc_no_st.process_keyframe(
+        cam_id="C04", local_id=2, cls_name="car", ts_ms=50, embedding=v, quality_score=0.9
+    )
+    assert gid_c04 == gid_c01  # C04 has no edge from C01, allowed because config.use_cross_cam_st=False
+
+    gid_c01_overlap = assoc_no_st.process_keyframe(
+        cam_id="C01", local_id=9, cls_name="car", ts_ms=20, embedding=v, quality_score=0.9
+    )
+    assert gid_c01_overlap != gid_c01  # same-camera overlap must still be blocked
+
+    # 2. OnlineAssociatorConfig(vehicle_group_compatible=False) prevents car <-> truck merge
+    assoc_strict_cls = OnlineMTMCAssociator(
+        st_graph=st_graph,
+        pooler=QualityWeightedPooler(),
+        gallery=InMemoryVectorGallery(),
+        config=OnlineAssociatorConfig(vehicle_group_compatible=False, tau_online=0.5),
+    )
+    gid_car = assoc_strict_cls.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=0, embedding=v, quality_score=0.9
+    )
+    assoc_strict_cls.mark_closed("C01", 1, end_ts_ms=1000)
+    gid_truck = assoc_strict_cls.process_keyframe(
+        cam_id="C02", local_id=2, cls_name="truck", ts_ms=4000, embedding=v, quality_score=0.9
+    )
+    assert gid_truck != gid_car
+
+    # 3. OnlineAssociatorConfig(allow_same_cam_relink=True) enables same-camera relink within gap
+    assoc_relink = OnlineMTMCAssociator(
+        st_graph=st_graph,
+        pooler=QualityWeightedPooler(),
+        gallery=InMemoryVectorGallery(),
+        config=OnlineAssociatorConfig(allow_same_cam_relink=True, tau_online=0.5),
+    )
+    gid_first = assoc_relink.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=0, embedding=v, quality_score=0.9
+    )
+    assoc_relink.mark_closed("C01", 1, end_ts_ms=1000)
+    gid_relinked = assoc_relink.process_keyframe(
+        cam_id="C01", local_id=2, cls_name="car", ts_ms=2500, embedding=v, quality_score=0.9
+    )
+    assert gid_relinked == gid_first
+
+
 def test_mtmc_online_offline_lazy_import_has_no_qdrant_client() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     code = (

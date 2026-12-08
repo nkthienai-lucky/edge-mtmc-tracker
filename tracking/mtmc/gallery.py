@@ -403,13 +403,14 @@ class QdrantVectorGallery(VectorGallery):
 
     def size(self) -> int:
         """Return active gallery size from the synchronized shadow store."""
-        return self._shadow.size()
+        with self._lock:
+            return self._shadow.size()
 
     def upsert(self, entry: GalleryEntry) -> None:
         """Upsert into shadow RAM first, then Qdrant (non-fatal CV_MTMC_002 fallback)."""
         norm_entry = _normalize_gallery_entry(entry, self.embedding_dim)
-        self._shadow.upsert(norm_entry)
         with self._lock:
+            self._shadow.upsert(norm_entry)
             self._pending_deletes.discard(norm_entry.tracklet_instance_uid)
             if not self._is_healthy or self._client is None:
                 return
@@ -545,10 +546,10 @@ class QdrantVectorGallery(VectorGallery):
 
     def delete_by_instance_uids(self, uids: Sequence[str]) -> None:
         """Delete from shadow RAM and Qdrant (or queue stale UIDs during outage)."""
-        self._shadow.delete_by_instance_uids(uids)
         if not uids:
             return
         with self._lock:
+            self._shadow.delete_by_instance_uids(uids)
             if not self._is_healthy or self._client is None:
                 self._pending_deletes.update(uids)
                 return
@@ -612,8 +613,8 @@ class QdrantVectorGallery(VectorGallery):
 
     def clear(self) -> None:
         """Clear shadow RAM and reset the Qdrant collection if connected."""
-        self._shadow.clear()
         with self._lock:
+            self._shadow.clear()
             self._pending_deletes.clear()
             if not self._is_healthy or self._client is None:
                 self._pending_clear = True
