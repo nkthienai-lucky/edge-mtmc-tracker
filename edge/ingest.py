@@ -6,6 +6,7 @@ import configparser
 import json
 import math
 import os
+import re
 import subprocess
 import threading
 import time
@@ -62,6 +63,20 @@ def _redact_rtsp_url(url: str) -> str:
         host = f"[{host}]"
     netloc = f"***@{host}" if parts.port is None else f"***@{host}:{parts.port}"
     return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def _redact_text(
+    text: str,
+    raw_url: str | None = None,
+    safe_url: str | None = None,
+) -> str:
+    """Scrub raw RTSP URLs and embedded credentials from exception/stderr text."""
+    out = text
+    if raw_url and safe_url and raw_url != safe_url:
+        out = out.replace(raw_url, safe_url)
+    if "rtsp://" in out.lower():
+        out = re.sub(r"(rtsp://)([^\s/'\"]+@)", r"\1***@", out, flags=re.IGNORECASE)
+    return out
 
 
 def _validate_fps(value: float, source_desc: str) -> float:
@@ -209,6 +224,7 @@ def _start_stderr_drain(
     *,
     name: str,
     max_lines: int = _STDERR_TAIL_LINES,
+    lock: threading.Lock | None = None,
 ) -> tuple[threading.Thread | None, deque[str]]:
     """Drain subprocess stderr in a daemon thread into a bounded line ring buffer."""
     tail: deque[str] = deque(maxlen=max_lines)
@@ -229,7 +245,11 @@ def _start_stderr_drain(
                     )
                     line = text.rstrip("\r\n")
                     if line:
-                        tail.append(line)
+                        if lock is not None:
+                            with lock:
+                                tail.append(line)
+                        else:
+                            tail.append(line)
                     continue
                 break
         finally:
@@ -247,29 +267,30 @@ def _terminate_process(
     *,
     timeout_sec: float = _JOIN_TIMEOUT_SEC,
 ) -> None:
-    """Close stdout, terminate/wait/kill an FFmpeg subprocess, and join its stderr thread."""
+    """Terminate/wait/kill an FFmpeg subprocess, join its stderr thread, and close pipes."""
     if proc is not None:
-        if proc.stdout is not None:
-            with suppress(Exception):
-                proc.stdout.close()
         if proc.poll() is None:
-            with suppress(Exception):
+            with suppress(OSError):
                 proc.terminate()
             try:
                 proc.wait(timeout=timeout_sec)
             except subprocess.TimeoutExpired:
-                with suppress(Exception):
+                with suppress(OSError):
                     proc.kill()
-                with suppress(Exception):
+                with suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=timeout_sec)
         else:
-            with suppress(Exception):
+            with suppress(OSError, subprocess.TimeoutExpired):
                 proc.wait(timeout=timeout_sec)
     if drain_thread is not None:
         drain_thread.join(timeout=timeout_sec)
-    if proc is not None and proc.stderr is not None:
-        with suppress(Exception):
-            proc.stderr.close()
+    if proc is not None:
+        if proc.stdout is not None:
+            with suppress(OSError, ValueError):
+                proc.stdout.close()
+        if proc.stderr is not None:
+            with suppress(OSError, ValueError):
+                proc.stderr.close()
 
 
 def _read_exact_frame(stdout: IO[bytes], frame_bytes: int) -> bytes:
@@ -826,30 +847,32 @@ class FFmpegNVDECRTSPSource(FrameSource):
     @property
     def corrupt_frames_count(self) -> int:
         """Number of partial/corrupt frames skipped across capture attempts."""
-        if self._opencv_fallback is not None:
-            with self._lock:
-                base = self._corrupt_frames_count
-            return base + self._opencv_fallback.corrupt_frames_count
         with self._lock:
-            return self._corrupt_frames_count
+            base = self._corrupt_frames_count
+            fb = self._opencv_fallback
+        if fb is not None:
+            return base + fb.corrupt_frames_count
+        return base
 
     @property
     def reconnect_count(self) -> int:
         """Number of reconnect attempts after connection loss or open failure."""
-        if self._opencv_fallback is not None:
-            with self._lock:
-                base = self._reconnect_count
-            return base + self._opencv_fallback.reconnect_count
         with self._lock:
-            return self._reconnect_count
+            base = self._reconnect_count
+            fb = self._opencv_fallback
+        if fb is not None:
+            return base + fb.reconnect_count
+        return base
 
     @property
     def is_connected(self) -> bool:
         """Whether the source currently holds an active connected stream."""
-        if self._opencv_fallback is not None:
-            return self._opencv_fallback.is_connected
         with self._lock:
-            return self._connected
+            fb = self._opencv_fallback
+            connected = self._connected
+        if fb is not None:
+            return fb.is_connected
+        return connected
 
     @property
     def using_opencv_fallback(self) -> bool:
@@ -881,10 +904,12 @@ class FFmpegNVDECRTSPSource(FrameSource):
                         f"Previous FFmpeg RTSP thread for {self._cam_id} is still shutting down"
                     )
             self._thread = None
-        if self._opencv_fallback is not None:
-            self._opencv_fallback.close()
+        with self._lock:
+            fb = self._opencv_fallback
             self._opencv_fallback = None
-        self._used_opencv_fallback = False
+            self._used_opencv_fallback = False
+        if fb is not None:
+            fb.close()
         self._stop_event.clear()
         self._clear_latest_frame()
         self._thread = threading.Thread(
@@ -896,13 +921,13 @@ class FFmpegNVDECRTSPSource(FrameSource):
 
     def read(self) -> FramePacket | None:
         """Atomically pop and clear the latest decoded frame, or return None."""
-        fb = self._opencv_fallback
-        if fb is not None:
-            return fb.read()
         with self._lock:
-            pkt = self._latest_frame
-            self._latest_frame = None
-            return pkt
+            fb = self._opencv_fallback
+            if fb is None:
+                pkt = self._latest_frame
+                self._latest_frame = None
+                return pkt
+        return fb.read()
 
     def close(self) -> None:
         """Signal stop, terminate any active FFmpeg process, and join background threads."""
@@ -921,9 +946,11 @@ class FFmpegNVDECRTSPSource(FrameSource):
             else:
                 self._thread = None
 
-        if self._opencv_fallback is not None:
-            self._opencv_fallback.close()
+        with self._lock:
+            fb = self._opencv_fallback
             self._opencv_fallback = None
+        if fb is not None:
+            fb.close()
         self._set_connected(False)
         self._clear_latest_frame()
 
@@ -1052,6 +1079,8 @@ class FFmpegNVDECRTSPSource(FrameSource):
                     timeout_sec=probe_timeout_sec,
                     default_fps=_DEFAULT_RTSP_FPS,
                 )
+                if self._stop_event.is_set():
+                    break
                 if self._initial_wh is None:
                     self._initial_wh = (width, height)
                 elif self._last_probe_wh is not None and (width, height) != self._last_probe_wh:
@@ -1085,6 +1114,7 @@ class FFmpegNVDECRTSPSource(FrameSource):
                 drain_thread, tail = _start_stderr_drain(
                     proc.stderr,
                     name=f"ffmpeg-err-{self._cam_id}",
+                    lock=self._lock,
                 )
                 self._set_active_process(proc, drain_thread, tail)
                 self._set_connected(True)
@@ -1097,11 +1127,12 @@ class FFmpegNVDECRTSPSource(FrameSource):
             except FileNotFoundError as exc:
                 self._set_connected(False)
                 self._clear_latest_frame()
+                safe_exc = _redact_text(str(exc), self._rtsp_url, self._safe_url)
                 if self._fallback_to_opencv:
-                    fallback_reason = str(exc)
+                    fallback_reason = safe_exc
                 elif not self._stop_event.is_set():
                     self._log.error(
-                        f"FFmpeg/ffprobe binary missing for {self._safe_url}: {exc}",
+                        f"FFmpeg/ffprobe binary missing for {self._safe_url}: {safe_exc}",
                         cam_id=self._cam_id,
                         error_code=ErrorCode.CV_INGEST_001,
                     )
@@ -1109,8 +1140,9 @@ class FFmpegNVDECRTSPSource(FrameSource):
                 self._set_connected(False)
                 self._clear_latest_frame()
                 if not self._stop_event.is_set():
+                    safe_exc = _redact_text(str(exc), self._rtsp_url, self._safe_url)
                     self._log.warning(
-                        f"FFmpeg NVDEC RTSP probe/open failed on {self._safe_url}: {exc}",
+                        f"FFmpeg NVDEC RTSP probe/open failed on {self._safe_url}: {safe_exc}",
                         cam_id=self._cam_id,
                         error_code=ErrorCode.CV_INGEST_001,
                     )
@@ -1124,8 +1156,11 @@ class FFmpegNVDECRTSPSource(FrameSource):
 
             if fallback_reason is None and proc is not None and not received_valid_frame:
                 rc = proc.returncode
-                if rc not in (None, 0) and _is_nvdec_hardware_error(tail) and self._fallback_to_opencv:
-                    fallback_reason = "; ".join(list(tail)[-3:]) or f"exit={rc}"
+                with self._lock:
+                    tail_snapshot = list(tail)
+                if rc not in (None, 0) and _is_nvdec_hardware_error(tail_snapshot) and self._fallback_to_opencv:
+                    raw_reason = "; ".join(tail_snapshot[-3:]) or f"exit={rc}"
+                    fallback_reason = _redact_text(raw_reason, self._rtsp_url, self._safe_url)
 
             if fallback_reason is not None:
                 self._activate_opencv_fallback(fallback_reason)
@@ -1169,11 +1204,13 @@ class FFmpegNVDECVideoSource(FrameSource):
         self._cam_id = cam_id
         self._log = logger if logger is not None else get_logger("edge.ingest")
         self._fallback_to_opencv = bool(fallback_to_opencv)
+        self._fps_override = fps_override
         self._seqinfo_path = seqinfo_path
 
         if not self._video_path.is_file():
             raise FileNotFoundError(f"Missing video file at {self._video_path}")
 
+        self._lock = threading.Lock()
         self._probed_geometry: tuple[int, int, float] | None = None
         self._fps = self._resolve_initial_fps(fps_override, seqinfo_path)
         self._width = 0
@@ -1212,7 +1249,8 @@ class FFmpegNVDECVideoSource(FrameSource):
     @property
     def stderr_tail(self) -> list[str]:
         """Bounded tail of recent FFmpeg stderr diagnostic lines."""
-        return list(self._stderr_tail)
+        with self._lock:
+            return list(self._stderr_tail)
 
     def _resolve_initial_fps(
         self,
@@ -1248,11 +1286,12 @@ class FFmpegNVDECVideoSource(FrameSource):
         fb = VideoFileSource(
             self._video_path,
             self._cam_id,
-            fps_override=self._fps,
+            fps_override=self._fps_override,
             seqinfo_path=self._seqinfo_path,
             logger=self._log,
         )
         fb.open()
+        self._fps = fb.fps
         self._opencv_fallback = fb
         self._used_opencv_fallback = True
         self._opened = True
@@ -1289,10 +1328,12 @@ class FFmpegNVDECVideoSource(FrameSource):
             drain_thread, tail = _start_stderr_drain(
                 proc.stderr,
                 name=f"ffmpeg-video-err-{self._cam_id}",
+                lock=self._lock,
             )
             self._proc = proc
             self._stderr_thread = drain_thread
-            self._stderr_tail = tail
+            with self._lock:
+                self._stderr_tail = tail
             self._opened = True
         except (subprocess.SubprocessError, OSError, ValueError, RuntimeError) as exc:
             if self._fallback_to_opencv:
@@ -1318,7 +1359,9 @@ class FFmpegNVDECVideoSource(FrameSource):
                 _terminate_process(proc, drain_thread, timeout_sec=_JOIN_TIMEOUT_SEC)
                 rc = proc.returncode if proc is not None else 0
                 if self._frame_idx == 0 and rc not in (None, 0):
-                    reason = "; ".join(list(self._stderr_tail)[-3:]) or f"exit={rc}"
+                    with self._lock:
+                        tail_snapshot = list(self._stderr_tail)
+                    reason = "; ".join(tail_snapshot[-3:]) or f"exit={rc}"
                     if self._fallback_to_opencv:
                         self._activate_opencv_fallback(reason)
                         assert self._opencv_fallback is not None

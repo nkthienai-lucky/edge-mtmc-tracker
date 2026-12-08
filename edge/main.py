@@ -31,7 +31,7 @@ from common.schemas import (
     TrackletObject,
     TrackletUpdateEvent,
 )
-from edge.detectors.base import BaseDetector, empty_detection
+from edge.detectors.base import BaseDetector, empty_detection, extract_detector_common_kwargs
 from edge.detectors.color_box_detector import ColorBoxDetector
 from edge.detectors.trt_detector import TrtDetector
 from edge.detectors.ultralytics_detector import UltralyticsDetector
@@ -418,10 +418,11 @@ class EdgeWorker:
         lazy_reid_cfg = cfg.get("lazy_reid")
         topology_path_raw = cfg.get("topology_path")
 
+        raw_type = det_cfg.get("type")
         detector_type = (
             detector_type_override
             if detector_type_override is not None
-            else str(det_cfg.get("type", "ultralytics"))
+            else str("ultralytics" if raw_type is None else raw_type).strip().lower()
         )
 
         detector: BaseDetector
@@ -430,27 +431,22 @@ class EdgeWorker:
         elif detector_type == "color_box":
             detector = ColorBoxDetector()
         elif detector_type in ("ultralytics", "trt"):
-            conf_floor = float(det_cfg.get("conf_floor", det_cfg.get("conf_thres", 0.10)))
-            common_det_kwargs: dict[str, Any] = {
-                "imgsz": int(det_cfg.get("imgsz", 640)),
-                "conf_floor": conf_floor,
-                "iou": float(det_cfg.get("iou", 0.70)),
-                "max_det": int(det_cfg.get("max_det", 500)),
-                "agnostic_nms": bool(det_cfg.get("agnostic_nms", True)),
-                "device": str(det_cfg.get("device", "cuda:0")),
-            }
+            common_det_kwargs = extract_detector_common_kwargs(det_cfg)
             if detector_type == "ultralytics":
+                raw_model = det_cfg.get("model_path")
+                raw_half = det_cfg.get("use_half")
                 detector = UltralyticsDetector(
-                    model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
+                    model_path="models/yolo11s.pt" if raw_model is None else raw_model,
                     **common_det_kwargs,
-                    use_half=bool(det_cfg.get("use_half", True)),
+                    use_half=bool(True if raw_half is None else raw_half),
                 )
             else:
+                raw_preprocess = det_cfg.get("preprocess_mode")
                 detector = TrtDetector(
                     model_path=det_cfg.get("model_path"),
                     engine_path=det_cfg.get("engine_path"),
                     **common_det_kwargs,
-                    preprocess_mode=det_cfg.get("preprocess_mode", "cpu"),
+                    preprocess_mode="cpu" if raw_preprocess is None else raw_preprocess,
                 )
         else:
             raise ValueError(f"Unsupported detector type: {detector_type!r}")

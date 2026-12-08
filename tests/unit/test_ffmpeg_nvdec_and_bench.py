@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import threading
 import time
@@ -227,7 +228,7 @@ def test_ffmpeg_nvdec_rtsp_builds_cmd_drains_70k_stderr_and_terminates_cleanly(m
     assert len(src.stderr_tail) <= 32
     assert "0899" in src.stderr_tail[-1]
 
-    # Clean shutdown sequence: stdout.close -> terminate -> wait(2s) -> kill -> wait
+    # Clean shutdown sequence: terminate -> wait(2s) -> kill -> wait -> join stderr -> close pipes
     assert proc.stdout.close_called is True
     assert proc.terminate_called is True
     assert proc.kill_called is True
@@ -655,3 +656,349 @@ def test_edge_worker_config_wiring_nvdec_trt_timestamps_and_geometry_change(
         lambda: (2048 * 1024 * 1024, 8192 * 1024 * 1024),
     )
     assert read_gpu_device_vram_mb() == pytest.approx(6144.0)
+
+
+def test_terminate_process_does_not_deadlock_when_capture_thread_blocked_on_real_pipe() -> None:
+    r_fd, w_fd = os.pipe()
+    w_closed = False
+    w_lock = threading.Lock()
+
+    def _close_write_fd() -> None:
+        nonlocal w_closed
+        with w_lock:
+            if not w_closed:
+                w_closed = True
+                os.close(w_fd)
+
+    with open(r_fd, "rb") as stdout_reader:  # real io.BufferedReader
+        class _RealPipeProc:
+            def __init__(self) -> None:
+                self.stdout = stdout_reader
+                self.stderr = None
+                self._alive = True
+                self.terminate_called = False
+                self.kill_called = False
+
+            def poll(self) -> int | None:
+                return None if self._alive else 0
+
+            def terminate(self) -> None:
+                self.terminate_called = True
+                self._alive = False
+                _close_write_fd()
+
+            def kill(self) -> None:
+                self.kill_called = True
+                self._alive = False
+                _close_write_fd()
+
+            def wait(self, timeout: float | None = None) -> int:
+                return 0
+
+        proc = _RealPipeProc()
+        read_started = threading.Event()
+        read_result: list[bytes] = []
+
+        def _capture() -> None:
+            read_started.set()
+            read_result.append(edge_ingest._read_exact_frame(stdout_reader, 1024))
+
+        capture_thread = threading.Thread(target=_capture, daemon=True)
+        capture_thread.start()
+        assert read_started.wait(timeout=1.0)
+        # Give capture_thread a moment to enter BufferedReader.read() and hold its lock
+        time.sleep(0.05)
+
+        terminator = threading.Thread(
+            target=lambda: edge_ingest._terminate_process(proc, timeout_sec=0.5),  # type: ignore[arg-type]
+            daemon=True,
+        )
+        try:
+            terminator.start()
+            terminator.join(timeout=1.5)
+            assert not terminator.is_alive(), "_terminate_process deadlocked closing stdout before terminate()"
+            assert proc.terminate_called is True
+            capture_thread.join(timeout=1.5)
+            assert not capture_thread.is_alive()
+            assert read_result == [b""]
+            assert stdout_reader.closed is True
+        finally:
+            _close_write_fd()
+            terminator.join(timeout=1.0)
+            capture_thread.join(timeout=1.0)
+
+
+def test_edge_worker_from_config_null_handling_and_engine_path_only(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    trt_inits: list[dict[str, object]] = []
+
+    class FakeTrtDetector(BaseDetector):
+        def __init__(self, **kwargs: object) -> None:
+            trt_inits.append(dict(kwargs))
+
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames):
+            return [empty_detection() for _ in frames]
+
+    monkeypatch.setattr("edge.main.TrtDetector", FakeTrtDetector)
+
+    # 1. conf_floor: null -> fallback to conf_thres, device: null -> "cuda:0",
+    #    preprocess_mode: null -> "cpu", engine_path-only (model_path omitted)
+    cfg1 = tmp_path / "cfg1.yaml"
+    cfg1.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"metrics_port": None},
+                "detector": {
+                    "type": "trt",
+                    "engine_path": "models/yolo11s_only.engine",
+                    "conf_floor": None,
+                    "conf_thres": 0.23,
+                    "device": None,
+                    "preprocess_mode": None,
+                },
+                "cameras": [{"cam_id": "C01", "rtsp_url": "rtsp://localhost:8554/C01"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    EdgeWorker.from_config(cfg1)
+    assert trt_inits[-1]["model_path"] is None
+    assert trt_inits[-1]["engine_path"] == "models/yolo11s_only.engine"
+    assert trt_inits[-1]["conf_floor"] == pytest.approx(0.23)
+    assert trt_inits[-1]["device"] == "cuda:0"
+    assert trt_inits[-1]["preprocess_mode"] == "cpu"
+
+    # 2. Both conf_floor and conf_thres null -> 0.10; 0.0 and "" preserved
+    cfg2 = tmp_path / "cfg2.yaml"
+    cfg2.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"metrics_port": None},
+                "detector": {
+                    "type": "trt",
+                    "engine_path": "models/yolo11s_only.engine",
+                    "conf_floor": None,
+                    "conf_thres": None,
+                },
+                "cameras": [{"cam_id": "C01", "rtsp_url": "rtsp://localhost:8554/C01"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    EdgeWorker.from_config(cfg2)
+    assert trt_inits[-1]["conf_floor"] == pytest.approx(0.10)
+
+    cfg3 = tmp_path / "cfg3.yaml"
+    cfg3.write_text(
+        yaml.safe_dump(
+            {
+                "worker": {"metrics_port": None},
+                "detector": {
+                    "type": "trt",
+                    "engine_path": "models/yolo11s_only.engine",
+                    "conf_floor": 0.0,
+                    "device": "",
+                },
+                "cameras": [{"cam_id": "C01", "rtsp_url": "rtsp://localhost:8554/C01"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    EdgeWorker.from_config(cfg3)
+    assert trt_inits[-1]["conf_floor"] == pytest.approx(0.0)
+    assert trt_inits[-1]["device"] == ""
+
+    # eval/detector_resolver also handles preprocess_mode: null
+    from eval.detector_resolver import resolve_eval_detector
+
+    eval_calls: list[dict[str, object]] = []
+    resolve_eval_detector(
+        {
+            "detector": {
+                "type": "trt",
+                "engine_path": "models/yolo11s_only.engine",
+                "conf_floor": None,
+                "device": None,
+                "preprocess_mode": None,
+            }
+        },
+        None,
+        trt_cls=lambda **kw: (eval_calls.append(kw), FakeTrtDetector(**kw))[1],
+    )
+    assert eval_calls[0]["conf_floor"] == pytest.approx(0.10)
+    assert eval_calls[0]["device"] == "cuda:0"
+    assert eval_calls[0]["preprocess_mode"] == "cpu"
+
+
+def test_ffmpeg_nvdec_rtsp_stops_after_ffprobe_without_spawning_ffmpeg_and_redacts_subprocess_error(
+    monkeypatch,
+) -> None:
+    popen_calls: list[list[str]] = []
+    probe_done = threading.Event()
+    src_holder: list[FFmpegNVDECRTSPSource] = []
+
+    def fake_run(cmd, **kwargs):
+        src_holder[0]._stop_event.set()
+        probe_done.set()
+        return _make_ffprobe_result(16, 12, r_frame_rate="15/1")
+
+    def fake_popen(cmd, **kwargs):
+        popen_calls.append(list(cmd))
+        return _FakePopen(cmd, stdout_chunks=[])
+
+    monkeypatch.setattr(edge_ingest.subprocess, "run", fake_run)
+    monkeypatch.setattr(edge_ingest.subprocess, "Popen", fake_popen)
+
+    src = FFmpegNVDECRTSPSource("C01", "rtsp://admin:secretpass@10.0.0.9/C01")
+    src_holder.append(src)
+    src.open()
+    try:
+        assert probe_done.wait(timeout=2.0)
+        if src._thread is not None:
+            src._thread.join(timeout=2.0)
+        assert popen_calls == []
+        assert src.is_connected is False
+    finally:
+        src.close()
+
+    # SubprocessError with raw RTSP credentials in exc.cmd must be redacted in logs
+    buf = io.StringIO()
+    src_err = FFmpegNVDECRTSPSource(
+        "C02",
+        "rtsp://admin:secretpass@10.0.0.9/C02",
+        logger=edge_ingest.get_logger("edge.ingest", stream=buf),
+        fallback_to_opencv=False,
+    )
+    logged_once = threading.Event()
+
+    def fake_run_err(cmd, **kwargs):
+        raise subprocess.CalledProcessError(returncode=1, cmd=list(cmd))
+
+    orig_wait = src_err._stop_event.wait
+
+    def fake_wait(timeout: float | None = None) -> bool:
+        logged_once.set()
+        src_err._stop_event.set()
+        return orig_wait(0.0)
+
+    monkeypatch.setattr(edge_ingest.subprocess, "run", fake_run_err)
+    monkeypatch.setattr(src_err._stop_event, "wait", fake_wait)
+    src_err.open()
+    try:
+        assert logged_once.wait(timeout=2.0)
+    finally:
+        src_err.close()
+
+    assert "secretpass" not in buf.getvalue()
+    assert "***@10.0.0.9" in buf.getvalue()
+    assert "CV_INGEST_001" in buf.getvalue()
+
+
+def test_ffmpeg_nvdec_rtsp_fallback_close_and_stderr_lock_safety(monkeypatch) -> None:
+    def fake_run(cmd, **kwargs):
+        return _make_ffprobe_result(16, 12, r_frame_rate="15/1")
+
+    def fake_popen(cmd, **kwargs):
+        return _FakePopen(
+            cmd,
+            stdout_chunks=[],
+            stderr_chunks=[b"Cannot load libcuda.so.1\nhwaccel cuda failed\n"],
+            returncode=1,
+        )
+
+    class FakeCV2Capture:
+        def __init__(self, *_args) -> None:
+            pass
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop_id: int) -> float:
+            return 15.0 if prop_id == cv2.CAP_PROP_FPS else 0.0
+
+        def read(self) -> tuple[bool, np.ndarray]:
+            time.sleep(0.02)
+            return True, np.zeros((12, 16, 3), dtype=np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(edge_ingest.subprocess, "run", fake_run)
+    monkeypatch.setattr(edge_ingest.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cv2, "VideoCapture", FakeCV2Capture)
+
+    src = FFmpegNVDECRTSPSource("C03", "rtsp://localhost:8554/C03", fallback_to_opencv=True)
+    src.open()
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and not src.using_opencv_fallback:
+        time.sleep(0.01)
+    assert src.using_opencv_fallback is True
+    _ = src.corrupt_frames_count
+    _ = src.reconnect_count
+    _ = src.is_connected
+    src.close()
+    assert src._opencv_fallback is None
+    assert src.is_connected is False
+
+    # Verify _start_stderr_drain synchronizes deque appends using the provided lock
+    r_fd, w_fd = os.pipe()
+    err_reader = os.fdopen(r_fd, "rb")
+    lock = threading.Lock()
+    drain_thread, tail = edge_ingest._start_stderr_drain(err_reader, name="test-err", lock=lock)
+    try:
+        def _writer() -> None:
+            for i in range(400):
+                os.write(w_fd, f"line-{i}\n".encode())
+            os.close(w_fd)
+
+        wt = threading.Thread(target=_writer, daemon=True)
+        wt.start()
+        while wt.is_alive():
+            with lock:
+                snap = list(tail)
+            assert len(snap) <= 32
+        wt.join(timeout=2.0)
+        if drain_thread is not None:
+            drain_thread.join(timeout=2.0)
+        with lock:
+            assert "line-399" in tail[-1]
+    finally:
+        if drain_thread is not None and drain_thread.is_alive():
+            with lock:
+                pass
+
+
+def test_ffmpeg_nvdec_video_source_fallback_preserves_container_fps_without_seqinfo(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    video_path = tmp_path / "clip_20fps.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 20.0, (32, 24))
+    assert writer.isOpened()
+    try:
+        for i in range(3):
+            writer.write(np.full((24, 32, 3), (i + 1) * 30, dtype=np.uint8))
+    finally:
+        writer.release()
+
+    def fake_run_fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(returncode=1, cmd=list(cmd))
+
+    monkeypatch.setattr(edge_ingest.subprocess, "run", fake_run_fail)
+
+    src = FFmpegNVDECVideoSource(video_path, cam_id="C_NO_SEQ", fallback_to_opencv=True)
+    with src:
+        frames = []
+        while (pkt := src.read()) is not None:
+            frames.append(pkt)
+
+    assert src.using_opencv_fallback is True
+    assert src.fps == pytest.approx(20.0)
+    assert len(frames) == 3
+    assert [p.fps for p in frames] == [pytest.approx(20.0)] * 3
+    assert [p.ts_ms for p in frames] == [0, 50, 100]

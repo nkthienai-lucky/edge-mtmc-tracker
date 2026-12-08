@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
-from edge.detectors.base import BaseDetector
+from edge.detectors.base import BaseDetector, extract_detector_common_kwargs
 from edge.detectors.cached_detector import compute_cache_key
 from eval.class_mapping import CLASS_MAP_VERSION
 
@@ -20,44 +20,33 @@ def resolve_eval_detector(
     """Instantiate an eval detector from config (if None) and return ``(detector, meta, key)``."""
     det_cfg = dict(cfg.get("detector", {}))
     if detector is None:
-        det_type = str(det_cfg.get("type", "ultralytics")).strip().lower()
-        raw_conf = det_cfg.get("conf_floor")
-        if raw_conf is None:
-            raw_conf = det_cfg.get("conf_thres")
-        conf_floor = float(0.10 if raw_conf is None else raw_conf)
-
-        raw_device = det_cfg.get("device")
-        device = str("cuda:0" if raw_device is None else raw_device)
-
-        common_kwargs: dict[str, Any] = {
-            "imgsz": int(det_cfg.get("imgsz", 640)),
-            "conf_floor": conf_floor,
-            "iou": float(det_cfg.get("iou", 0.70)),
-            "max_det": int(det_cfg.get("max_det", 500)),
-            "agnostic_nms": bool(det_cfg.get("agnostic_nms", True)),
-            "device": device,
-        }
+        raw_type = det_cfg.get("type")
+        det_type = str("ultralytics" if raw_type is None else raw_type).strip().lower()
+        common_kwargs = extract_detector_common_kwargs(det_cfg)
 
         if det_type == "ultralytics":
             if ultralytics_cls is None:
                 from edge.detectors.ultralytics_detector import UltralyticsDetector
 
                 ultralytics_cls = UltralyticsDetector
+            raw_model = det_cfg.get("model_path")
+            raw_half = det_cfg.get("use_half")
             detector = ultralytics_cls(
-                model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
+                model_path="models/yolo11s.pt" if raw_model is None else raw_model,
                 **common_kwargs,
-                use_half=bool(det_cfg.get("use_half", True)),
+                use_half=bool(True if raw_half is None else raw_half),
             )
         elif det_type == "trt":
             if trt_cls is None:
                 from edge.detectors.trt_detector import TrtDetector
 
                 trt_cls = TrtDetector
+            raw_preprocess = det_cfg.get("preprocess_mode")
             detector = trt_cls(
                 model_path=det_cfg.get("model_path"),
                 engine_path=det_cfg.get("engine_path"),
                 **common_kwargs,
-                preprocess_mode=det_cfg.get("preprocess_mode", "cpu"),
+                preprocess_mode="cpu" if raw_preprocess is None else raw_preprocess,
             )
         else:
             raise ValueError(f"Unsupported detector type: {det_type!r}")
