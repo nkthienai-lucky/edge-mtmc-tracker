@@ -61,11 +61,15 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     """Atomically write raw bytes via a sibling temporary file + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    with tmp_path.open("wb") as fh:
-        fh.write(data)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp_path, path)
+    try:
+        with tmp_path.open("wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -344,6 +348,7 @@ def build_trt_engine(
     calib_cache: Path | str | None = None,
     max_calib_images: int = 500,
     mixed_precision_head_fp16: bool = False,
+    int8_allow_fp16: bool = False,
     head_fp16_pattern: str = DEFAULT_HEAD_FP16_PATTERN,
     workspace_mb: int = 2048,
     device: str = "cuda:0",
@@ -404,7 +409,8 @@ def build_trt_engine(
     profile = builder.create_optimization_profile()
     profile.set_shape(input_name, resolved_min, resolved_opt, resolved_max)
     config.add_optimization_profile(profile)
-    config.set_flag(trt.BuilderFlag.FP16)
+    if precision == "fp16" or (precision == "int8" and int8_allow_fp16):
+        config.set_flag(trt.BuilderFlag.FP16)
 
     effective_precision = "fp16"
     calibrator: EntropyCalibrator2 | None = None
@@ -414,10 +420,10 @@ def build_trt_engine(
         cache_path = (
             Path(calib_cache) if calib_cache is not None else engine_path.with_suffix(".calib")
         )
-        if calib_dir is not None:
-            calib_images = discover_calibration_images(calib_dir, max_images=max_calib_images)
-        elif cache_path.is_file():
+        if cache_path.is_file():
             calib_images = []
+        elif calib_dir is not None:
+            calib_images = discover_calibration_images(calib_dir, max_images=max_calib_images)
         else:
             raise ValueError("--calib-dir is required for INT8 build when no --calib-cache exists")
 
@@ -434,12 +440,13 @@ def build_trt_engine(
 
         if mixed_precision_head_fp16:
             config.set_flag(trt.BuilderFlag.PREFER_PRECISION_CONSTRAINTS)
+            head_dtype = trt.DataType.HALF if int8_allow_fp16 else trt.DataType.FLOAT
             head_layers = select_head_fp16_layers(network, head_fp16_pattern)
             for layer in head_layers:
-                layer.precision = trt.DataType.HALF
+                layer.precision = head_dtype
                 for out_idx in range(int(layer.num_outputs)):
                     if layer.get_output(out_idx).dtype in (trt.DataType.FLOAT, trt.DataType.HALF):
-                        layer.set_output_type(out_idx, trt.DataType.HALF)
+                        layer.set_output_type(out_idx, head_dtype)
             effective_precision = "int8_mixed"
 
     serialized = builder.build_serialized_network(network, config)
@@ -562,8 +569,23 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mixed-precision-head-fp16",
+        "--mixed-precision-head-fp32",
+        dest="mixed_precision_head_fp16",
         action="store_true",
-        help="Keep YOLO11s detect head Conv/DFL/Sigmoid layers in FP16 during INT8 build.",
+        help=(
+            "Keep YOLO11s detect head Conv/DFL/Sigmoid layers in FP32 (default) "
+            "or FP16 (when --int8-allow-fp16 is set) during INT8 build."
+        ),
+    )
+    parser.add_argument(
+        "--int8-allow-fp16",
+        action="store_true",
+        default=False,
+        help=(
+            "Also set BuilderFlag.FP16 during --precision int8 builds. "
+            "Disabled by default because TRT 10.16 on Blackwell (sm_120) hits a "
+            "MyelinCheckException when FP16 and INT8+calibrator are combined."
+        ),
     )
     parser.add_argument(
         "--head-fp16-pattern",
@@ -640,6 +662,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         calib_cache=args.calib_cache,
         max_calib_images=args.max_calib_images,
         mixed_precision_head_fp16=args.mixed_precision_head_fp16,
+        int8_allow_fp16=args.int8_allow_fp16,
         head_fp16_pattern=args.head_fp16_pattern,
         workspace_mb=args.workspace_mb,
         device=args.device,

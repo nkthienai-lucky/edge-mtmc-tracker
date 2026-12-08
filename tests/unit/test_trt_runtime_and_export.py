@@ -482,3 +482,282 @@ def test_export_trt_calib_discovery_head_regex_and_cli(
     assert calibrator.get_batch(["images"]) is None
     calibrator.write_calibration_cache(b"TRT-10-CALIB-TABLE")
     assert calibrator.read_calibration_cache() == b"TRT-10-CALIB-TABLE"
+
+
+def test_build_trt_engine_precision_flags_head_constraints_and_calib_cache_skip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify BuilderFlag selection, head FP32/FP16 constraints, calib-cache skip, and CLI flags."""
+    from ops import export_trt
+
+    class _FakeBuilderFlag:
+        FP16 = "FP16"
+        INT8 = "INT8"
+        PREFER_PRECISION_CONSTRAINTS = "PREFER_PRECISION_CONSTRAINTS"
+
+    class _FakeMemoryPoolType:
+        WORKSPACE = "WORKSPACE"
+
+    class _FakeOutputTensor:
+        def __init__(self, name: str, dtype: str = _FakeDataType.FLOAT) -> None:
+            self.name = name
+            self.dtype = dtype
+
+    class _FakeLayer:
+        def __init__(self, name: str, layer_type: str, out_dtype: str = _FakeDataType.FLOAT) -> None:
+            self.name = name
+            self.type = layer_type
+            self.num_outputs = 1
+            self._out = _FakeOutputTensor(f"{name}:0", out_dtype)
+            self.precision: str | None = None
+            self.output_types: dict[int, str] = {}
+
+        def get_output(self, idx: int) -> _FakeOutputTensor:
+            assert idx == 0
+            return self._out
+
+        def set_output_type(self, idx: int, dtype: str) -> None:
+            self.output_types[idx] = dtype
+
+    class _FakeNetwork:
+        def __init__(self) -> None:
+            self._layers = [
+                _FakeLayer("/model.10/cv1/Conv", _FakeLayerType.CONVOLUTION),
+                _FakeLayer("/model.23/cv2.0/cv2.0.2/Conv", _FakeLayerType.CONVOLUTION),
+                _FakeLayer("/model.23/dfl/Softmax", _FakeLayerType.SOFTMAX),
+                _FakeLayer("/model.23/Sigmoid", _FakeLayerType.ACTIVATION),
+            ]
+            self.num_layers = len(self._layers)
+            self.num_inputs = 1
+            self.num_outputs = 1
+            self._input = _FakeOutputTensor("images", _FakeDataType.FLOAT)
+            self._output = _FakeOutputTensor("output0", _FakeDataType.FLOAT)
+
+        def get_layer(self, idx: int) -> _FakeLayer:
+            return self._layers[idx]
+
+        def get_input(self, idx: int) -> _FakeOutputTensor:
+            assert idx == 0
+            return self._input
+
+        def get_output(self, idx: int) -> _FakeOutputTensor:
+            assert idx == 0
+            return self._output
+
+    class _FakeProfile:
+        def __init__(self) -> None:
+            self.shapes: list[tuple[str, tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+
+        def set_shape(
+            self,
+            name: str,
+            min_s: tuple[int, ...],
+            opt_s: tuple[int, ...],
+            max_s: tuple[int, ...],
+        ) -> None:
+            self.shapes.append((name, min_s, opt_s, max_s))
+
+    class _FakeConfig:
+        def __init__(self) -> None:
+            self.flags: set[str] = set()
+            self.int8_calibrator: object | None = None
+            self.workspace_limit: int | None = None
+            self.profiles: list[_FakeProfile] = []
+
+        def set_memory_pool_limit(self, pool_type: str, limit: int) -> None:
+            assert pool_type == _FakeMemoryPoolType.WORKSPACE
+            self.workspace_limit = limit
+
+        def add_optimization_profile(self, profile: _FakeProfile) -> None:
+            self.profiles.append(profile)
+
+        def set_flag(self, flag: str) -> None:
+            self.flags.add(flag)
+
+    records: list[tuple[_FakeNetwork, _FakeConfig]] = []
+
+    class _FakeParser:
+        num_errors = 0
+
+        def __init__(self, network: _FakeNetwork, logger: object) -> None:
+            self._network = network
+            self._logger = logger
+
+        def parse_from_file(self, path: str) -> bool:
+            assert Path(path).is_file()
+            return True
+
+    class _FakeBuilder:
+        def __init__(self, logger: object) -> None:
+            self._logger = logger
+
+        def create_network(self, flags: int) -> _FakeNetwork:
+            assert flags == 0
+            return _FakeNetwork()
+
+        def create_builder_config(self) -> _FakeConfig:
+            return _FakeConfig()
+
+        def create_optimization_profile(self) -> _FakeProfile:
+            return _FakeProfile()
+
+        def build_serialized_network(self, network: _FakeNetwork, config: _FakeConfig) -> bytes:
+            records.append((network, config))
+            return b"fake-trt-engine-payload"
+
+    fake_trt = SimpleNamespace(
+        __version__="10.16.1.11",
+        BuilderFlag=_FakeBuilderFlag,
+        MemoryPoolType=_FakeMemoryPoolType,
+        LayerType=_FakeLayerType,
+        DataType=_FakeDataType,
+        Builder=_FakeBuilder,
+        OnnxParser=_FakeParser,
+    )
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            get_device_capability=lambda idx=0: (12, 0),
+        )
+    )
+    monkeypatch.setattr(export_trt, "_import_tensorrt", lambda: fake_trt)
+    monkeypatch.setattr(export_trt, "_import_torch", lambda: fake_torch)
+    monkeypatch.setattr(export_trt, "_get_trt_logger", lambda: object())
+
+    onnx_file = tmp_path / "yolo11s.onnx"
+    onnx_file.write_bytes(b"fake-onnx")
+    calib_dir = tmp_path / "calib_imgs"
+    calib_dir.mkdir()
+    (calib_dir / "frame_0001.jpg").write_bytes(b"jpg")
+
+    # 1. precision="fp16" -> FP16 only (no INT8)
+    _, fp16_meta_path = export_trt.build_trt_engine(
+        onnx_path=onnx_file,
+        engine_out=tmp_path / "yolo_fp16.engine",
+        model_role="detect",
+        precision="fp16",
+    )
+    _, fp16_cfg = records[-1]
+    assert _FakeBuilderFlag.FP16 in fp16_cfg.flags
+    assert _FakeBuilderFlag.INT8 not in fp16_cfg.flags
+    assert json.loads(fp16_meta_path.read_text(encoding="utf-8"))["precision"] == "fp16"
+
+    # 2. precision="int8" (default int8_allow_fp16=False) -> INT8 only (NO FP16)
+    _, int8_meta_path = export_trt.build_trt_engine(
+        onnx_path=onnx_file,
+        engine_out=tmp_path / "yolo_int8.engine",
+        model_role="detect",
+        precision="int8",
+        calib_dir=calib_dir,
+        calib_cache=tmp_path / "new.calib",
+    )
+    _, int8_cfg = records[-1]
+    assert _FakeBuilderFlag.INT8 in int8_cfg.flags
+    assert _FakeBuilderFlag.FP16 not in int8_cfg.flags
+    assert int8_cfg.int8_calibrator is not None
+    assert json.loads(int8_meta_path.read_text(encoding="utf-8"))["precision"] == "int8"
+
+    # 3. precision="int8" + mixed_precision_head_fp16=True (int8_allow_fp16=False) ->
+    #    INT8 + PREFER_PRECISION_CONSTRAINTS, NO FP16, /model.23 head constrained to DataType.FLOAT
+    _, mixed_fp32_meta_path = export_trt.build_trt_engine(
+        onnx_path=onnx_file,
+        engine_out=tmp_path / "yolo_int8_mixed_fp32.engine",
+        model_role="detect",
+        precision="int8",
+        calib_dir=calib_dir,
+        calib_cache=tmp_path / "new2.calib",
+        mixed_precision_head_fp16=True,
+    )
+    mixed_fp32_net, mixed_fp32_cfg = records[-1]
+    assert _FakeBuilderFlag.INT8 in mixed_fp32_cfg.flags
+    assert _FakeBuilderFlag.PREFER_PRECISION_CONSTRAINTS in mixed_fp32_cfg.flags
+    assert _FakeBuilderFlag.FP16 not in mixed_fp32_cfg.flags
+    assert json.loads(mixed_fp32_meta_path.read_text(encoding="utf-8"))["precision"] == "int8_mixed"
+    backbone_layer = mixed_fp32_net.get_layer(0)
+    assert backbone_layer.precision is None
+    assert backbone_layer.output_types == {}
+    for idx in (1, 2, 3):
+        head_layer = mixed_fp32_net.get_layer(idx)
+        assert head_layer.precision == _FakeDataType.FLOAT
+        assert head_layer.output_types == {0: _FakeDataType.FLOAT}
+
+    # 4. precision="int8" + mixed_precision_head_fp16=True + int8_allow_fp16=True ->
+    #    INT8 + FP16 + PREFER_PRECISION_CONSTRAINTS, /model.23 head constrained to DataType.HALF
+    _, mixed_fp16_meta_path = export_trt.build_trt_engine(
+        onnx_path=onnx_file,
+        engine_out=tmp_path / "yolo_int8_mixed_fp16.engine",
+        model_role="detect",
+        precision="int8",
+        calib_dir=calib_dir,
+        calib_cache=tmp_path / "new3.calib",
+        mixed_precision_head_fp16=True,
+        int8_allow_fp16=True,
+    )
+    mixed_fp16_net, mixed_fp16_cfg = records[-1]
+    assert _FakeBuilderFlag.INT8 in mixed_fp16_cfg.flags
+    assert _FakeBuilderFlag.FP16 in mixed_fp16_cfg.flags
+    assert _FakeBuilderFlag.PREFER_PRECISION_CONSTRAINTS in mixed_fp16_cfg.flags
+    assert json.loads(mixed_fp16_meta_path.read_text(encoding="utf-8"))["precision"] == "int8_mixed"
+    for idx in (1, 2, 3):
+        head_layer = mixed_fp16_net.get_layer(idx)
+        assert head_layer.precision == _FakeDataType.HALF
+        assert head_layer.output_types == {0: _FakeDataType.HALF}
+
+    # 5. Existing calib_cache skips discover_calibration_images even when calib_dir is provided or None
+    existing_cache = tmp_path / "existing.calib"
+    existing_cache.write_bytes(b"TRT-10-CACHE")
+    monkeypatch.setattr(
+        export_trt,
+        "discover_calibration_images",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not discover images when cache exists")),
+    )
+    export_trt.build_trt_engine(
+        onnx_path=onnx_file,
+        engine_out=tmp_path / "yolo_cached.engine",
+        model_role="detect",
+        precision="int8",
+        calib_dir=tmp_path / "nonexistent_dir",
+        calib_cache=existing_cache,
+    )
+    export_trt.build_trt_engine(
+        onnx_path=onnx_file,
+        engine_out=tmp_path / "yolo_cached_none.engine",
+        model_role="detect",
+        precision="int8",
+        calib_dir=None,
+        calib_cache=existing_cache,
+    )
+
+    # 6. CLI flags --int8-allow-fp16 and --mixed-precision-head-fp32
+    default_args = export_trt.parse_args(
+        ["--task", "detect", "--engine-out", "models/yolo.engine", "--precision", "int8"]
+    )
+    assert default_args.int8_allow_fp16 is False
+    assert default_args.mixed_precision_head_fp16 is False
+
+    fp32_head_args = export_trt.parse_args(
+        [
+            "--task",
+            "detect",
+            "--engine-out",
+            "models/yolo.engine",
+            "--precision",
+            "int8",
+            "--mixed-precision-head-fp32",
+            "--int8-allow-fp16",
+        ]
+    )
+    assert fp32_head_args.mixed_precision_head_fp16 is True
+    assert fp32_head_args.int8_allow_fp16 is True
+
+    # 7. _atomic_write_bytes cleans up temporary file on failure
+    target = tmp_path / "fail.bin"
+    monkeypatch.setattr(
+        export_trt.os,
+        "replace",
+        lambda src, dst: (_ for _ in ()).throw(OSError("disk error")),
+    )
+    with pytest.raises(OSError, match="disk error"):
+        export_trt._atomic_write_bytes(target, b"data")
+    assert list(tmp_path.glob("fail.bin.*.tmp")) == []
