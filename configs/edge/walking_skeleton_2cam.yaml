@@ -1,0 +1,38 @@
+edge_node_id: edge-box-01
+
+nats:
+  url: nats://localhost:4222
+  stream_name: MTMC
+  subject_prefix: mtmc
+
+worker:
+  target_fps: 15.0
+  publish_hz: 5.0
+  heartbeat_interval_sec: 5.0
+  read_timeout_ms: 5000
+  metrics_port: 9101
+
+detector:
+  type: ultralytics
+  model_path: models/yolo11s.pt
+  imgsz: 640
+  conf_floor: 0.10
+  iou: 0.70
+  max_det: 500
+  agnostic_nms: true
+  device: cuda:0
+  use_half: true
+
+tracker:
+  conf_low: 0.15
+  track_activation_threshold: 0.55
+  high_conf_det_threshold: 0.55
+  minimum_iou_threshold: 0.20
+  lost_track_buffer: 60
+  minimum_consecutive_frames: 3
+
+cameras:
+  - cam_id: cam_01
+    rtsp_url: rtsp://localhost:8554/cam_01
+  - cam_id: cam_02
+    rtsp_url: rtsp://localhost:8554/cam_02
