@@ -44,8 +44,8 @@ def coco_to_canonical(coco_id: int) -> int | None:
     return COCO_TO_CANONICAL.get(int(coco_id))
 
 
-def _convert_visdrone_gt_row(raw_line: str, row_idx: int) -> str:
-    """Convert a single VisDrone2019-MOT annotation row to VisDroneMot2DBox GT format."""
+def _parse_visdrone_gt_row(raw_line: str, row_idx: int) -> tuple[int, int, str, float, int]:
+    """Parse and validate a single VisDrone2019-MOT annotation row."""
     parts = [part.strip() for part in raw_line.strip().split(",")]
     if len(parts) < 8:
         raise ValueError(
@@ -65,7 +65,7 @@ def _convert_visdrone_gt_row(raw_line: str, row_idx: int) -> str:
     category = int(float(parts[7]))
 
     if category == VISDRONE_IGNORED_REGION_CAT:
-        return f"{frame},-1,{bbox},0,13,1"
+        return frame, target_id, bbox, score, category
 
     if category in VISDRONE_TO_CANONICAL and score > 0:
         if target_id < 0:
@@ -73,21 +73,54 @@ def _convert_visdrone_gt_row(raw_line: str, row_idx: int) -> str:
                 f"Valid VisDrone GT row {row_idx} (category={category}, score={score}) "
                 f"must have target_id >= 0, got {target_id}."
             )
-        return f"{frame},{target_id},{bbox},1,1,1"
+        return frame, target_id, bbox, score, category
 
     if category in VISDRONE_TO_CANONICAL or category in VISDRONE_DISTRACTOR_CATS:
-        # Assign unique synthetic IDs when source ID <= 0 so TrackEval _check_unique_ids passes.
-        out_id = target_id if target_id > 0 else SYNTHETIC_DISTRACTOR_ID_OFFSET + row_idx
-        return f"{frame},{out_id},{bbox},0,8,1"
+        return frame, target_id, bbox, score, category
 
     raise ValueError(f"Unknown VisDrone object category {category} at row {row_idx}.")
 
 
+def _format_visdrone_gt_row(
+    row_idx: int,
+    frame: int,
+    target_id: int,
+    bbox: str,
+    score: float,
+    category: int,
+    id_offset: int,
+) -> str:
+    """Format a parsed VisDrone2019-MOT row into a 1-indexed VisDroneMot2DBox GT line."""
+    if category == VISDRONE_IGNORED_REGION_CAT:
+        return f"{frame},-1,{bbox},0,13,1"
+
+    if category in VISDRONE_TO_CANONICAL and score > 0:
+        return f"{frame},{target_id + id_offset},{bbox},1,1,1"
+
+    # Assign unique synthetic IDs when source ID <= 0 so TrackEval _check_unique_ids passes.
+    out_id = (target_id + id_offset) if target_id > 0 else SYNTHETIC_DISTRACTOR_ID_OFFSET + row_idx
+    return f"{frame},{out_id},{bbox},0,8,1"
+
+
 def convert_visdrone_gt_lines(lines: Iterable[str]) -> list[str]:
-    """Convert VisDrone2019-MOT GT lines into MOTChallenge-compatible VisDroneMot2DBox lines."""
-    converted: list[str] = []
+    """Convert VisDrone2019-MOT GT lines into 1-indexed ``VisDroneMot2DBox`` lines.
+
+    Accepts 0-indexed valid ``target_id >= 0`` from raw VisDrone2019-MOT annotations; when any
+    valid mapped row uses ``target_id == 0``, all valid IDs and positive distractor IDs in the
+    sequence are bijectively shifted by ``+1`` so emitted non-ignored IDs are always ``>= 1``.
+    """
+    parsed: list[tuple[int, int, int, str, float, int]] = []
+    uses_zero_based_ids = False
     for row_idx, raw_line in enumerate(lines):
         if not raw_line.strip():
             continue
-        converted.append(_convert_visdrone_gt_row(raw_line, row_idx))
-    return converted
+        frame, target_id, bbox, score, category = _parse_visdrone_gt_row(raw_line, row_idx)
+        if category in VISDRONE_TO_CANONICAL and score > 0 and target_id == 0:
+            uses_zero_based_ids = True
+        parsed.append((row_idx, frame, target_id, bbox, score, category))
+
+    id_offset = 1 if uses_zero_based_ids else 0
+    return [
+        _format_visdrone_gt_row(row_idx, frame, target_id, bbox, score, category, id_offset)
+        for row_idx, frame, target_id, bbox, score, category in parsed
+    ]

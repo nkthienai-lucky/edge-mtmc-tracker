@@ -155,12 +155,25 @@ def test_visdrone_dataset_evaluates_zero_indexed_valid_gt_ids(tmp_path: Path) ->
     te, _ = import_trackeval()
     raw_visdrone_gt = [
         "1,0,10,10,40,40,1,4,0,0",
+        "1,1,100,100,30,60,1,1,0,0",
+        "1,2,200,200,30,30,1,7,0,0",
+        "1,0,260,200,30,30,1,11,0,0",
         "2,0,12,10,40,40,1,4,0,0",
+        "2,1,102,100,30,60,1,1,0,0",
+        "2,2,202,200,30,30,1,7,0,0",
     ]
     gt_lines = convert_visdrone_gt_lines(raw_visdrone_gt)
+    emitted_ids = [int(line.split(",")[1]) for line in gt_lines]
+    assert all(obj_id >= 1 for obj_id in emitted_ids)
+    assert len({int(line.split(",")[1]) for line in gt_lines[:4]}) == 4
+
     preds = [
         "1,1,10,10,40,40,1,-1,-1,-1",
+        "1,2,100,100,30,60,1,-1,-1,-1",
+        "1,3,200,200,30,30,1,-1,-1,-1",  # matches distractor -> pruned
         "2,1,12,10,40,40,1,-1,-1,-1",
+        "2,2,102,100,30,60,1,-1,-1,-1",
+        "2,3,202,200,30,30,1,-1,-1,-1",  # matches distractor -> pruned
     ]
     ds = _write_seq(tmp_path, "seq_zero", 2, gt_lines, preds)
     evaluator = te.Evaluator(
@@ -180,5 +193,6 @@ def test_visdrone_dataset_evaluates_zero_indexed_valid_gt_ids(tmp_path: Path) ->
     assert output_msg["VisDroneMot2DBox"]["b0"] == "Success"
     combined = output_res["VisDroneMot2DBox"]["b0"]["COMBINED_SEQ"]["pedestrian"]
     assert np.isclose(float(np.mean(combined["HOTA"]["HOTA"])), 1.0)
+    assert np.isclose(float(combined["CLEAR"]["MOTA"]), 1.0)
     assert np.isclose(float(combined["Identity"]["IDF1"]), 1.0)
     assert int(combined["CLEAR"]["IDSW"]) == 0

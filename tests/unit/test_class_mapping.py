@@ -66,13 +66,21 @@ def test_convert_visdrone_gt_lines_handles_all_valid_categories_and_score_zero()
 
 def test_convert_visdrone_gt_lines_accepts_zero_indexed_valid_target_id() -> None:
     raw = [
-        "1,0,10,10,20,20,1,4,0,0",  # real VisDrone2019-MOT uses 0-indexed object IDs
-        "1,0,200,200,30,30,1,7,0,0",  # distractor with id=0 still gets distinct synthetic ID
+        "1,1,40,40,20,30,1,1,0,0",  # valid id=1 appears before id=0 -> must still shift to 2
+        "1,2,100,100,25,25,1,7,0,0",  # positive-ID distractor -> shifted to 3 (no collision)
+        "1,0,200,200,30,30,1,11,0,0",  # distractor with id=0 -> distinct synthetic ID >= 10_000_000
+        "2,0,10,10,20,20,1,4,0,0",  # 0-indexed valid track -> remapped to 1
+        "2,1,42,40,20,30,1,1,0,0",  # consistent across frames -> remapped to 2
     ]
     out = convert_visdrone_gt_lines(raw)
-    assert out[0] == "1,0,10,10,20,20,1,1,1"
-    assert out[1].endswith(",0,8,1")
-    assert int(out[1].split(",")[1]) >= 10_000_000
+    assert out[0] == "1,2,40,40,20,30,1,1,1"
+    assert out[1] == "1,3,100,100,25,25,0,8,1"
+    assert out[2].endswith(",0,8,1")
+    assert int(out[2].split(",")[1]) >= 10_000_000
+    assert out[3] == "2,1,10,10,20,20,1,1,1"
+    assert out[4] == "2,2,42,40,20,30,1,1,1"
+    for line in out:
+        assert int(line.split(",")[1]) >= 1
 
 
 def test_convert_visdrone_gt_lines_rejects_invalid_id_or_category() -> None:
