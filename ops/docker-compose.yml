@@ -46,11 +46,15 @@ services:
       - "8000:8000"
     volumes:
       - ${CENTRAL_TOPOLOGY_HOST_PATH:-../data/prepared/synthehicle/Town01-O-day/topology.yaml}:/app/config/topology.yaml:ro
+      - ${CENTRAL_RULES_DIR_HOST_PATH:-../configs/rules}:/app/config/rules:ro
+      - ./data/central:/app/data
     environment:
       NATS_URL: nats://nats:4222
       QDRANT_URL: http://qdrant:6333
       ENABLE_MTMC: "true"
       TOPOLOGY_PATH: /app/config/topology.yaml
+      RULES_CONFIG_PATH: /app/config/rules/synthehicle_town01_rules.yaml
+      CENTRAL_SQLITE_PATH: /app/data/central.db
       ST_D_MAX_NOMINAL_M: "4.5"
       ST_D_MAX_OCCLUDED_M: "6.5"
       MTMC_TAU_ONLINE: "0.55"

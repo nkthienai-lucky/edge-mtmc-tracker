@@ -8,15 +8,16 @@ import os
 import resource
 import sys
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 from fastapi import FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -26,11 +27,23 @@ from prometheus_client import (
     generate_latest,
 )
 
+from analytics.rules import RuleEngine, load_rule_config
+from analytics.state_machine import AlertRecord, RuleEngineConfig
 from central.consumer import CentralNATSConsumer
+from central.db import WarmDatabase
 from central.store import TrackStore
+from central.webhooks import WebhookDispatcher
 from common.errors import ERROR_META, AppError, ErrorCode
 from common.logging import get_logger
 from common.schemas import (
+    AbandonedCandidateBatchRequest,
+    AlertItem,
+    AlertPatchRequest,
+    AlertRuleType,
+    AlertsListResponse,
+    AlertState,
+    CameraROIsUpdateRequest,
+    CameraROIsUpdateResponse,
     ErrorDetail,
     ErrorEnvelope,
     GlobalTrackDetailResponse,
@@ -40,6 +53,9 @@ from common.schemas import (
     ReIDSearchResponse,
     TopologyResponse,
 )
+
+if TYPE_CHECKING:
+    import httpx
 from tracking.mtmc import (
     CameraTopology,
     InMemoryVectorGallery,
@@ -50,6 +66,13 @@ from tracking.mtmc import (
 )
 
 _WS_INTERVAL_SEC = 0.2
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
+_VALID_ALERT_RULE_TYPES: frozenset[str] = frozenset(
+    {"ILLEGAL_PARKING", "INTRUSION", "LOITERING", "ABANDONED_OBJECT"}
+)
+_VALID_ALERT_STATES: frozenset[str] = frozenset(
+    {"CONFIRMED", "ACKED", "FALSE_POSITIVE", "RESOLVED"}
+)
 _MATCH_LATENCY_MS_BUCKETS = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 250.0, 500.0)
 _KEYFRAME_PROCESS_DURATION_S_BUCKETS = (
     0.001,
@@ -162,6 +185,12 @@ def create_app(
     st_d_max_nominal_m: float = 2.5,
     st_d_max_occluded_m: float = 4.5,
     mtmc_tau_online: float = 0.45,
+    enable_rules: bool = True,
+    rules_config_path: Path | str | None = None,
+    sqlite_path: Path | str | None = None,
+    webhook_urls: Sequence[str] | None = None,
+    webhook_secret: str | None = None,
+    webhook_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Create an isolated Central Server FastAPI instance with its own store, MTMC, and metrics."""
     if not math.isfinite(cleanup_interval_sec) or cleanup_interval_sec <= 0.0:
@@ -197,12 +226,39 @@ def create_app(
         "Total number of NATS messages consumed by Central Server",
         registry=registry,
     )
+    central_alerts_total = Counter(
+        "central_alerts_total",
+        "Total number of Smart City alerts confirmed by RuleEngine",
+        registry=registry,
+    )
+    central_false_positives_total = Counter(
+        "central_false_positives_total",
+        "Total number of alerts marked as false positive by operators",
+        registry=registry,
+    )
+    central_rule_storm_mutes_total = Counter(
+        "central_rule_storm_mutes_total",
+        "Total number of camera alert storm auto-mute activations",
+        registry=registry,
+    )
+    central_webhook_failures_total = Counter(
+        "central_webhook_failures_total",
+        "Total number of webhook alert deliveries that failed after retries",
+        registry=registry,
+    )
 
     topology: CameraTopology | None = None
     if topology_path is not None:
         topology = CameraTopology.from_yaml(topology_path)
     elif associator is not None and associator.st_graph.topology is not None:
         topology = associator.st_graph.topology
+
+    # Load rule config before opening SQLite/Qdrant so missing explicit YAML fails closed early.
+    rule_cfg = (
+        load_rule_config(rules_config_path)
+        if rules_config_path is not None
+        else RuleEngineConfig()
+    )
 
     resolved_associator = associator
     owned_qdrant_gallery: QdrantVectorGallery | None = None
@@ -226,6 +282,32 @@ def create_app(
             logger=logger,
         )
 
+    db = WarmDatabase(sqlite_path if sqlite_path is not None else ":memory:")
+
+    def _on_storm_muted(_cam_id: str) -> None:
+        central_rule_storm_mutes_total.inc()
+
+    rule_engine: RuleEngine | None = None
+    if enable_rules:
+        rule_engine = RuleEngine(rule_cfg, on_storm_muted=_on_storm_muted)
+        # Overlay persisted SQLite camera ROIs on top of YAML defaults (empty [] wins too).
+        for persisted_cam_id, persisted_rois in db.load_all_camera_rois().items():
+            rule_engine.set_camera_rois(persisted_cam_id, persisted_rois)
+
+    webhook_dispatcher = WebhookDispatcher(
+        list(webhook_urls or ()),
+        secret=webhook_secret,
+        transport=webhook_transport,
+        on_failure=lambda _alert_id: central_webhook_failures_total.inc(),
+        logger=logger,
+    )
+
+    def _on_alerts(alerts: list[AlertRecord]) -> None:
+        for rec in alerts:
+            central_alerts_total.inc()
+            if webhook_dispatcher.has_active_targets:
+                webhook_dispatcher.enqueue(rec)
+
     resolved_offload = (
         (enable_mtmc or qdrant_url is not None or associator is not None)
         if offload_blocking is None
@@ -236,6 +318,9 @@ def create_app(
         track_ttl_ms=track_ttl_ms,
         associator=resolved_associator,
         topology=topology,
+        rule_engine=rule_engine,
+        db=db,
+        on_alerts=_on_alerts,
     )
     consumer = CentralNATSConsumer(
         store=store,
@@ -276,6 +361,8 @@ def create_app(
         try:
             if enable_nats:
                 await consumer.start()
+            # Start WebhookDispatcher strictly AFTER consumer.start() to preserve M1-M4 task count invariants.
+            await webhook_dispatcher.start()
             yield
         finally:
             try:
@@ -290,15 +377,23 @@ def create_app(
                     if enable_nats:
                         await consumer.stop()
                 finally:
+                    with suppress(Exception):
+                        await webhook_dispatcher.stop()
                     if owned_qdrant_gallery is not None:
                         with suppress(Exception):
                             owned_qdrant_gallery.close()
+                    with suppress(Exception):
+                        db.close()
 
     app_instance = FastAPI(title="Edge-MTMC Central Server", version="0.1.0", lifespan=lifespan)
     app_instance.state.store = store
     app_instance.state.consumer = consumer
     app_instance.state.associator = resolved_associator
     app_instance.state.topology = topology
+    app_instance.state.rule_engine = rule_engine
+    app_instance.state.db = db
+    app_instance.state.webhook_dispatcher = webhook_dispatcher
+    app_instance.state.enable_rules = bool(enable_rules)
     app_instance.state.registry = registry
     app_instance.state.stop_event = None
     app_instance.state.metrics = {
@@ -307,7 +402,14 @@ def create_app(
         "active_global_tracks": active_global_tracks,
         "central_rss_mb": central_rss_mb_gauge,
         "nats_messages_consumed_total": nats_messages_consumed_total,
+        "central_alerts_total": central_alerts_total,
+        "central_false_positives_total": central_false_positives_total,
+        "central_rule_storm_mutes_total": central_rule_storm_mutes_total,
+        "central_webhook_failures_total": central_webhook_failures_total,
     }
+
+    if _STATIC_DIR.is_dir():
+        app_instance.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
     @app_instance.exception_handler(AppError)
     async def handle_app_error(request: Request, exc: AppError) -> JSONResponse:
@@ -381,17 +483,93 @@ def create_app(
             return await asyncio.to_thread(store.search_reid, req)
         return store.search_reid(req)
 
+    @app_instance.get("/", include_in_schema=False)
+    @app_instance.get("/ui", include_in_schema=False)
+    async def serve_ui() -> FileResponse:
+        index_file = _STATIC_DIR / "index.html"
+        if not index_file.is_file():
+            raise AppError(ErrorCode.CV_API_002, "Dashboard UI asset not found")
+        return FileResponse(index_file, media_type="text/html")
+
     @app_instance.get("/api/v1/cameras/topology", response_model=TopologyResponse)
     async def get_cameras_topology() -> TopologyResponse:
         return store.get_topology_response()
 
+    @app_instance.put("/api/v1/cameras/{cam_id}/rois", response_model=CameraROIsUpdateResponse)
+    async def put_camera_rois(
+        cam_id: str, req: CameraROIsUpdateRequest
+    ) -> CameraROIsUpdateResponse:
+        if resolved_offload:
+            saved_rois = await asyncio.to_thread(store.set_camera_rois, cam_id, req.rois)
+        else:
+            saved_rois = store.set_camera_rois(cam_id, req.rois)
+        return CameraROIsUpdateResponse(cam_id=cam_id, rois=saved_rois)
+
+    @app_instance.get("/api/v1/alerts", response_model=AlertsListResponse)
+    async def get_alerts(
+        rule_type: str | None = Query(default=None),
+        state: str | None = Query(default=None),
+        cam_id: str | None = Query(default=None),
+        global_id: str | None = Query(default=None),
+        since_ms: int | None = Query(default=None, ge=0),
+        limit: int = Query(default=200, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ) -> AlertsListResponse:
+        if rule_type is not None and rule_type not in _VALID_ALERT_RULE_TYPES:
+            raise AppError(
+                ErrorCode.CV_API_001,
+                f"Invalid rule_type {rule_type!r}",
+                details={"rule_type": rule_type},
+            )
+        if state is not None and state not in _VALID_ALERT_STATES:
+            raise AppError(
+                ErrorCode.CV_API_001,
+                f"Invalid state {state!r}",
+                details={"state": state},
+            )
+        alerts = store.list_alerts(
+            rule_type=cast(AlertRuleType | None, rule_type),
+            state=cast(AlertState | None, state),
+            cam_id=cam_id,
+            global_id=global_id,
+            since_ms=since_ms,
+            limit=limit,
+            offset=offset,
+        )
+        return AlertsListResponse(alerts=alerts, total=len(alerts))
+
+    @app_instance.patch("/api/v1/alerts/{alert_id}", response_model=AlertItem)
+    async def patch_alert(alert_id: str, req: AlertPatchRequest) -> AlertItem:
+        updated, prev_state = store.patch_alert(alert_id, req.action, note=req.note)
+        if prev_state != "FALSE_POSITIVE" and updated.state == "FALSE_POSITIVE":
+            central_false_positives_total.inc()
+        return updated
+
+    @app_instance.post("/api/v1/analytics/candidates", response_model=AlertsListResponse)
+    async def post_abandoned_candidates(
+        req: AbandonedCandidateBatchRequest,
+    ) -> AlertsListResponse:
+        if resolved_offload:
+            alerts = await asyncio.to_thread(
+                store.evaluate_abandoned_candidates,
+                req.cam_id,
+                req.ts_ms,
+                req.candidates,
+            )
+        else:
+            alerts = store.evaluate_abandoned_candidates(
+                req.cam_id, req.ts_ms, req.candidates
+            )
+        return AlertsListResponse(alerts=alerts, total=len(alerts))
+
     @app_instance.websocket("/ws/live-map")
     async def ws_live_map(websocket: WebSocket) -> None:
         stop_event: asyncio.Event | None = app_instance.state.stop_event
+        last_seq = store.latest_alert_seq()
         try:
             await websocket.accept()
             while stop_event is None or not stop_event.is_set():
-                snapshot = store.build_ws_snapshot()
+                snapshot, last_seq = store.build_ws_snapshot_with_cursor(last_seq)
                 await websocket.send_json(snapshot.model_dump(mode="json"))
                 if stop_event is None:
                     await asyncio.sleep(_WS_INTERVAL_SEC)
@@ -410,6 +588,12 @@ def create_app(
 def create_app_from_env() -> FastAPI:
     """Build a Central Server FastAPI instance configured from environment variables."""
     enable_mtmc = _env_bool("ENABLE_MTMC", False)
+    raw_webhook_urls = _env_str("ALERT_WEBHOOK_URLS", None)
+    webhook_urls = (
+        [u.strip() for u in raw_webhook_urls.split(",") if u.strip()]
+        if raw_webhook_urls is not None
+        else None
+    )
     return create_app(
         nats_url=_env_str("NATS_URL", "nats://localhost:4222") or "nats://localhost:4222",
         stream_name=_env_str("STREAM_NAME", "MTMC") or "MTMC",
@@ -422,6 +606,11 @@ def create_app_from_env() -> FastAPI:
         st_d_max_nominal_m=_env_float("ST_D_MAX_NOMINAL_M", 4.5),
         st_d_max_occluded_m=_env_float("ST_D_MAX_OCCLUDED_M", 6.5),
         mtmc_tau_online=_env_float("MTMC_TAU_ONLINE", 0.55),
+        enable_rules=_env_bool("ENABLE_RULES", True),
+        rules_config_path=_env_str("RULES_CONFIG_PATH", None),
+        sqlite_path=_env_str("CENTRAL_SQLITE_PATH", None),
+        webhook_urls=webhook_urls,
+        webhook_secret=_env_str("ALERT_WEBHOOK_SECRET", None),
     )
 
 

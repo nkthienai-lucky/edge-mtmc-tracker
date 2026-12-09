@@ -5,12 +5,18 @@ from __future__ import annotations
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from analytics.geometry import ZoneROI
+from analytics.state_machine import AlertRecord, RuleObservation
 from common.errors import AppError, ErrorCode
 from common.schemas import (
+    AlertAction,
+    AlertItem,
+    AlertRuleType,
+    AlertState,
     CoordSpace,
     EdgeHeartbeatEvent,
     GlobalTrackDetailResponse,
@@ -27,9 +33,12 @@ from common.schemas import (
     TrackletClosedEvent,
     TrackletKeyframeEvent,
     TrackletUpdateEvent,
+    ZoneROISchema,
 )
 
 if TYPE_CHECKING:
+    from analytics.rules import RuleEngine
+    from central.db import WarmDatabase
     from tracking.mtmc.online_associator import OnlineMTMCAssociator
     from tracking.mtmc.topology import CameraTopology
 
@@ -47,6 +56,61 @@ def _dedup_consecutive(items: list[str]) -> list[str]:
         if not result or result[-1] != item:
             result.append(item)
     return result
+
+
+def _zone_roi_to_schema(zone: ZoneROI) -> ZoneROISchema:
+    return ZoneROISchema(
+        zone_id=zone.zone_id,
+        zone_type=zone.zone_type,
+        coord_space=zone.coord_space,
+        vertices=[[float(pt[0]), float(pt[1])] for pt in zone.vertices],
+        target_classes=list(zone.target_classes) if zone.target_classes is not None else None,
+        enabled=zone.enabled,
+        params=dict(zone.params),
+    )
+
+
+def _alert_record_to_item(rec: AlertRecord) -> AlertItem:
+    return AlertItem(
+        alert_id=rec.alert_id,
+        rule_type=rec.rule_type,
+        severity=rec.severity,
+        global_id=rec.global_id,
+        cam_id=rec.cam_id,
+        zone_id=rec.zone_id,
+        state=rec.state,
+        triggered_ts_ms=rec.triggered_ts_ms,
+        confirmed_ts_ms=rec.confirmed_ts_ms,
+        dwell_sec=rec.dwell_sec,
+        evidence_meta=dict(rec.evidence_meta),
+    )
+
+
+def _snapshot_global_row(grec: GlobalTrackRecord, last_cam_id: str) -> dict[str, Any]:
+    return {
+        "global_id": grec.global_id,
+        "cls_name": grec.cls_name,
+        "first_seen_ms": grec.first_seen_ms,
+        "last_seen_ms": grec.last_seen_ms,
+        "last_cam_id": last_cam_id,
+        "attributes": {},
+        "status": grec.status,
+    }
+
+
+def _snapshot_local_row(lrec: LocalTrackletRecord) -> dict[str, Any]:
+    return {
+        "tracklet_uid": lrec.tracklet_instance_uid,
+        "cam_id": lrec.cam_id,
+        "local_id": lrec.local_id,
+        "global_id": lrec.global_id,
+        "cls_name": lrec.cls_name,
+        "start_ts_ms": lrec.start_ts_ms,
+        "end_ts_ms": lrec.end_ts_ms,
+        "keyframe_count": lrec.keyframe_count,
+        "best_quality_score": lrec.best_quality_score,
+        "status": lrec.status,
+    }
 
 
 @dataclass(slots=True)
@@ -131,13 +195,34 @@ class TrackStore:
         clock_ms: Callable[[], int] | None = None,
         associator: OnlineMTMCAssociator | None = None,
         topology: CameraTopology | None = None,
+        rule_engine: RuleEngine | None = None,
+        db: WarmDatabase | None = None,
+        on_alerts: Callable[[list[AlertRecord]], None] | None = None,
+        on_storm_muted: Callable[[str], None] | None = None,
+        max_recent_alerts: int = 512,
     ) -> None:
         if track_ttl_ms < 0:
             raise ValueError(f"track_ttl_ms must be >= 0, got {track_ttl_ms}")
+        if max_recent_alerts < 1:
+            raise ValueError(f"max_recent_alerts must be >= 1, got {max_recent_alerts}")
         self._track_ttl_ms = track_ttl_ms
         self._clock_ms = clock_ms if clock_ms is not None else _default_clock_ms
         self._associator = associator
         self._topology = topology
+        self._rule_engine = rule_engine
+        self._db = db
+        self._on_alerts = on_alerts
+        self._on_storm_muted = on_storm_muted
+        if rule_engine is not None and on_storm_muted is not None:
+            existing_cb = rule_engine._on_storm_muted
+            if existing_cb is None:
+                rule_engine._on_storm_muted = on_storm_muted
+            elif existing_cb is not on_storm_muted:
+                def _chained_storm_cb(cam_id: str) -> None:
+                    existing_cb(cam_id)
+                    on_storm_muted(cam_id)
+
+                rule_engine._on_storm_muted = _chained_storm_cb
         self._lock = threading.RLock()
 
         self.active_tracks: dict[tuple[str, int], CentralTrackRecord] = {}
@@ -152,6 +237,9 @@ class TrackStore:
         self._local_tracklets: dict[str, LocalTrackletRecord] = {}
         self._global_tracks: dict[str, GlobalTrackRecord] = {}
         self._last_closed_global_id: dict[tuple[str, int], str] = {}
+
+        self._recent_alerts: deque[tuple[int, dict[str, Any]]] = deque(maxlen=max_recent_alerts)
+        self._alert_seq: int = 0
 
     @property
     def active_count(self) -> int:
@@ -270,9 +358,64 @@ class TrackStore:
                 grec.local_uids.append(local_rec.tracklet_instance_uid)
             self._refresh_global_record_unlocked(grec)
 
+    def _sync_resolved_alerts_off_lock(self, ts_ms: int) -> None:
+        """Drain RuleEngine resolved alerts and update DB/WS buffer outside TrackStore._lock."""
+        if self._rule_engine is None:
+            return
+        resolved_ids = self._rule_engine.consume_resolved_alerts()
+        if not resolved_ids:
+            return
+        if self._db is not None:
+            for alert_id in resolved_ids:
+                self._db.mark_alert_resolved(alert_id, ts_ms)
+        resolved_set = set(resolved_ids)
+        with self._lock:
+            for _, payload in self._recent_alerts:
+                if payload.get("alert_id") in resolved_set and payload.get("state") == "CONFIRMED":
+                    payload["state"] = "RESOLVED"
+
+    def _handle_emitted_alerts_off_lock(self, alerts: list[AlertRecord]) -> list[AlertItem]:
+        """Persist confirmed alerts to DB, append to WS ring buffer, and trigger callbacks."""
+        if not alerts:
+            return []
+        items: list[AlertItem] = []
+        for rec in alerts:
+            if self._db is not None:
+                item = self._db.insert_alert(rec)
+                rec.global_id = item.global_id
+            else:
+                item = _alert_record_to_item(rec)
+            items.append(item)
+
+        with self._lock:
+            for item in items:
+                self._alert_seq += 1
+                self._recent_alerts.append((self._alert_seq, item.model_dump(mode="json")))
+
+        if self._on_alerts is not None:
+            self._on_alerts(alerts)
+        return items
+
+    def _persist_track_snapshots_off_lock(
+        self,
+        global_rows: Sequence[dict[str, Any]],
+        local_rows: Sequence[dict[str, Any]],
+    ) -> None:
+        """Upsert captured global/local track snapshots into WarmDatabase outside _lock."""
+        if self._db is None:
+            return
+        for grow in global_rows:
+            self._db.upsert_global_track(grow)
+        for lrow in local_rows:
+            self._db.upsert_local_tracklet(lrow)
+
     def apply_update(self, ev: TrackletUpdateEvent) -> None:
         """Insert or update active tracklets, dropping updates blocked by closed tombstones."""
         if not ev.objects:
+            if self._rule_engine is not None:
+                emitted = self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
+                self._sync_resolved_alerts_off_lock(ev.ts_ms)
+                self._handle_emitted_alerts_off_lock(emitted)
             return
 
         pending_updates: list[
@@ -307,6 +450,10 @@ class TrackStore:
                 pending_updates.append((key, obj, point, coord_space, world_xy_tuple, now_ms))
 
         if not pending_updates:
+            if self._rule_engine is not None:
+                emitted = self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
+                self._sync_resolved_alerts_off_lock(ev.ts_ms)
+                self._handle_emitted_alerts_off_lock(emitted)
             return
 
         assoc_snapshots: dict[tuple[str, int], tuple[str | None, str | None]] = {}
@@ -326,8 +473,12 @@ class TrackStore:
                 if summary is not None:
                     assoc_snapshots[key] = (summary.tracklet_instance_uid, summary.global_id)
 
+        observations: list[RuleObservation] = []
+        global_rows_map: dict[str, dict[str, Any]] = {}
+        local_rows: list[dict[str, Any]] = []
+
         with self._lock:
-            for key, obj, point, coord_space, _, now_ms in pending_updates:
+            for key, obj, point, coord_space, world_xy_tuple, now_ms in pending_updates:
                 tombstone_end = self.closed_tombstones.get(key)
                 if tombstone_end is not None and ev.ts_ms <= tombstone_end:
                     continue
@@ -411,6 +562,43 @@ class TrackStore:
 
                 self._attach_local_to_global_unlocked(local_rec, gid)
 
+                if self._rule_engine is not None:
+                    raw_foot = obj.foot_xy  # type: ignore[attr-defined]
+                    raw_bbox = obj.bbox_xywh  # type: ignore[attr-defined]
+                    observations.append(
+                        RuleObservation(
+                            global_id=gid,
+                            cam_id=ev.cam_id,
+                            local_id=obj.local_id,  # type: ignore[attr-defined]
+                            cls_name=obj.cls_name,  # type: ignore[attr-defined]
+                            ts_ms=ev.ts_ms,
+                            foot_xy=(float(raw_foot[0]), float(raw_foot[1])),
+                            world_xy=world_xy_tuple,
+                            coord_space=coord_space,
+                            bbox_xywh=(
+                                float(raw_bbox[0]),
+                                float(raw_bbox[1]),
+                                float(raw_bbox[2]),
+                                float(raw_bbox[3]),
+                            ),
+                            is_occluded=bool(obj.is_occluded),  # type: ignore[attr-defined]
+                        )
+                    )
+                if self._db is not None:
+                    grec = self._global_tracks.get(gid)
+                    if grec is not None:
+                        global_rows_map[gid] = _snapshot_global_row(grec, ev.cam_id)
+                    local_rows.append(_snapshot_local_row(local_rec))
+
+        self._persist_track_snapshots_off_lock(list(global_rows_map.values()), local_rows)
+        if self._rule_engine is not None:
+            if observations:
+                emitted = self._rule_engine.process_observations(ev.cam_id, ev.ts_ms, observations)
+            else:
+                emitted = self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
+            self._sync_resolved_alerts_off_lock(ev.ts_ms)
+            self._handle_emitted_alerts_off_lock(emitted)
+
     def apply_keyframe(
         self,
         ev: TrackletKeyframeEvent,
@@ -475,10 +663,28 @@ class TrackStore:
         else:
             assigned_gid = prev_gid or f"{ev.cam_id}:{ev.local_id}"
 
+        old_gids_to_rebind: list[str] = []
+        global_row: dict[str, Any] | None = None
+        local_row: dict[str, Any] | None = None
+
         with self._lock:
             tombstone_end = self.closed_tombstones.get(key)
             if tombstone_end is not None and ev.ts_ms <= tombstone_end:
                 return self._last_closed_global_id.get(key, assigned_gid)
+
+            curr_gid = self.local_to_global.get(key)
+            for cand_old in (prev_gid, curr_gid):
+                if cand_old is not None and cand_old != assigned_gid and cand_old not in old_gids_to_rebind:
+                    old_gids_to_rebind.append(cand_old)
+
+            if old_gids_to_rebind:
+                old_set = set(old_gids_to_rebind)
+                for _, payload in self._recent_alerts:
+                    if payload.get("global_id") in old_set:
+                        payload["global_id"] = assigned_gid
+                    ev_meta = payload.get("evidence_meta")
+                    if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in old_set:
+                        ev_meta["owner_global_id"] = assigned_gid
 
             self.local_to_global[key] = assigned_gid
             if uid is None:
@@ -564,10 +770,39 @@ class TrackStore:
                 )
 
             self._attach_local_to_global_unlocked(local_rec, assigned_gid)
-            return assigned_gid
+            rebind_specs = [
+                (old_gid, old_gid in self._global_tracks) for old_gid in old_gids_to_rebind
+            ]
+            if self._db is not None:
+                grec = self._global_tracks.get(assigned_gid)
+                if grec is not None:
+                    global_row = _snapshot_global_row(grec, ev.cam_id)
+                local_row = _snapshot_local_row(local_rec)
+
+        for old_gid, keep_old in rebind_specs:
+            if self._rule_engine is not None:
+                self._rule_engine.rebind_global_id(old_gid, assigned_gid, ts_ms=ev.ts_ms)
+            if self._db is not None and global_row is not None:
+                self._db.merge_global_track(
+                    old_gid,
+                    global_row,
+                    tracklet_uids=[uid] if (keep_old and uid is not None) else None,
+                )
+
+        if self._db is not None:
+            if not old_gids_to_rebind and global_row is not None:
+                self._db.upsert_global_track(global_row)
+            if local_row is not None:
+                self._db.upsert_local_tracklet(local_row)
+
+        return assigned_gid
 
     def apply_closed(self, ev: TrackletClosedEvent) -> None:
-        """Close active tracklet, record tombstone, and notify associator outside TrackStore._lock."""
+        """Close active tracklet, record tombstone, and notify associator/rules/DB outside _lock."""
+        gid: str | None = None
+        global_row: dict[str, Any] | None = None
+        local_row: dict[str, Any] | None = None
+
         with self._lock:
             key = (ev.cam_id, ev.local_id)
             rec = self.active_tracks.get(key)
@@ -586,6 +821,8 @@ class TrackStore:
             gid = self.local_to_global.pop(key, None)
             if gid is not None:
                 self._last_closed_global_id[key] = gid
+            else:
+                gid = self._last_closed_global_id.get(key)
             uid = self._active_instance_uid.pop(key, None)
             if uid is not None:
                 local_rec = self._local_tracklets.get(uid)
@@ -597,9 +834,23 @@ class TrackStore:
                     grec = self._global_tracks.get(local_rec.global_id)
                     if grec is not None:
                         self._refresh_global_record_unlocked(grec)
+                        if self._db is not None:
+                            global_row = _snapshot_global_row(grec, ev.cam_id)
+                    if self._db is not None:
+                        local_row = _snapshot_local_row(local_rec)
 
         if self._associator is not None:
             self._associator.mark_closed(ev.cam_id, ev.local_id, end_ts_ms=ev.end_ts_ms)
+
+        self._persist_track_snapshots_off_lock(
+            [global_row] if global_row is not None else [],
+            [local_row] if local_row is not None else [],
+        )
+        if self._rule_engine is not None:
+            self._rule_engine.on_track_closed(
+                ev.cam_id, ev.local_id, global_id=gid, ts_ms=ev.end_ts_ms
+            )
+            self._sync_resolved_alerts_off_lock(ev.end_ts_ms)
 
     def record_heartbeat(
         self,
@@ -616,6 +867,10 @@ class TrackStore:
 
     def evict_expired(self) -> int:
         """Evict expired active tracks, tombstones, closed global records, and associator entries."""
+        closed_tracks: list[tuple[str, int, str, int]] = []
+        global_rows_map: dict[str, dict[str, Any]] = {}
+        local_rows: list[dict[str, Any]] = []
+
         with self._lock:
             now_ms = self._clock_ms()
             expired_tracks = [
@@ -624,14 +879,20 @@ class TrackStore:
                 if now_ms - rec.received_ms > self._track_ttl_ms
             ]
             for key in expired_tracks:
-                del self.active_tracks[key]
+                rec = self.active_tracks.pop(key)
                 self.local_to_global.pop(key, None)
+                closed_tracks.append((key[0], key[1], rec.global_id, rec.last_seen_ms))
                 uid = self._active_instance_uid.pop(key, None)
                 if uid is not None and uid in self._local_tracklets:
-                    self._local_tracklets[uid].status = "closed"
-                    grec = self._global_tracks.get(self._local_tracklets[uid].global_id)
+                    lrec = self._local_tracklets[uid]
+                    lrec.status = "closed"
+                    grec = self._global_tracks.get(lrec.global_id)
                     if grec is not None:
                         self._refresh_global_record_unlocked(grec)
+                        if self._db is not None:
+                            global_rows_map[grec.global_id] = _snapshot_global_row(grec, key[0])
+                    if self._db is not None:
+                        local_rows.append(_snapshot_local_row(lrec))
 
             expired_tombstones = [
                 key
@@ -662,6 +923,14 @@ class TrackStore:
 
         if self._associator is not None:
             self._associator.evict_expired_by_received(now_ms, self._track_ttl_ms)
+
+        self._persist_track_snapshots_off_lock(list(global_rows_map.values()), local_rows)
+        if self._rule_engine is not None and closed_tracks:
+            for cam_id, local_id, gid, last_seen_ms in closed_tracks:
+                self._rule_engine.on_track_closed(
+                    cam_id, local_id, global_id=gid, ts_ms=last_seen_ms
+                )
+            self._sync_resolved_alerts_off_lock(now_ms)
 
         return len(expired_tracks)
 
@@ -928,24 +1197,167 @@ class TrackStore:
                 )
             return ReIDSearchResponse(hits=result_hits)
 
-    def get_topology_response(self) -> TopologyResponse:
-        """Return configured topology schema, or an empty TopologyResponse if unconfigured."""
-        if self._topology is None:
-            return TopologyResponse(cameras=[], overlap_pairs=[], transition_edges=[])
-
-        cameras_out = [
-            TopologyCameraItem(
-                cam_id=calib.cam_id,
-                homography_3x3=(
-                    calib.homography_3x3.tolist() if calib.homography_3x3 is not None else None
-                ),
-                ground_z0=calib.ground_z0,
-                cam_origin_xyz=(
-                    list(calib.cam_origin_xyz) if calib.cam_origin_xyz is not None else None
-                ),
+    def set_camera_rois(
+        self, cam_id: str, rois: Sequence[ZoneROI | ZoneROISchema]
+    ) -> list[ZoneROISchema]:
+        """Validate, apply to RuleEngine, and persist ROIs for cam_id outside TrackStore._lock."""
+        if self._rule_engine is None:
+            raise AppError(ErrorCode.CV_API_004, "Rule engine is disabled")
+        if self._topology is not None and cam_id not in self._topology.cameras:
+            raise AppError(
+                ErrorCode.CV_API_002,
+                f"Camera {cam_id!r} not found in topology",
+                details={"cam_id": cam_id},
             )
-            for _, calib in sorted(self._topology.cameras.items())
-        ]
+
+        validated = self._rule_engine.set_camera_rois(cam_id, rois)
+        schemas = [_zone_roi_to_schema(z) for z in validated]
+        if self._db is not None:
+            h_3x3: list[list[float]] | None = None
+            if self._topology is not None and cam_id in self._topology.cameras:
+                calib = self._topology.cameras[cam_id]
+                if calib.homography_3x3 is not None:
+                    h_3x3 = calib.homography_3x3.tolist()
+            self._db.upsert_camera_rois(cam_id, schemas, homography_3x3=h_3x3)
+        return schemas
+
+    def list_alerts(
+        self,
+        *,
+        rule_type: AlertRuleType | None = None,
+        state: AlertState | None = None,
+        cam_id: str | None = None,
+        global_id: str | None = None,
+        since_ms: int | None = None,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[AlertItem]:
+        """Query persisted alerts from WarmDatabase or fall back to recent RAM alerts."""
+        if self._db is not None:
+            return self._db.list_alerts(
+                rule_type=rule_type,
+                state=state,
+                cam_id=cam_id,
+                global_id=global_id,
+                since_ms=since_ms,
+                limit=limit,
+                offset=offset,
+            )
+
+        with self._lock:
+            items = [AlertItem.model_validate(payload) for _, payload in self._recent_alerts]
+        filtered: list[AlertItem] = []
+        for item in reversed(items):
+            if rule_type is not None and item.rule_type != rule_type:
+                continue
+            if state is not None and item.state != state:
+                continue
+            if cam_id is not None and item.cam_id != cam_id:
+                continue
+            if global_id is not None and item.global_id != global_id:
+                continue
+            if since_ms is not None and item.confirmed_ts_ms < since_ms:
+                continue
+            filtered.append(item)
+        return filtered[offset : offset + limit]
+
+    def patch_alert(
+        self,
+        alert_id: str,
+        action: AlertAction,
+        note: str | None = None,
+        ts_ms: int | None = None,
+    ) -> tuple[AlertItem, AlertState]:
+        """Update an alert's operator state in WarmDatabase and sync WS ring buffer."""
+        if self._db is None:
+            raise AppError(ErrorCode.CV_API_004, "Alert database is not configured")
+        new_state: AlertState = "ACKED" if action == "ack" else "FALSE_POSITIVE"
+        result = self._db.patch_alert(alert_id, new_state, note=note, ts_ms=ts_ms)
+        if result is None:
+            raise AppError(
+                ErrorCode.CV_API_002,
+                f"Alert {alert_id!r} not found",
+                details={"alert_id": alert_id},
+            )
+        updated_item, prev_state = result
+        with self._lock:
+            for _, payload in self._recent_alerts:
+                if payload.get("alert_id") == alert_id:
+                    payload["state"] = updated_item.state
+                    payload["acked_ts_ms"] = updated_item.acked_ts_ms
+                    payload["ack_note"] = updated_item.ack_note
+        return (updated_item, prev_state)
+
+    def evaluate_abandoned_candidates(
+        self,
+        cam_id: str,
+        ts_ms: int,
+        candidates: Sequence[Any],
+    ) -> list[AlertItem]:
+        """Evaluate DualRateMOD static foreground candidates outside TrackStore._lock."""
+        if self._rule_engine is None:
+            raise AppError(ErrorCode.CV_API_004, "Rule engine is disabled")
+        if self._topology is not None and cam_id not in self._topology.cameras:
+            raise AppError(
+                ErrorCode.CV_API_002,
+                f"Camera {cam_id!r} not found in topology",
+                details={"cam_id": cam_id},
+            )
+
+        emitted = self._rule_engine.evaluate_abandoned_candidates(
+            cam_id, ts_ms, candidates, topology=self._topology
+        )
+        self._sync_resolved_alerts_off_lock(ts_ms)
+        return self._handle_emitted_alerts_off_lock(emitted)
+
+    def latest_alert_seq(self) -> int:
+        """Return the latest monotonic alert sequence number for WS cursors."""
+        with self._lock:
+            return self._alert_seq
+
+    def get_topology_response(self) -> TopologyResponse:
+        """Return configured topology schema merged with ROIs, or empty if unconfigured."""
+        roi_map: dict[str, list[ZoneROISchema]] = {}
+        if self._rule_engine is not None:
+            for cid, zones in self._rule_engine.get_all_rois().items():
+                roi_map[cid] = [_zone_roi_to_schema(z) for z in zones]
+        elif self._db is not None:
+            roi_map = self._db.load_all_camera_rois()
+
+        if self._topology is None:
+            if not roi_map:
+                return TopologyResponse(cameras=[], overlap_pairs=[], transition_edges=[])
+            cameras_only = [
+                TopologyCameraItem(cam_id=cid, rois=roi_map[cid])
+                for cid in sorted(roi_map)
+            ]
+            return TopologyResponse(cameras=cameras_only, overlap_pairs=[], transition_edges=[])
+
+        all_cam_ids = sorted(set(self._topology.cameras.keys()) | set(roi_map.keys()))
+        cameras_out: list[TopologyCameraItem] = []
+        for cid in all_cam_ids:
+            calib = self._topology.cameras.get(cid)
+            if calib is not None:
+                cameras_out.append(
+                    TopologyCameraItem(
+                        cam_id=calib.cam_id,
+                        homography_3x3=(
+                            calib.homography_3x3.tolist()
+                            if calib.homography_3x3 is not None
+                            else None
+                        ),
+                        ground_z0=calib.ground_z0,
+                        cam_origin_xyz=(
+                            list(calib.cam_origin_xyz)
+                            if calib.cam_origin_xyz is not None
+                            else None
+                        ),
+                        rois=roi_map.get(cid, []),
+                    )
+                )
+            else:
+                cameras_out.append(TopologyCameraItem(cam_id=cid, rois=roi_map.get(cid, [])))
+
         canonical_pairs = sorted(
             {
                 (u, v) if u <= v else (v, u)
@@ -971,24 +1383,44 @@ class TrackStore:
             transition_edges=edges_out,
         )
 
+    def _build_active_map_items_unlocked(self) -> list[LiveMapTrackItem]:
+        views = self._aggregate_active_groups_unlocked()
+        return [
+            LiveMapTrackItem(
+                global_id=view.global_id,
+                cls_name=view.cls_name,
+                cam_id=view.cam_id,
+                world_xy=list(view.world_path[-1]) if view.world_path else None,
+                trail=view.world_path,
+                coord_space=view.coord_space,
+            )
+            for view in views
+        ]
+
+    def build_ws_snapshot_with_cursor(self, since_seq: int = 0) -> tuple[LiveMapSnapshot, int]:
+        """Build a 2D tactical map snapshot plus new_alerts strictly after since_seq."""
+        with self._lock:
+            now_ms = self._clock_ms()
+            active_items = self._build_active_map_items_unlocked()
+            new_alerts = [
+                dict(payload)
+                for seq, payload in self._recent_alerts
+                if seq > since_seq
+            ]
+            return (
+                LiveMapSnapshot(
+                    ts_ms=now_ms,
+                    active_tracks=active_items,
+                    new_alerts=new_alerts,
+                ),
+                self._alert_seq,
+            )
+
     def build_ws_snapshot(self) -> LiveMapSnapshot:
         """Build a real-time 2D tactical map snapshot aggregated by global_id."""
         with self._lock:
-            now_ms = self._clock_ms()
-            views = self._aggregate_active_groups_unlocked()
-            active_items = [
-                LiveMapTrackItem(
-                    global_id=view.global_id,
-                    cls_name=view.cls_name,
-                    cam_id=view.cam_id,
-                    world_xy=list(view.world_path[-1]) if view.world_path else None,
-                    trail=view.world_path,
-                    coord_space=view.coord_space,
-                )
-                for view in views
-            ]
             return LiveMapSnapshot(
-                ts_ms=now_ms,
-                active_tracks=active_items,
+                ts_ms=self._clock_ms(),
+                active_tracks=self._build_active_map_items_unlocked(),
                 new_alerts=[],
             )
