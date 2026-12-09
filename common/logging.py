@@ -15,6 +15,7 @@ from common.errors import ErrorCode
 
 _URI_CREDS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#\"']+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
+_BASIC_RE = re.compile(r"(?i)\bBasic\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
 _KV_SECRET_RE = re.compile(
     r"""(?i)\b([A-Za-z0-9_.-]*(?:api[-_]?key|authorization|token|password|passwd|secret(?:[-_]?key)?|dsn))(["']?\s*[:=]\s*)"""
     r"""(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+(?:\[REDACTED\]|[^\s"',;)\]}]+)|[^\s,;&"')\]}]+)"""
@@ -29,6 +30,7 @@ _RATE_LIMIT_WINDOW_SEC = 10.0
 def _scrub_string(text: str) -> str:
     text = _URI_CREDS_RE.sub(r"\1***:***@", text)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
+    text = _BASIC_RE.sub("Basic [REDACTED]", text)
     text = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", text)
     return text
 

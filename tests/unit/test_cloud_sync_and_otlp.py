@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import io
 import json
 import re
+import threading
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
 from analytics.rules import RuleEngine
 from analytics.state_machine import RuleEngineConfig
+from central.api import create_app, create_app_from_env
 from central.cloud_sync import CloudSyncBridge, CloudSyncConfig
 from central.crop_client import (
     fetch_edge_crop_jpeg,
@@ -25,6 +31,11 @@ from central.crop_client import (
     sanitize_url,
 )
 from central.db import WarmDatabase
+from central.otlp_exporter import (
+    GrafanaOtlpConfig,
+    GrafanaOtlpExporter,
+    normalize_otlp_metrics_url,
+)
 from central.store import TrackStore
 from central.verifier import (
     _sanitize_url as verifier_sanitize_url,
@@ -1009,3 +1020,580 @@ def test_cloud_sync_queue_overflow_and_worker_exception_resilience() -> None:
         assert "CV_CLOUD_001" in buf.getvalue()
 
     asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 5. GrafanaOtlpExporter (Task 4)
+# ---------------------------------------------------------------------------
+
+
+def test_otlp_exporter_disabled_privacy_gate_and_url_normalization() -> None:
+    assert (
+        normalize_otlp_metrics_url("https://otlp-gateway-prod-us-east-0.grafana.net/otlp")
+        == "https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics"
+    )
+    assert (
+        normalize_otlp_metrics_url("https://otlp-gateway-prod-us-east-0.grafana.net/otlp/")
+        == "https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics"
+    )
+    assert (
+        normalize_otlp_metrics_url("https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics")
+        == "https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics"
+    )
+    assert (
+        normalize_otlp_metrics_url("https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics/")
+        == "https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics"
+    )
+
+    async def _run() -> None:
+        # Empty / None endpoint -> disabled, 0 tasks spawned on start()
+        exp_none = GrafanaOtlpExporter(config=GrafanaOtlpConfig(endpoint=None))
+        assert exp_none.enabled is False
+        await exp_none.start()
+        assert exp_none._task is None
+        assert await exp_none.export_once() is False
+        await exp_none.stop()
+
+        exp_empty = GrafanaOtlpExporter(config=GrafanaOtlpConfig(endpoint="   "))
+        assert exp_empty.enabled is False
+        await exp_empty.start()
+        assert exp_empty._task is None
+        await exp_empty.stop()
+
+        # PRIVACY_MODE=strict rejects non-HTTPS external endpoint with CV_CLOUD_001
+        buf = io.StringIO()
+        logger = StructuredLogger("central.otlp", stream=buf)
+        exp_http_ext = GrafanaOtlpExporter(
+            config=GrafanaOtlpConfig(
+                endpoint="http://user:otlpsecret@otlp.grafana.net/otlp",
+                instance_id="12345",
+                api_token="glc_secret_token",
+                privacy_mode="strict",
+            ),
+            snapshot_fn=lambda: {"active_global_tracks": 1},
+            logger=logger,
+        )
+        assert exp_http_ext.enabled is False
+        with pytest.raises(AppError) as exc_info:
+            exp_http_ext.validate_privacy()
+        assert exc_info.value.code == ErrorCode.CV_CLOUD_001
+        await exp_http_ext.start()
+        assert exp_http_ext._task is None
+        await exp_http_ext.stop()
+        log_txt = buf.getvalue()
+        assert "CV_CLOUD_001" in log_txt
+        assert "otlpsecret" not in log_txt
+        assert "glc_secret_token" not in log_txt
+
+        # Loopback / private HTTP and external HTTPS are permitted under strict
+        for ok_url in (
+            "http://127.0.0.1:4318",
+            "http://otel-collector:4318/v1/metrics",
+            "https://otlp-gateway-prod-us-east-0.grafana.net/otlp",
+        ):
+            exp_ok = GrafanaOtlpExporter(
+                config=GrafanaOtlpConfig(endpoint=ok_url, privacy_mode="strict")
+            )
+            assert exp_ok.enabled is True
+            exp_ok.validate_privacy()
+
+    asyncio.run(_run())
+
+
+def test_otlp_exporter_auth_headers_to_thread_and_protobuf_json_schema() -> None:
+    seen_requests: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    snapshot_threads: list[int] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append((str(request.url), dict(request.headers), body))
+        return httpx.Response(200, json={"partialSuccess": {}})
+
+    async def _run() -> None:
+        loop_thread_id = threading.get_ident()
+        clock_ticks = [1_760_000_000_000_000_000]
+
+        def _clock_ns() -> int:
+            val = clock_ticks[0]
+            clock_ticks[0] += 15_000_000_000
+            return val
+
+        def _snapshot() -> dict[str, int | float]:
+            snapshot_threads.append(threading.get_ident())
+            return {
+                "active_global_tracks": 4,
+                "gallery_size": 12,
+                "central_alerts_total": 3,
+                "central_false_positives_total": 1,
+                "central_rule_storm_mutes_total": 0,
+                "central_webhook_failures_total": 2,
+                "nats_messages_consumed_total": 500,
+                "central_rss_mb": 128.5,
+                "cloud_sync_delivered_total": 9,
+                "cloud_sync_failed_total": 1,
+                "bad_nan_metric": float("nan"),
+                "bad_inf_metric": float("inf"),
+                "bad_ninf_metric": float("-inf"),
+            }
+
+        # Case 1: Basic auth (<instance_id>:<api_token>) + URL already ending with /v1/metrics
+        exp_basic = GrafanaOtlpExporter(
+            config=GrafanaOtlpConfig(
+                endpoint="https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics",
+                instance_id="998877",
+                api_token="glc_token_abc",
+                privacy_mode="strict",
+                service_name="edge-mtmc-central",
+            ),
+            snapshot_fn=_snapshot,
+            transport=httpx.MockTransport(_handler),
+            clock_ns=_clock_ns,
+        )
+        assert await exp_basic.export_once() is True
+        assert exp_basic.delivered_count == 1
+        assert exp_basic.failed_count == 0
+        assert len(snapshot_threads) == 1
+        assert snapshot_threads[0] != loop_thread_id, "snapshot_fn must run on worker thread via asyncio.to_thread!"
+
+        url_1, headers_1, body_1 = seen_requests[0]
+        assert url_1 == "https://otlp-gateway-prod-us-east-0.grafana.net/otlp/v1/metrics"
+        expected_b64 = base64.b64encode(b"998877:glc_token_abc").decode("ascii")
+        assert headers_1.get("authorization") == f"Basic {expected_b64}"
+
+        # Validate exact ExportMetricsServiceRequest Protobuf-JSON formatting
+        rm = body_1["resourceMetrics"][0]
+        res_attrs = {a["key"]: a["value"]["stringValue"] for a in rm["resource"]["attributes"]}
+        assert res_attrs["service.name"] == "edge-mtmc-central"
+        metrics_by_name = {m["name"]: m for m in rm["scopeMetrics"][0]["metrics"]}
+
+        # Non-finite floats skipped
+        assert "bad_nan_metric" not in metrics_by_name
+        assert "bad_inf_metric" not in metrics_by_name
+        assert "bad_ninf_metric" not in metrics_by_name
+
+        # Sum counters -> aggregationTemporality == 2, isMonotonic is True, decimal strings
+        for counter_name, expected_val in (
+            ("central_alerts_total", "3"),
+            ("central_false_positives_total", "1"),
+            ("central_rule_storm_mutes_total", "0"),
+            ("central_webhook_failures_total", "2"),
+            ("nats_messages_consumed_total", "500"),
+            ("cloud_sync_delivered_total", "9"),
+            ("cloud_sync_failed_total", "1"),
+        ):
+            m = metrics_by_name[counter_name]
+            assert "sum" in m
+            assert m["sum"]["aggregationTemporality"] == 2
+            assert m["sum"]["isMonotonic"] is True
+            dp = m["sum"]["dataPoints"][0]
+            assert isinstance(dp["startTimeUnixNano"], str) and dp["startTimeUnixNano"].isdigit()
+            assert isinstance(dp["timeUnixNano"], str) and dp["timeUnixNano"].isdigit()
+            assert int(dp["timeUnixNano"]) >= int(dp["startTimeUnixNano"])
+            assert isinstance(dp["asInt"], str) and dp["asInt"] == expected_val
+
+        # Gauges -> decimal strings for int asInt & timeUnixNano, finite float for asDouble
+        for gauge_int_name, expected_val in (("active_global_tracks", "4"), ("gallery_size", "12")):
+            m = metrics_by_name[gauge_int_name]
+            assert "gauge" in m
+            dp = m["gauge"]["dataPoints"][0]
+            assert isinstance(dp["timeUnixNano"], str) and dp["timeUnixNano"].isdigit()
+            assert isinstance(dp["asInt"], str) and dp["asInt"] == expected_val
+
+        rss_dp = metrics_by_name["central_rss_mb"]["gauge"]["dataPoints"][0]
+        assert isinstance(rss_dp["timeUnixNano"], str) and rss_dp["timeUnixNano"].isdigit()
+        assert rss_dp["asDouble"] == pytest.approx(128.5)
+
+        # Case 2: Bearer auth when instance_id is omitted + base URL without /v1/metrics
+        seen_requests.clear()
+        exp_bearer = GrafanaOtlpExporter(
+            config=GrafanaOtlpConfig(
+                endpoint="https://otlp.example.com/otlp",
+                instance_id=None,
+                api_token="bearer_secret_xyz",
+                privacy_mode="strict",
+            ),
+            snapshot_fn=lambda: {"active_global_tracks": 2},
+            transport=httpx.MockTransport(_handler),
+        )
+        assert await exp_bearer.export_once() is True
+        url_2, headers_2, _ = seen_requests[0]
+        assert url_2 == "https://otlp.example.com/otlp/v1/metrics"
+        assert headers_2.get("authorization") == "Bearer bearer_secret_xyz"
+
+    asyncio.run(_run())
+
+
+def test_otlp_exporter_periodic_loop_and_scrubbed_failure_logging() -> None:
+    attempts = [0]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            return httpx.Response(502, text="bad gateway for Basic dXNlcjpzZWNyZXQ=")
+        return httpx.Response(200, json={})
+
+    async def _run() -> None:
+        buf = io.StringIO()
+        logger = StructuredLogger("central.otlp", stream=buf)
+        exp = GrafanaOtlpExporter(
+            config=GrafanaOtlpConfig(
+                endpoint="http://127.0.0.1:4318",
+                instance_id="user",
+                api_token="secret-otlp-token",
+                interval_sec=0.02,
+            ),
+            snapshot_fn=lambda: {"active_global_tracks": 1, "central_alerts_total": 2},
+            transport=httpx.MockTransport(_handler),
+            logger=logger,
+        )
+        await exp.start()
+        try:
+            assert exp._task is not None
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while exp.delivered_count < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert exp.failed_count >= 1
+            assert exp.delivered_count >= 1
+        finally:
+            await exp.stop()
+        assert exp._task is None
+
+        logs = buf.getvalue()
+        assert "CV_CLOUD_001" in logs
+        assert "secret-otlp-token" not in logs
+        assert "dXNlcjpzZWNyZXQ=" not in logs
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# 6. central/api.py Wiring, Env Parsing & Lifespan Task Ordering (Task 4)
+# ---------------------------------------------------------------------------
+
+
+def test_central_api_env_parsing_and_lifespan_startup_task_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import central.api as central_api
+
+    env_keys = (
+        "ENABLE_NATS",
+        "ENABLE_MTMC",
+        "PRIVACY_MODE",
+        "EDGE_CROP_URLS",
+        "EDGE_CROP_TOKEN",
+        "CLOUD_SYNC_URL",
+        "CLOUD_SYNC_SECRET",
+        "CLOUD_SYNC_CROP_ENABLED",
+        "CLOUD_SYNC_MAX_CROP_BYTES",
+        "GRAFANA_OTLP_ENDPOINT",
+        "GRAFANA_INSTANCE_ID",
+        "GRAFANA_API_TOKEN",
+        "GRAFANA_OTLP_INTERVAL_SEC",
+    )
+    for k in env_keys:
+        monkeypatch.delenv(k, raising=False)
+
+    monkeypatch.setenv("ENABLE_NATS", "false")
+    monkeypatch.setenv("PRIVACY_MODE", "strict")
+    monkeypatch.setenv("EDGE_CROP_URLS", "http://127.0.0.1:8081")
+    monkeypatch.setenv("EDGE_CROP_TOKEN", "edge-tok")
+    monkeypatch.setenv("CLOUD_SYNC_URL", "https://edge-mtmc-cloud.example.workers.dev")
+    monkeypatch.setenv("CLOUD_SYNC_SECRET", "hmac-secret-env")
+    monkeypatch.setenv("CLOUD_SYNC_CROP_ENABLED", "false")
+    monkeypatch.setenv("CLOUD_SYNC_MAX_CROP_BYTES", "32768")
+    monkeypatch.setenv("GRAFANA_OTLP_ENDPOINT", "https://otlp-gateway.grafana.net/otlp")
+    monkeypatch.setenv("GRAFANA_INSTANCE_ID", "4242")
+    monkeypatch.setenv("GRAFANA_API_TOKEN", "glc_env_tok")
+    monkeypatch.setenv("GRAFANA_OTLP_INTERVAL_SEC", "7.5")
+
+    app_env = create_app_from_env()
+    assert app_env.state.cloud_sync.enabled is True
+    assert app_env.state.cloud_sync._max_crop_bytes == 32768
+    assert app_env.state.cloud_sync._default_crop_url is None  # CLOUD_SYNC_CROP_ENABLED=false
+    assert app_env.state.otlp_exporter.enabled is True
+    assert app_env.state.otlp_exporter._interval_sec == pytest.approx(7.5)
+    assert app_env.state.otlp_exporter._metrics_url == "https://otlp-gateway.grafana.net/otlp/v1/metrics"
+
+    # Startup task count invariant: when consumer.start() raises, len(created_tasks) == 1
+    # AND stop() runs cleanly BEFORE owned_qdrant_gallery.close() & db.close()!
+    lifecycle_order: list[str] = []
+    created_tasks: list[asyncio.Task[object]] = []
+    real_create_task = asyncio.create_task
+
+    def spy_create_task(coro, *args, **kwargs):
+        task = real_create_task(coro, *args, **kwargs)
+        created_tasks.append(task)
+        return task
+
+    class SpyOwnedGallery:
+        def __init__(self, *, url: str | None = None, logger=None, auto_connect: bool = True) -> None:
+            self.url = url
+
+        @property
+        def is_healthy(self) -> bool:
+            return True
+
+        def size(self) -> int:
+            return 0
+
+        def close(self) -> None:
+            lifecycle_order.append("qdrant.close")
+
+    monkeypatch.setattr(central_api.asyncio, "create_task", spy_create_task)
+    monkeypatch.setattr(central_api, "QdrantVectorGallery", SpyOwnedGallery)
+
+    app_fail = create_app(
+        enable_nats=True,
+        qdrant_url="http://127.0.0.1:6333",
+        cleanup_interval_sec=10.0,
+        cloud_sync_config=CloudSyncConfig(
+            cloud_sync_url="http://127.0.0.1:8787",
+            cloud_sync_secret="s",
+        ),
+        otlp_config=GrafanaOtlpConfig(
+            endpoint="http://127.0.0.1:4318",
+            interval_sec=10.0,
+        ),
+    )
+
+    async def fail_consumer_start() -> None:
+        lifecycle_order.append("consumer.start_fail")
+        raise RuntimeError("nats down")
+
+    async def spy_consumer_stop() -> None:
+        lifecycle_order.append("consumer.stop")
+
+    orig_cloud_stop = app_fail.state.cloud_sync.stop
+    orig_otlp_stop = app_fail.state.otlp_exporter.stop
+    orig_db_close = app_fail.state.db.close
+
+    async def spy_cloud_stop() -> None:
+        lifecycle_order.append("cloud_sync.stop")
+        await orig_cloud_stop()
+
+    async def spy_otlp_stop() -> None:
+        lifecycle_order.append("otlp.stop")
+        await orig_otlp_stop()
+
+    def spy_db_close() -> None:
+        lifecycle_order.append("db.close")
+        orig_db_close()
+
+    monkeypatch.setattr(app_fail.state.consumer, "start", fail_consumer_start)
+    monkeypatch.setattr(app_fail.state.consumer, "stop", spy_consumer_stop)
+    monkeypatch.setattr(app_fail.state.cloud_sync, "stop", spy_cloud_stop)
+    monkeypatch.setattr(app_fail.state.otlp_exporter, "stop", spy_otlp_stop)
+    monkeypatch.setattr(app_fail.state.db, "close", spy_db_close)
+
+    async def _run_fail() -> None:
+        with pytest.raises(RuntimeError, match="nats down"):
+            async with app_fail.router.lifespan_context(app_fail):
+                pass
+        assert len(created_tasks) == 1
+        assert created_tasks[0].cancelled()
+
+    asyncio.run(_run_fail())
+    assert lifecycle_order.index("otlp.stop") < lifecycle_order.index("qdrant.close")
+    assert lifecycle_order.index("cloud_sync.stop") < lifecycle_order.index("qdrant.close")
+    assert lifecycle_order.index("qdrant.close") < lifecycle_order.index("db.close")
+
+
+def test_central_api_startup_topology_patch_alert_offload_and_otlp_e2e(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import central.api as central_api
+
+    topo_yaml = tmp_path / "topo.yaml"
+    topo_yaml.write_text(
+        """
+cameras:
+  C01:
+    homography_3x3: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+overlap_pairs: []
+transition_edges: []
+""".strip(),
+        encoding="utf-8",
+    )
+
+    cloud_calls: list[tuple[str, dict[str, Any]]] = []
+    otlp_calls: list[dict[str, Any]] = []
+    order_events: list[str] = []
+
+    def _cloud_handler(request: httpx.Request) -> httpx.Response:
+        cloud_calls.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"ok": True})
+
+    def _otlp_handler(request: httpx.Request) -> httpx.Response:
+        otlp_calls.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, json={})
+
+    class SpyOwnedGallery:
+        def __init__(self, *, url: str | None = None, logger=None, auto_connect: bool = True) -> None:
+            self.url = url
+
+        @property
+        def is_healthy(self) -> bool:
+            return True
+
+        def size(self) -> int:
+            return 3
+
+        def search(self, *args, **kwargs):
+            return []
+
+        def upsert(self, *args, **kwargs):
+            return None
+
+        def delete_by_instance_uids(self, *args, **kwargs):
+            return None
+
+        def close(self) -> None:
+            order_events.append("qdrant.close")
+
+    monkeypatch.setattr(central_api, "QdrantVectorGallery", SpyOwnedGallery)
+
+    app = create_app(
+        enable_nats=True,
+        enable_mtmc=True,
+        qdrant_url="http://127.0.0.1:6333",
+        topology_path=topo_yaml,
+        offload_blocking=True,
+        cleanup_interval_sec=10.0,
+        cloud_sync_config=CloudSyncConfig(
+            cloud_sync_url="http://127.0.0.1:8787",
+            cloud_sync_secret="api-wire-secret",
+            base_backoff_sec=0.0,
+        ),
+        cloud_sync_transport=httpx.MockTransport(_cloud_handler),
+        otlp_config=GrafanaOtlpConfig(
+            endpoint="http://127.0.0.1:4318",
+            instance_id="101",
+            api_token="otlp-tok",
+            interval_sec=0.03,
+        ),
+        otlp_transport=httpx.MockTransport(_otlp_handler),
+    )
+
+    async def spy_consumer_start() -> None:
+        order_events.append("consumer.start")
+        app.state.consumer._nc = SimpleNamespace(is_connected=True)
+
+    async def spy_consumer_stop() -> None:
+        order_events.append("consumer.stop")
+        app.state.consumer._nc = None
+
+    orig_cloud_start = app.state.cloud_sync.start
+    orig_cloud_stop = app.state.cloud_sync.stop
+    orig_otlp_start = app.state.otlp_exporter.start
+    orig_otlp_stop = app.state.otlp_exporter.stop
+    orig_db_close = app.state.db.close
+
+    async def spy_cloud_start() -> None:
+        order_events.append("cloud_sync.start")
+        await orig_cloud_start()
+
+    async def spy_cloud_stop() -> None:
+        order_events.append("cloud_sync.stop")
+        await orig_cloud_stop()
+
+    async def spy_otlp_start() -> None:
+        order_events.append("otlp.start")
+        await orig_otlp_start()
+
+    async def spy_otlp_stop() -> None:
+        order_events.append("otlp.stop")
+        await orig_otlp_stop()
+
+    def spy_db_close() -> None:
+        order_events.append("db.close")
+        orig_db_close()
+
+    monkeypatch.setattr(app.state.consumer, "start", spy_consumer_start)
+    monkeypatch.setattr(app.state.consumer, "stop", spy_consumer_stop)
+    monkeypatch.setattr(app.state.cloud_sync, "start", spy_cloud_start)
+    monkeypatch.setattr(app.state.cloud_sync, "stop", spy_cloud_stop)
+    monkeypatch.setattr(app.state.otlp_exporter, "start", spy_otlp_start)
+    monkeypatch.setattr(app.state.otlp_exporter, "stop", spy_otlp_stop)
+    monkeypatch.setattr(app.state.db, "close", spy_db_close)
+
+    # Seed an alert in DB so PATCH /api/v1/alerts/{id} can run through store.patch_alert
+    seed_alert = AlertItem(
+        alert_id="al_patch_1",
+        rule_type="INTRUSION",
+        severity="high",
+        global_id="G000001",
+        cam_id="C01",
+        zone_id="rz_1",
+        state="CONFIRMED",
+        triggered_ts_ms=1000,
+        confirmed_ts_ms=1200,
+    )
+    app.state.db.insert_alert(seed_alert)
+
+    # Spy on store.patch_alert thread identity to verify asyncio.to_thread when offload_blocking=True
+    patch_threads: list[int] = []
+    orig_patch_alert = app.state.store.patch_alert
+
+    def spy_patch_alert(*args, **kwargs):
+        patch_threads.append(threading.get_ident())
+        _assert_store_locks_free(app.state.store)
+        return orig_patch_alert(*args, **kwargs)
+
+    monkeypatch.setattr(app.state.store, "patch_alert", spy_patch_alert)
+
+    with TestClient(app) as client:
+        assert client.portal is not None
+        assert client.portal.call(app.state.cloud_sync.flush, 2.0) is True
+        # Topology pushed once on startup
+        topo_pushes = [c for c in cloud_calls if c[0] == "/api/v1/ingest/topology"]
+        assert len(topo_pushes) == 1
+        assert [c["cam_id"] for c in topo_pushes[0][1]["cameras"]] == ["C01"]
+
+        # PATCH /api/v1/alerts/{id} offloads store.patch_alert & triggers cloud_sync.enqueue_alert
+        portal_thread = client.portal.call(threading.get_ident)
+        r_patch = client.patch(
+            "/api/v1/alerts/al_patch_1",
+            json={"action": "false_positive", "note": "shadow"},
+        )
+        assert r_patch.status_code == 200
+        assert r_patch.json()["state"] == "FALSE_POSITIVE"
+        assert len(patch_threads) == 1
+        assert patch_threads[0] != portal_thread
+
+        assert client.portal.call(app.state.cloud_sync.flush, 2.0) is True
+        alert_pushes = [c for c in cloud_calls if c[0] == "/api/v1/ingest/alert"]
+        assert len(alert_pushes) == 1
+        assert alert_pushes[0][1]["alert_id"] == "al_patch_1"
+        assert alert_pushes[0][1]["state"] == "FALSE_POSITIVE"
+
+        # Wait for at least one periodic OTLP export and check metrics names
+        assert client.portal.call(app.state.otlp_exporter.export_once) is True
+        assert len(otlp_calls) >= 1
+        metric_names = {
+            m["name"] for m in otlp_calls[-1]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]
+        }
+        assert {
+            "active_global_tracks",
+            "gallery_size",
+            "central_alerts_total",
+            "central_false_positives_total",
+            "central_rule_storm_mutes_total",
+            "central_webhook_failures_total",
+            "nats_messages_consumed_total",
+            "central_rss_mb",
+            "cloud_sync_delivered_total",
+            "cloud_sync_failed_total",
+        }.issubset(metric_names)
+
+        r_metrics = client.get("/metrics")
+        assert r_metrics.status_code == 200
+        assert "cloud_sync_delivered_total 2.0" in r_metrics.text
+
+    # Verify strict startup and shutdown ordering
+    assert order_events.index("consumer.start") < order_events.index("cloud_sync.start")
+    assert order_events.index("consumer.start") < order_events.index("otlp.start")
+    assert order_events.index("otlp.stop") < order_events.index("qdrant.close")
+    assert order_events.index("cloud_sync.stop") < order_events.index("qdrant.close")
+    assert order_events.index("qdrant.close") < order_events.index("db.close")

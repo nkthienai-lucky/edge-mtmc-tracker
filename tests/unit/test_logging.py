@@ -243,3 +243,14 @@ def test_structured_logger_multithread_rate_limit_contention() -> None:
     lines_after = [json.loads(line) for line in buf.getvalue().strip().splitlines()]
     assert len(lines_after) == 2
     assert lines_after[1]["suppressed_count"] == (8 * 25) - 1
+
+
+def test_scrub_secrets_redacts_standalone_basic_auth_token() -> None:
+    raw = "upstream rejected header Basic dXNlcjpzZWNyZXQ= with 401; retry basic Zm9vOmJhcg=="
+    cleaned = scrub_secrets(raw)
+    assert "dXNlcjpzZWNyZXQ=" not in cleaned
+    assert "Zm9vOmJhcg==" not in cleaned
+    assert cleaned == "upstream rejected header Basic [REDACTED] with 401; retry Basic [REDACTED]"
+    # Idempotent and preserves Authorization: [REDACTED] behavior
+    assert scrub_secrets(cleaned) == cleaned
+    assert scrub_secrets("Authorization: Basic dXNlcjpzZWNyZXQ=") == "Authorization: [REDACTED]"

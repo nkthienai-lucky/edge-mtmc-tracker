@@ -33,8 +33,10 @@ from prometheus_client import (
 
 from analytics.rules import RuleEngine, load_rule_config
 from analytics.state_machine import AlertRecord, RuleEngineConfig
+from central.cloud_sync import CloudSyncBridge, CloudSyncConfig
 from central.consumer import CentralNATSConsumer
 from central.db import WarmDatabase
+from central.otlp_exporter import GrafanaOtlpConfig, GrafanaOtlpExporter
 from central.store import TrackStore
 from central.verifier import (
     DecisionVerifier,
@@ -205,6 +207,11 @@ def create_app(
     go2rtc_internal_url: str = "http://go2rtc:1984",
     go2rtc_public_url: str = "/go2rtc",
     go2rtc_transport: httpx.AsyncBaseTransport | None = None,
+    cloud_sync_config: CloudSyncConfig | None = None,
+    cloud_sync_transport: httpx.AsyncBaseTransport | None = None,
+    cloud_sync_crop_transport: httpx.AsyncBaseTransport | None = None,
+    otlp_config: GrafanaOtlpConfig | None = None,
+    otlp_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Create an isolated Central Server FastAPI instance with its own store, MTMC, and metrics."""
     if not math.isfinite(cleanup_interval_sec) or cleanup_interval_sec <= 0.0:
@@ -258,6 +265,16 @@ def create_app(
     central_webhook_failures_total = Counter(
         "central_webhook_failures_total",
         "Total number of webhook alert deliveries that failed after retries",
+        registry=registry,
+    )
+    cloud_sync_delivered_gauge = Gauge(
+        "cloud_sync_delivered_total",
+        "Total number of CloudSyncBridge event deliveries accepted by Cloudflare Worker",
+        registry=registry,
+    )
+    cloud_sync_failed_gauge = Gauge(
+        "cloud_sync_failed_total",
+        "Total number of CloudSyncBridge event deliveries that failed after retries",
         registry=registry,
     )
 
@@ -348,6 +365,49 @@ def create_app(
         transport=verifier_transport,
         logger=logger,
     )
+    cloud_sync = CloudSyncBridge(
+        config=cloud_sync_config,
+        store=store,
+        transport=cloud_sync_transport,
+        crop_transport=cloud_sync_crop_transport,
+        logger=logger,
+    )
+    if cloud_sync.enabled:
+        store.set_cloud_callbacks(
+            on_alert=cloud_sync.enqueue_alert,
+            on_track_closed=cloud_sync.enqueue_track_closed,
+            on_track_merged=cloud_sync.enqueue_track_merged,
+            on_topology=cloud_sync.enqueue_topology,
+        )
+
+    def _collect_otlp_snapshot() -> dict[str, int | float]:
+        active_count = store.active_count
+        rss_mb = read_process_rss_mb()
+        delivered = cloud_sync.delivered_count
+        failed = cloud_sync.failed_count
+        active_global_tracks.set(active_count)
+        central_rss_mb_gauge.set(rss_mb)
+        cloud_sync_delivered_gauge.set(delivered)
+        cloud_sync_failed_gauge.set(failed)
+        return {
+            "active_global_tracks": int(active_count),
+            "gallery_size": int(store.gallery_size),
+            "central_alerts_total": int(central_alerts_total._value.get()),
+            "central_false_positives_total": int(central_false_positives_total._value.get()),
+            "central_rule_storm_mutes_total": int(central_rule_storm_mutes_total._value.get()),
+            "central_webhook_failures_total": int(central_webhook_failures_total._value.get()),
+            "nats_messages_consumed_total": int(nats_messages_consumed_total._value.get()),
+            "central_rss_mb": float(rss_mb),
+            "cloud_sync_delivered_total": int(delivered),
+            "cloud_sync_failed_total": int(failed),
+        }
+
+    otlp_exporter = GrafanaOtlpExporter(
+        config=otlp_config,
+        snapshot_fn=_collect_otlp_snapshot,
+        transport=otlp_transport,
+        logger=logger,
+    )
     go2rtc_base_url = go2rtc_internal_url.strip().rstrip("/")
     consumer = CentralNATSConsumer(
         store=store,
@@ -392,10 +452,18 @@ def create_app(
         try:
             if enable_nats:
                 await consumer.start()
-            # Start WebhookDispatcher & DecisionVerifier strictly AFTER consumer.start()
-            # to preserve M1-M4 task count invariants.
+            # Start WebhookDispatcher, DecisionVerifier, CloudSyncBridge & OTLP exporter
+            # strictly AFTER consumer.start() to preserve M1-M4 task count invariants.
             await webhook_dispatcher.start()
             await verifier.start()
+            await cloud_sync.start()
+            if cloud_sync.enabled:
+                if resolved_offload:
+                    topo_snapshot = await asyncio.to_thread(store.get_topology_response)
+                else:
+                    topo_snapshot = store.get_topology_response()
+                cloud_sync.enqueue_topology(topo_snapshot)
+            await otlp_exporter.start()
             yield
         finally:
             try:
@@ -414,6 +482,10 @@ def create_app(
                         await verifier.stop()
                     with suppress(Exception):
                         await webhook_dispatcher.stop()
+                    with suppress(Exception):
+                        await otlp_exporter.stop()
+                    with suppress(Exception):
+                        await cloud_sync.stop()
                     go2rtc_client = getattr(app_instance.state, "go2rtc_client", None)
                     if go2rtc_client is not None:
                         app_instance.state.go2rtc_client = None
@@ -434,6 +506,8 @@ def create_app(
     app_instance.state.db = db
     app_instance.state.webhook_dispatcher = webhook_dispatcher
     app_instance.state.verifier = verifier
+    app_instance.state.cloud_sync = cloud_sync
+    app_instance.state.otlp_exporter = otlp_exporter
     app_instance.state.go2rtc_internal_url = go2rtc_base_url
     app_instance.state.go2rtc_public_url = go2rtc_public_url
     app_instance.state.go2rtc_client = None
@@ -450,6 +524,8 @@ def create_app(
         "central_false_positives_total": central_false_positives_total,
         "central_rule_storm_mutes_total": central_rule_storm_mutes_total,
         "central_webhook_failures_total": central_webhook_failures_total,
+        "cloud_sync_delivered_total": cloud_sync_delivered_gauge,
+        "cloud_sync_failed_total": cloud_sync_failed_gauge,
     }
 
     if _STATIC_DIR.is_dir():
@@ -506,6 +582,8 @@ def create_app(
     async def metrics() -> Response:
         active_global_tracks.set(store.active_count)
         central_rss_mb_gauge.set(read_process_rss_mb())
+        cloud_sync_delivered_gauge.set(cloud_sync.delivered_count)
+        cloud_sync_failed_gauge.set(cloud_sync.failed_count)
         return Response(content=generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
     @app_instance.get("/api/v1/tracks/global", response_model=GlobalTracksResponse)
@@ -716,7 +794,12 @@ def create_app(
 
     @app_instance.patch("/api/v1/alerts/{alert_id}", response_model=AlertItem)
     async def patch_alert(alert_id: str, req: AlertPatchRequest) -> AlertItem:
-        updated, prev_state = store.patch_alert(alert_id, req.action, note=req.note)
+        if resolved_offload:
+            updated, prev_state = await asyncio.to_thread(
+                store.patch_alert, alert_id, req.action, note=req.note
+            )
+        else:
+            updated, prev_state = store.patch_alert(alert_id, req.action, note=req.note)
         if prev_state != "FALSE_POSITIVE" and updated.state == "FALSE_POSITIVE":
             central_false_positives_total.inc()
         return updated
@@ -776,6 +859,10 @@ def create_app_from_env() -> FastAPI:
     raw_privacy = _env_str("PRIVACY_MODE", "strict") or "strict"
     if raw_privacy not in ("strict", "balanced"):
         raise ValueError(f"Unsupported PRIVACY_MODE={raw_privacy!r}")
+    privacy_mode = cast(PrivacyMode, raw_privacy)
+    allow_public_demo = _env_bool("ALLOW_PUBLIC_DEMO_VERIFIER", False)
+    edge_crop_urls = _env_str("EDGE_CROP_URLS", None)
+    edge_crop_token = _env_str("EDGE_CROP_TOKEN", None)
 
     verifier_cfg = DecisionVerifierConfig(
         enabled=_env_bool("ENABLE_DECISION_VERIFIER", False),
@@ -789,12 +876,29 @@ def create_app_from_env() -> FastAPI:
         openai_compat_base_url=_env_str("OPENAI_COMPAT_BASE_URL", None),
         openai_compat_model=_env_str("OPENAI_COMPAT_MODEL", "gpt-4o-mini") or "gpt-4o-mini",
         openai_compat_api_key=_env_str("OPENAI_COMPAT_API_KEY", None),
-        privacy_mode=cast(PrivacyMode, raw_privacy),
-        allow_public_demo=_env_bool("ALLOW_PUBLIC_DEMO_VERIFIER", False),
-        edge_crop_urls=_env_str("EDGE_CROP_URLS", None),
-        edge_crop_token=_env_str("EDGE_CROP_TOKEN", None),
+        privacy_mode=privacy_mode,
+        allow_public_demo=allow_public_demo,
+        edge_crop_urls=edge_crop_urls,
+        edge_crop_token=edge_crop_token,
         timeout_sec=_env_float("DECISION_VERIFIER_TIMEOUT_SEC", 10.0),
         tiebreak_accept_threshold=_env_float("TIER2_TIEBREAK_THRESHOLD", 0.70),
+    )
+    cloud_crop_enabled = _env_bool("CLOUD_SYNC_CROP_ENABLED", True)
+    cloud_sync_cfg = CloudSyncConfig(
+        cloud_sync_url=_env_str("CLOUD_SYNC_URL", None),
+        cloud_sync_secret=_env_str("CLOUD_SYNC_SECRET", None),
+        privacy_mode=privacy_mode,
+        allow_public_demo=allow_public_demo,
+        edge_crop_urls=edge_crop_urls if cloud_crop_enabled else None,
+        edge_crop_token=edge_crop_token if cloud_crop_enabled else None,
+        max_crop_bytes=_env_int("CLOUD_SYNC_MAX_CROP_BYTES", 65_536),
+    )
+    otlp_cfg = GrafanaOtlpConfig(
+        endpoint=_env_str("GRAFANA_OTLP_ENDPOINT", None),
+        instance_id=_env_str("GRAFANA_INSTANCE_ID", None),
+        api_token=_env_str("GRAFANA_API_TOKEN", None),
+        interval_sec=_env_float("GRAFANA_OTLP_INTERVAL_SEC", 15.0),
+        privacy_mode=privacy_mode,
     )
     return create_app(
         nats_url=_env_str("NATS_URL", "nats://localhost:4222") or "nats://localhost:4222",
@@ -817,6 +921,8 @@ def create_app_from_env() -> FastAPI:
         go2rtc_internal_url=_env_str("GO2RTC_INTERNAL_URL", "http://go2rtc:1984")
         or "http://go2rtc:1984",
         go2rtc_public_url=_env_str("GO2RTC_PUBLIC_URL", "/go2rtc") or "/go2rtc",
+        cloud_sync_config=cloud_sync_cfg,
+        otlp_config=otlp_cfg,
     )
 
 
