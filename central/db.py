@@ -462,6 +462,33 @@ class WarmDatabase:
             result[row["cam_id"]] = [ZoneROISchema.model_validate(item) for item in raw_list]
         return result
 
+    def get_global_track(self, global_id: str) -> dict[str, Any] | None:
+        """Fetch a persisted global_tracks row (resolving aliases), or return None."""
+        with self._lock:
+            self._require_open_unlocked()
+            resolved_gid = self._resolve_global_id_unlocked(global_id)
+            row = self._conn.execute(
+                """
+                SELECT global_id, cls_name, first_seen_ms, last_seen_ms, last_cam_id, attributes, status
+                FROM global_tracks
+                WHERE global_id = ?
+                """,
+                (resolved_gid,),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_attrs = row["attributes"]
+        parsed_attrs = json.loads(raw_attrs) if raw_attrs else {}
+        return {
+            "global_id": row["global_id"],
+            "cls_name": row["cls_name"],
+            "first_seen_ms": int(row["first_seen_ms"]),
+            "last_seen_ms": int(row["last_seen_ms"]),
+            "last_cam_id": row["last_cam_id"],
+            "attributes": parsed_attrs if isinstance(parsed_attrs, dict) else {},
+            "status": row["status"],
+        }
+
     def upsert_global_track(
         self,
         row: Any = None,
@@ -823,6 +850,60 @@ class WarmDatabase:
                     (alert_id,),
                 )
                 return cur.rowcount > 0
+
+    def apply_tier2_alert_verdict(
+        self,
+        alert_id: str,
+        suppressed: bool,
+        verdict_meta: Mapping[str, Any],
+        ts_ms: int | None = None,
+    ) -> AlertItem | None:
+        """Attach Tier-2 verdict metadata and suppress CONFIRMED->FALSE_POSITIVE without overwriting ACKED."""
+        with self._lock:
+            self._require_open_unlocked()
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
+                ).fetchone()
+                if existing is None:
+                    return None
+
+                raw_meta = existing["evidence_meta"]
+                parsed_meta = json.loads(raw_meta) if raw_meta else {}
+                updated_meta = dict(parsed_meta) if isinstance(parsed_meta, dict) else {}
+                verdict_dict = dict(verdict_meta)
+                if ts_ms is not None and "checked_ts_ms" not in verdict_dict:
+                    verdict_dict["checked_ts_ms"] = int(ts_ms)
+                updated_meta["tier2_verdict"] = verdict_dict
+                evidence_json = json.dumps(updated_meta)
+
+                if suppressed:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE alerts
+                        SET state = 'FALSE_POSITIVE',
+                            evidence_meta = ?
+                        WHERE alert_id = ? AND state = 'CONFIRMED'
+                        """,
+                        (evidence_json, alert_id),
+                    )
+                    if cur.rowcount == 0:
+                        # Operator ACKED/FALSE_POSITIVE/RESOLVED won race; preserve state, keep metadata.
+                        self._conn.execute(
+                            "UPDATE alerts SET evidence_meta = ? WHERE alert_id = ?",
+                            (evidence_json, alert_id),
+                        )
+                else:
+                    self._conn.execute(
+                        "UPDATE alerts SET evidence_meta = ? WHERE alert_id = ?",
+                        (evidence_json, alert_id),
+                    )
+
+                updated_row = self._conn.execute(
+                    "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
+                ).fetchone()
+        assert updated_row is not None
+        return _row_to_alert_item(updated_row)
 
     def close(self) -> None:
         """Close the underlying SQLite connection safely."""

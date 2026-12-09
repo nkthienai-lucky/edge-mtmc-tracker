@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +19,7 @@ from common.schemas import (
     AlertState,
     CoordSpace,
     EdgeHeartbeatEvent,
+    GlobalIDMergedEvent,
     GlobalTrackDetailResponse,
     GlobalTrackItem,
     LiveMapSnapshot,
@@ -40,7 +41,7 @@ if TYPE_CHECKING:
     from analytics.rules import RuleEngine
     from central.db import WarmDatabase
     from tracking.mtmc.online_associator import OnlineMTMCAssociator
-    from tracking.mtmc.topology import CameraTopology
+    from tracking.mtmc.topology import CameraTopology, SpatioTemporalGraph
 
 MAX_TRAIL_POINTS = 30
 _MAX_DETAIL_POINTS = 200
@@ -237,6 +238,7 @@ class TrackStore:
 
                 rule_engine.set_on_storm_muted(_chained_storm_cb)
         self._lock = threading.RLock()
+        self._merge_lock = threading.Lock()
 
         self.active_tracks: dict[tuple[str, int], CentralTrackRecord] = {}
         self.closed_tombstones: dict[tuple[str, int], int] = {}
@@ -254,7 +256,12 @@ class TrackStore:
         self._rebound_aliases: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
         self._recent_alerts: deque[tuple[int, dict[str, Any]]] = deque(maxlen=max_recent_alerts)
-        self._alert_seq: int = 0
+        self._recent_merges: deque[tuple[int, GlobalIDMergedEvent]] = deque(
+            maxlen=max_recent_alerts
+        )
+        self._ws_seq: int = 0
+        self._pending_tier2_alerts: deque[AlertItem] = deque(maxlen=max_recent_alerts)
+        self._tier2_wake_cb: Callable[[], None] | None = None
 
     @property
     def active_count(self) -> int:
@@ -325,8 +332,95 @@ class TrackStore:
             if len(filtered) != len(self._recent_alerts):
                 self._recent_alerts.clear()
                 self._recent_alerts.extend(filtered)
-        self._alert_seq += 1
-        self._recent_alerts.append((self._alert_seq, payload))
+        self._ws_seq += 1
+        self._recent_alerts.append((self._ws_seq, payload))
+
+    def _push_recent_merge_unlocked(self, event: GlobalIDMergedEvent) -> None:
+        self._ws_seq += 1
+        self._recent_merges.append((self._ws_seq, event))
+
+    def _rebind_recent_alerts_unlocked(self, old_set: set[str], target_gid: str) -> None:
+        if not old_set:
+            return
+        rebound_payloads: list[dict[str, Any]] = []
+        for _, payload in self._recent_alerts:
+            changed = False
+            updated_payload = dict(payload)
+            if updated_payload.get("global_id") in old_set:
+                updated_payload["global_id"] = target_gid
+                changed = True
+            ev_meta = updated_payload.get("evidence_meta")
+            if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in old_set:
+                new_meta = dict(ev_meta)
+                new_meta["owner_global_id"] = target_gid
+                updated_payload["evidence_meta"] = new_meta
+                changed = True
+            if changed:
+                rebound_payloads.append(updated_payload)
+        for updated_payload in rebound_payloads:
+            self._push_recent_alert_unlocked(updated_payload)
+
+        if self._pending_tier2_alerts:
+            updated_pending: deque[AlertItem] = deque(maxlen=self._pending_tier2_alerts.maxlen)
+            for item in self._pending_tier2_alerts:
+                new_gid = target_gid if item.global_id in old_set else item.global_id
+                ev_meta = item.evidence_meta
+                if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in old_set:
+                    new_meta = dict(ev_meta)
+                    new_meta["owner_global_id"] = target_gid
+                    item = item.model_copy(update={"global_id": new_gid, "evidence_meta": new_meta})
+                elif new_gid != item.global_id:
+                    item = item.model_copy(update={"global_id": new_gid})
+                updated_pending.append(item)
+            self._pending_tier2_alerts = updated_pending
+
+    def resolve_global_id(self, global_id: str) -> str:
+        """Resolve any merged/rebound global_id through the alias chain."""
+        with self._lock:
+            return self._resolve_alias_unlocked(global_id)
+
+    def set_tier2_wake_callback(self, callback: Callable[[], None] | None) -> None:
+        """Register or clear a non-blocking wake callback for Tier-2 DecisionVerifier."""
+        with self._lock:
+            self._tier2_wake_cb = callback
+
+    def consume_pending_tier2_alerts(self) -> list[AlertItem]:
+        """Drain and return newly emitted CONFIRMED alerts awaiting Tier-2 verification."""
+        with self._lock:
+            out = list(self._pending_tier2_alerts)
+            self._pending_tier2_alerts.clear()
+            return out
+
+    def find_tracklet_ref_for_global_id(
+        self, global_id: str, cam_id: str | None = None
+    ) -> tuple[str, int, int | None] | None:
+        """Look up ``(cam_id, local_id, latest_frame_id)`` for an active/recent tracklet of ``global_id``."""
+        with self._lock:
+            resolved_gid = self._resolve_alias_unlocked(global_id)
+            active_matches = [
+                rec for rec in self.active_tracks.values() if rec.global_id == resolved_gid
+            ]
+            if active_matches:
+                if cam_id is not None:
+                    same_cam = [r for r in active_matches if r.cam_id == cam_id]
+                    if same_cam:
+                        active_matches = same_cam
+                best = max(active_matches, key=lambda r: (r.last_seen_ms, r.received_ms))
+                return (best.cam_id, best.local_id, best.latest_frame_id)
+
+            local_matches = [
+                lrec
+                for lrec in self._local_tracklets.values()
+                if lrec.global_id == resolved_gid
+            ]
+            if local_matches:
+                if cam_id is not None:
+                    same_cam_local = [r for r in local_matches if r.cam_id == cam_id]
+                    if same_cam_local:
+                        local_matches = same_cam_local
+                best_l = max(local_matches, key=lambda r: (r.end_ts_ms, r.received_ms))
+                return (best_l.cam_id, best_l.local_id, None)
+            return None
 
     def _resolve_point_and_space(
         self,
@@ -452,6 +546,7 @@ class TrackStore:
             raw_items.append(item)
 
         resolved_items: list[AlertItem] = []
+        wake_cb: Callable[[], None] | None = None
         with self._lock:
             for rec, item in zip(alerts, raw_items, strict=True):
                 resolved_gid = self._resolve_alias_unlocked(item.global_id)
@@ -471,9 +566,14 @@ class TrackStore:
                 rec.global_id = item.global_id
                 resolved_items.append(item)
                 self._push_recent_alert_unlocked(item.model_dump(mode="json"))
+                if item.state == "CONFIRMED":
+                    self._pending_tier2_alerts.append(item)
+            wake_cb = self._tier2_wake_cb
 
         if self._on_alerts is not None:
             self._on_alerts(alerts)
+        if wake_cb is not None and resolved_items:
+            wake_cb()
         return resolved_items
 
     def _persist_track_snapshots_off_lock(
@@ -563,11 +663,12 @@ class TrackStore:
                     continue
 
                 assoc_uid, assoc_gid = assoc_snapshots.get(key, (None, None))
-                gid = (
+                raw_gid = (
                     self.local_to_global.get(key)
                     or assoc_gid
                     or f"{ev.cam_id}:{obj.local_id}"  # type: ignore[attr-defined]
                 )
+                gid = self._resolve_alias_unlocked(raw_gid)
                 self.local_to_global[key] = gid
 
                 uid = self._active_instance_uid.get(key) or assoc_uid
@@ -704,7 +805,9 @@ class TrackStore:
             tombstone_end = self.closed_tombstones.get(key)
             if tombstone_end is not None:
                 if ev.ts_ms <= tombstone_end:
-                    return self._last_closed_global_id.get(key, f"{ev.cam_id}:{ev.local_id}")
+                    return self._resolve_alias_unlocked(
+                        self._last_closed_global_id.get(key, f"{ev.cam_id}:{ev.local_id}")
+                    )
                 del self.closed_tombstones[key]
                 self._tombstone_recorded_ms.pop(key, None)
 
@@ -759,34 +862,26 @@ class TrackStore:
         with self._lock:
             tombstone_end = self.closed_tombstones.get(key)
             if tombstone_end is not None and ev.ts_ms <= tombstone_end:
-                return self._last_closed_global_id.get(key, assigned_gid)
+                return self._resolve_alias_unlocked(
+                    self._last_closed_global_id.get(key, assigned_gid)
+                )
 
+            assigned_gid = self._resolve_alias_unlocked(assigned_gid)
             curr_gid = self.local_to_global.get(key)
             for cand_old in (prev_gid, curr_gid):
-                if cand_old is not None and cand_old != assigned_gid and cand_old not in old_gids_to_rebind:
-                    old_gids_to_rebind.append(cand_old)
+                if cand_old is None:
+                    continue
+                resolved_cand = self._resolve_alias_unlocked(cand_old)
+                if resolved_cand != assigned_gid:
+                    if cand_old not in old_gids_to_rebind:
+                        old_gids_to_rebind.append(cand_old)
+                    if resolved_cand not in old_gids_to_rebind:
+                        old_gids_to_rebind.append(resolved_cand)
 
             if old_gids_to_rebind:
                 for cand_old in old_gids_to_rebind:
                     self._record_alias_unlocked(cand_old, assigned_gid, now_ms)
-                old_set = set(old_gids_to_rebind)
-                rebound_payloads: list[dict[str, Any]] = []
-                for _, payload in self._recent_alerts:
-                    changed = False
-                    updated_payload = dict(payload)
-                    if updated_payload.get("global_id") in old_set:
-                        updated_payload["global_id"] = assigned_gid
-                        changed = True
-                    ev_meta = updated_payload.get("evidence_meta")
-                    if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in old_set:
-                        new_meta = dict(ev_meta)
-                        new_meta["owner_global_id"] = assigned_gid
-                        updated_payload["evidence_meta"] = new_meta
-                        changed = True
-                    if changed:
-                        rebound_payloads.append(updated_payload)
-                for updated_payload in rebound_payloads:
-                    self._push_recent_alert_unlocked(updated_payload)
+                self._rebind_recent_alerts_unlocked(set(old_gids_to_rebind), assigned_gid)
 
             self.local_to_global[key] = assigned_gid
             if uid is None:
@@ -908,6 +1003,12 @@ class TrackStore:
             if local_row is not None:
                 self._db.upsert_local_tracklet(local_row)
 
+        if self._associator is not None and getattr(self._associator, "_ambiguous_candidates", None):
+            with self._lock:
+                wake_cb = self._tier2_wake_cb
+            if wake_cb is not None:
+                wake_cb()
+
         return assigned_gid
 
     def apply_closed(self, ev: TrackletClosedEvent) -> None:
@@ -935,9 +1036,11 @@ class TrackStore:
 
             gid = self.local_to_global.pop(key, None)
             if gid is not None:
+                gid = self._resolve_alias_unlocked(gid)
                 self._last_closed_global_id[key] = gid
             else:
-                gid = self._last_closed_global_id.get(key)
+                raw_closed_gid = self._last_closed_global_id.get(key)
+                gid = self._resolve_alias_unlocked(raw_closed_gid) if raw_closed_gid is not None else None
             uid = self._active_instance_uid.pop(key, None)
             if uid is not None:
                 local_rec = self._local_tracklets.get(uid)
@@ -1463,10 +1566,221 @@ class TrackStore:
         self._sync_resolved_alerts_off_lock(ts_ms)
         return self._handle_emitted_alerts_off_lock(emitted)
 
-    def latest_alert_seq(self) -> int:
-        """Return the latest monotonic alert sequence number for WS cursors."""
+    def _check_merge_st_allowed(
+        self,
+        source_gid: str,
+        target_gid: str,
+        st_graph: SpatioTemporalGraph,
+    ) -> bool:
+        """Re-check spatio-temporal feasibility between source and target summaries off Store._lock."""
+        if self._associator is None:
+            return True
+        with self._associator._lock:
+            r_src = self._associator._resolve_alias_unlocked(source_gid)
+            r_dst = self._associator._resolve_alias_unlocked(target_gid)
+            if r_src == r_dst:
+                return True
+            src_uids = set(self._associator._global_to_instances.get(r_src, ()))
+            dst_uids = set(self._associator._global_to_instances.get(r_dst, ()))
+            src_sums = [
+                self._associator._instances[u].to_summary()
+                for u in src_uids
+                if u in self._associator._instances
+            ]
+            dst_sums = [
+                self._associator._instances[u].to_summary()
+                for u in dst_uids
+                if u in self._associator._instances
+            ]
+            skew_slack = self._associator.config.clock_skew_slack_ms
+            use_cross_cam_st = self._associator.config.use_cross_cam_st
+            allow_same_cam_relink = self._associator.config.allow_same_cam_relink
+
+        if not src_sums or not dst_sums:
+            return False
+
+        for u_sum in src_sums:
+            for v_sum in dst_sums:
+                st_res = st_graph.check_pair(
+                    u_sum,
+                    v_sum,
+                    clock_skew_slack_ms=skew_slack,
+                    use_cross_cam_st=use_cross_cam_st,
+                )
+                if (
+                    not st_res.allowed
+                    and allow_same_cam_relink
+                    and st_res.reason == "same_cam_exceeds_gap"
+                    and st_res.dt_ms is not None
+                    and st_res.dt_ms <= st_graph.same_cam_max_gap_ms
+                ):
+                    continue
+                if not st_res.allowed:
+                    return False
+        return True
+
+    def apply_retroactive_merge(
+        self,
+        source_global_id: str,
+        target_global_id: str,
+        confidence: float = 1.0,
+        ts_ms: int | None = None,
+        st_graph: SpatioTemporalGraph | None = None,
+    ) -> GlobalIDMergedEvent | None:
+        """Atomically merge source_global_id -> target_global_id using strict lock ordering."""
+        if not source_global_id or not target_global_id:
+            return None
+        conf_val = float(confidence)
+        if conf_val < 0.0 or conf_val > 1.0:
+            raise ValueError(f"confidence must be in [0.0, 1.0], got {confidence!r}")
+
+        with self._merge_lock:
+            if st_graph is not None and not self._check_merge_st_allowed(
+                source_global_id, target_global_id, st_graph
+            ):
+                return None
+
+            if self._associator is not None:
+                self._associator.merge_global_ids_off_hot_path(source_global_id, target_global_id)
+
+            global_row: dict[str, Any] | None = None
+            with self._lock:
+                now_ms = int(ts_ms) if ts_ms is not None else self._clock_ms()
+                resolved_src = self._resolve_alias_unlocked(source_global_id)
+                resolved_dst = self._resolve_alias_unlocked(target_global_id)
+                if resolved_src == resolved_dst:
+                    if source_global_id != resolved_dst:
+                        self._record_alias_unlocked(source_global_id, resolved_dst, now_ms)
+                    return None
+
+                old_set = {source_global_id, resolved_src}
+                self._record_alias_unlocked(resolved_src, resolved_dst, now_ms)
+                if source_global_id != resolved_src:
+                    self._record_alias_unlocked(source_global_id, resolved_dst, now_ms)
+
+                for rec in self.active_tracks.values():
+                    if rec.global_id in old_set:
+                        rec.global_id = resolved_dst
+
+                for key, gid in list(self.local_to_global.items()):
+                    if gid in old_set:
+                        self.local_to_global[key] = resolved_dst
+
+                for key, gid in list(self._last_closed_global_id.items()):
+                    if gid in old_set:
+                        self._last_closed_global_id[key] = resolved_dst
+
+                src_grec = self._global_tracks.get(resolved_src)
+                if src_grec is not None:
+                    for uid in list(src_grec.local_uids):
+                        lrec = self._local_tracklets.get(uid)
+                        if lrec is not None:
+                            self._attach_local_to_global_unlocked(lrec, resolved_dst)
+
+                for lrec in list(self._local_tracklets.values()):
+                    if lrec.global_id in old_set:
+                        self._attach_local_to_global_unlocked(lrec, resolved_dst)
+
+                rem_src = self._global_tracks.get(resolved_src)
+                if rem_src is not None and not rem_src.local_uids:
+                    del self._global_tracks[resolved_src]
+
+                self._rebind_recent_alerts_unlocked(old_set, resolved_dst)
+
+                merge_event = GlobalIDMergedEvent(
+                    source_global_id=resolved_src,
+                    target_global_id=resolved_dst,
+                    confidence=conf_val,
+                    ts_ms=now_ms,
+                )
+                self._push_recent_merge_unlocked(merge_event)
+
+                if self._db is not None:
+                    dst_grec = self._global_tracks.get(resolved_dst)
+                    if dst_grec is not None:
+                        lrecs = self._sorted_local_tracklets_unlocked(dst_grec)
+                        last_cam_id = lrecs[-1].cam_id if lrecs else ""
+                        global_row = _snapshot_global_row(dst_grec, last_cam_id)
+
+            if self._rule_engine is not None:
+                self._rule_engine.rebind_global_id(resolved_src, resolved_dst, ts_ms=now_ms)
+                if source_global_id != resolved_src:
+                    self._rule_engine.rebind_global_id(source_global_id, resolved_dst, ts_ms=now_ms)
+
+            if self._db is not None:
+                if global_row is None:
+                    db_dst_row = self._db.get_global_track(resolved_dst)
+                    if db_dst_row is not None:
+                        global_row = db_dst_row
+                    else:
+                        db_src_row = self._db.get_global_track(resolved_src)
+                        global_row = {
+                            "global_id": resolved_dst,
+                            "cls_name": db_src_row["cls_name"] if db_src_row else "unknown",
+                            "first_seen_ms": db_src_row["first_seen_ms"] if db_src_row else now_ms,
+                            "last_seen_ms": (
+                                max(db_src_row["last_seen_ms"], now_ms)
+                                if db_src_row
+                                else now_ms
+                            ),
+                            "last_cam_id": db_src_row["last_cam_id"] if db_src_row else "",
+                            "attributes": db_src_row["attributes"] if db_src_row else {},
+                            "status": db_src_row["status"] if db_src_row else "closed",
+                        }
+                self._db.merge_global_track(resolved_src, global_row)
+                if source_global_id != resolved_src:
+                    self._db.merge_global_track(source_global_id, global_row)
+
+            return merge_event
+
+    def apply_tier2_alert_verdict(
+        self,
+        alert_id: str,
+        *,
+        suppressed: bool,
+        verdict_meta: Mapping[str, Any],
+        ts_ms: int | None = None,
+    ) -> AlertItem | None:
+        """Apply Tier-2 verification verdict to DB (off-lock) and recent WS alerts (under _lock)."""
+        verdict_dict = dict(verdict_meta)
+        if ts_ms is not None and "checked_ts_ms" not in verdict_dict:
+            verdict_dict["checked_ts_ms"] = int(ts_ms)
+
+        db_item: AlertItem | None = None
+        if self._db is not None:
+            db_item = self._db.apply_tier2_alert_verdict(
+                alert_id, suppressed, verdict_dict, ts_ms=ts_ms
+            )
+
         with self._lock:
-            return self._alert_seq
+            if db_item is not None:
+                resolved_gid = self._resolve_alias_unlocked(db_item.global_id)
+                if resolved_gid != db_item.global_id:
+                    db_item = db_item.model_copy(update={"global_id": resolved_gid})
+                self._push_recent_alert_unlocked(db_item.model_dump(mode="json"))
+                return db_item
+
+            for _, payload in reversed(self._recent_alerts):
+                if payload.get("alert_id") == alert_id:
+                    updated = dict(payload)
+                    ev_meta = dict(updated.get("evidence_meta") or {})
+                    ev_meta["tier2_verdict"] = verdict_dict
+                    updated["evidence_meta"] = ev_meta
+                    if suppressed and updated.get("state") == "CONFIRMED":
+                        updated["state"] = "FALSE_POSITIVE"
+                    self._push_recent_alert_unlocked(updated)
+                    return AlertItem.model_validate(updated)
+            return None
+
+    def latest_alert_seq(self) -> int:
+        """Return the latest monotonic WS sequence number (shared across alerts and merges)."""
+        with self._lock:
+            return self._ws_seq
+
+    def list_recent_merges(self, since_seq: int = 0) -> list[GlobalIDMergedEvent]:
+        """Return GlobalIDMergedEvent items strictly after since_seq."""
+        with self._lock:
+            return [ev.model_copy() for seq, ev in self._recent_merges if seq > since_seq]
 
     def get_topology_response(self) -> TopologyResponse:
         """Return configured topology schema merged with ROIs, or empty if unconfigured."""
@@ -1551,7 +1865,7 @@ class TrackStore:
         ]
 
     def build_ws_snapshot_with_cursor(self, since_seq: int = 0) -> tuple[LiveMapSnapshot, int]:
-        """Build a 2D tactical map snapshot plus new_alerts strictly after since_seq."""
+        """Build a 2D tactical map snapshot plus new_alerts and merged_events strictly after since_seq."""
         with self._lock:
             now_ms = self._clock_ms()
             active_items = self._build_active_map_items_unlocked()
@@ -1560,13 +1874,19 @@ class TrackStore:
                 for seq, payload in self._recent_alerts
                 if seq > since_seq
             ]
+            merged_events = [
+                ev.model_copy()
+                for seq, ev in self._recent_merges
+                if seq > since_seq
+            ]
             return (
                 LiveMapSnapshot(
                     ts_ms=now_ms,
                     active_tracks=active_items,
                     new_alerts=new_alerts,
+                    merged_events=merged_events,
                 ),
-                self._alert_seq,
+                self._ws_seq,
             )
 
     def build_ws_snapshot(self) -> LiveMapSnapshot:
@@ -1576,4 +1896,5 @@ class TrackStore:
                 ts_ms=self._clock_ms(),
                 active_tracks=self._build_active_map_items_unlocked(),
                 new_alerts=[],
+                merged_events=[],
             )

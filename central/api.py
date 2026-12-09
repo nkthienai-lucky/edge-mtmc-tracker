@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
 import resource
 import sys
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import Literal, cast
+from urllib.parse import quote, urlsplit
 
+import httpx
+import websockets
 from fastapi import FastAPI, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -32,6 +36,12 @@ from analytics.state_machine import AlertRecord, RuleEngineConfig
 from central.consumer import CentralNATSConsumer
 from central.db import WarmDatabase
 from central.store import TrackStore
+from central.verifier import (
+    DecisionVerifier,
+    DecisionVerifierConfig,
+    PrivacyMode,
+    VerifierProvider,
+)
 from central.webhooks import WebhookDispatcher
 from common.errors import ERROR_META, AppError, ErrorCode
 from common.logging import get_logger
@@ -52,10 +62,8 @@ from common.schemas import (
     ReIDSearchRequest,
     ReIDSearchResponse,
     TopologyResponse,
+    UIConfigResponse,
 )
-
-if TYPE_CHECKING:
-    import httpx
 from tracking.mtmc import (
     CameraTopology,
     InMemoryVectorGallery,
@@ -67,6 +75,7 @@ from tracking.mtmc import (
 
 _WS_INTERVAL_SEC = 0.2
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_GO2RTC_SRC_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _VALID_ALERT_RULE_TYPES: frozenset[str] = frozenset(
     {"ILLEGAL_PARKING", "INTRUSION", "LOITERING", "ABANDONED_OBJECT"}
 )
@@ -191,6 +200,11 @@ def create_app(
     webhook_urls: Sequence[str] | None = None,
     webhook_secret: str | None = None,
     webhook_transport: httpx.AsyncBaseTransport | None = None,
+    verifier_config: DecisionVerifierConfig | None = None,
+    verifier_transport: httpx.AsyncBaseTransport | None = None,
+    go2rtc_internal_url: str = "http://go2rtc:1984",
+    go2rtc_public_url: str = "/go2rtc",
+    go2rtc_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     """Create an isolated Central Server FastAPI instance with its own store, MTMC, and metrics."""
     if not math.isfinite(cleanup_interval_sec) or cleanup_interval_sec <= 0.0:
@@ -328,6 +342,13 @@ def create_app(
         db=db,
         on_alerts=_on_alerts,
     )
+    verifier = DecisionVerifier(
+        store=store,
+        config=verifier_config,
+        transport=verifier_transport,
+        logger=logger,
+    )
+    go2rtc_base_url = go2rtc_internal_url.strip().rstrip("/")
     consumer = CentralNATSConsumer(
         store=store,
         nats_url=nats_url,
@@ -345,6 +366,10 @@ def create_app(
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         stop_event = asyncio.Event()
         app_instance.state.stop_event = stop_event
+        app_instance.state.go2rtc_client = httpx.AsyncClient(
+            timeout=5.0,
+            transport=go2rtc_transport,
+        )
 
         async def _cleanup_loop() -> None:
             while not stop_event.is_set():
@@ -367,8 +392,10 @@ def create_app(
         try:
             if enable_nats:
                 await consumer.start()
-            # Start WebhookDispatcher strictly AFTER consumer.start() to preserve M1-M4 task count invariants.
+            # Start WebhookDispatcher & DecisionVerifier strictly AFTER consumer.start()
+            # to preserve M1-M4 task count invariants.
             await webhook_dispatcher.start()
+            await verifier.start()
             yield
         finally:
             try:
@@ -384,7 +411,14 @@ def create_app(
                         await consumer.stop()
                 finally:
                     with suppress(Exception):
+                        await verifier.stop()
+                    with suppress(Exception):
                         await webhook_dispatcher.stop()
+                    go2rtc_client = getattr(app_instance.state, "go2rtc_client", None)
+                    if go2rtc_client is not None:
+                        app_instance.state.go2rtc_client = None
+                        with suppress(Exception):
+                            await go2rtc_client.aclose()
                     if owned_qdrant_gallery is not None:
                         with suppress(Exception):
                             owned_qdrant_gallery.close()
@@ -399,6 +433,10 @@ def create_app(
     app_instance.state.rule_engine = rule_engine
     app_instance.state.db = db
     app_instance.state.webhook_dispatcher = webhook_dispatcher
+    app_instance.state.verifier = verifier
+    app_instance.state.go2rtc_internal_url = go2rtc_base_url
+    app_instance.state.go2rtc_public_url = go2rtc_public_url
+    app_instance.state.go2rtc_client = None
     app_instance.state.enable_rules = bool(enable_rules)
     app_instance.state.registry = registry
     app_instance.state.stop_event = None
@@ -496,6 +534,127 @@ def create_app(
         if not index_file.is_file():
             raise AppError(ErrorCode.CV_API_002, "Dashboard UI asset not found")
         return FileResponse(index_file, media_type="text/html")
+
+    @app_instance.get("/api/v1/ui/config", response_model=UIConfigResponse)
+    async def get_ui_config() -> UIConfigResponse:
+        return UIConfigResponse(
+            go2rtc_url=go2rtc_public_url,
+            tier2_verifier_enabled=verifier.enabled,
+            tier2_provider=verifier.provider if verifier.enabled else None,
+            privacy_mode=verifier.privacy_mode,
+        )
+
+    @app_instance.get("/go2rtc/api/frame.jpeg")
+    async def proxy_go2rtc_frame(
+        request: Request,
+        src: str = Query(..., min_length=1, max_length=64),
+    ) -> Response:
+        if not _GO2RTC_SRC_RE.match(src):
+            raise AppError(
+                ErrorCode.CV_API_001,
+                f"Invalid stream src {src!r}",
+                details={"src": src},
+            )
+        client: httpx.AsyncClient | None = getattr(app_instance.state, "go2rtc_client", None)
+        close_after = False
+        if client is None:
+            client = httpx.AsyncClient(timeout=5.0, transport=go2rtc_transport)
+            close_after = True
+        try:
+            upstream_url = f"{go2rtc_base_url}/api/frame.jpeg"
+            resp = await client.get(upstream_url, params={"src": src})
+            if resp.status_code == 404:
+                return _build_error_response(
+                    status_code=404,
+                    code=ErrorCode.CV_API_002,
+                    message=f"go2rtc stream {src!r} not found",
+                    trace_id=_make_trace_id(request),
+                    details={"src": src},
+                )
+            if resp.status_code >= 400:
+                return _build_error_response(
+                    status_code=502,
+                    code=ErrorCode.CV_API_004,
+                    message=f"go2rtc upstream returned HTTP {resp.status_code}",
+                    trace_id=_make_trace_id(request),
+                    details={"src": src, "upstream_status": resp.status_code},
+                )
+            return Response(
+                content=resp.content,
+                status_code=200,
+                media_type=resp.headers.get("content-type", "image/jpeg"),
+                headers={"Cache-Control": "no-store"},
+            )
+        except (httpx.HTTPError, OSError) as exc:
+            return _build_error_response(
+                status_code=503,
+                code=ErrorCode.CV_API_004,
+                message=f"go2rtc upstream unreachable: {exc}",
+                trace_id=_make_trace_id(request),
+                details={"src": src},
+            )
+        finally:
+            if close_after:
+                await client.aclose()
+
+    @app_instance.websocket("/go2rtc/api/ws")
+    async def proxy_go2rtc_ws(
+        websocket: WebSocket,
+        src: str | None = Query(default=None),
+    ) -> None:
+        if src is not None and not _GO2RTC_SRC_RE.match(src):
+            await websocket.close(code=1008)
+            return
+
+        parsed = urlsplit(go2rtc_base_url)
+        ws_scheme = "wss" if parsed.scheme.lower() == "https" else "ws"
+        upstream_url = f"{ws_scheme}://{parsed.netloc}{parsed.path}/api/ws"
+        if src is not None:
+            upstream_url = f"{upstream_url}?src={quote(src, safe='')}"
+
+        await websocket.accept()
+        try:
+            async with websockets.connect(upstream_url, open_timeout=3.0) as upstream_ws:
+                async def _client_to_upstream() -> None:
+                    while True:
+                        msg = await websocket.receive()
+                        msg_type = msg.get("type")
+                        if msg_type == "websocket.disconnect":
+                            return
+                        if msg.get("text") is not None:
+                            await upstream_ws.send(msg["text"])
+                        elif msg.get("bytes") is not None:
+                            await upstream_ws.send(msg["bytes"])
+
+                async def _upstream_to_client() -> None:
+                    async for data in upstream_ws:
+                        if isinstance(data, bytes):
+                            await websocket.send_bytes(data)
+                        else:
+                            await websocket.send_text(str(data))
+
+                c2u = asyncio.create_task(_client_to_upstream())
+                u2c = asyncio.create_task(_upstream_to_client())
+                done, pending = await asyncio.wait(
+                    {c2u, u2c},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                for task in done:
+                    with suppress(WebSocketDisconnect, websockets.WebSocketException, RuntimeError):
+                        task.result()
+        except (
+            WebSocketDisconnect,
+            websockets.WebSocketException,
+            OSError,
+            TimeoutError,
+            RuntimeError,
+        ):
+            with suppress(Exception):
+                await websocket.close(code=1013)
 
     @app_instance.get("/api/v1/cameras/topology", response_model=TopologyResponse)
     async def get_cameras_topology() -> TopologyResponse:
@@ -600,6 +759,32 @@ def create_app_from_env() -> FastAPI:
         if raw_webhook_urls is not None
         else None
     )
+    raw_provider = _env_str("DECISION_VERIFIER_PROVIDER", "gemini_decisions") or "gemini_decisions"
+    if raw_provider not in ("gemini_decisions", "openai_compat"):
+        raise ValueError(f"Unsupported DECISION_VERIFIER_PROVIDER={raw_provider!r}")
+    raw_privacy = _env_str("PRIVACY_MODE", "strict") or "strict"
+    if raw_privacy not in ("strict", "balanced"):
+        raise ValueError(f"Unsupported PRIVACY_MODE={raw_privacy!r}")
+
+    verifier_cfg = DecisionVerifierConfig(
+        enabled=_env_bool("ENABLE_DECISION_VERIFIER", False),
+        provider=cast(VerifierProvider, raw_provider),
+        gemini_api_key=_env_str("GEMINI_API_KEY", None),
+        gemini_base_url=(
+            _env_str("GEMINI_DECISIONS_BASE_URL", "https://generativelanguage.googleapis.com")
+            or "https://generativelanguage.googleapis.com"
+        ),
+        gemini_is_free_tier=_env_bool("GEMINI_IS_FREE_TIER", True),
+        openai_compat_base_url=_env_str("OPENAI_COMPAT_BASE_URL", None),
+        openai_compat_model=_env_str("OPENAI_COMPAT_MODEL", "gpt-4o-mini") or "gpt-4o-mini",
+        openai_compat_api_key=_env_str("OPENAI_COMPAT_API_KEY", None),
+        privacy_mode=cast(PrivacyMode, raw_privacy),
+        allow_public_demo=_env_bool("ALLOW_PUBLIC_DEMO_VERIFIER", False),
+        edge_crop_urls=_env_str("EDGE_CROP_URLS", None),
+        edge_crop_token=_env_str("EDGE_CROP_TOKEN", None),
+        timeout_sec=_env_float("DECISION_VERIFIER_TIMEOUT_SEC", 10.0),
+        tiebreak_accept_threshold=_env_float("TIER2_TIEBREAK_THRESHOLD", 0.70),
+    )
     return create_app(
         nats_url=_env_str("NATS_URL", "nats://localhost:4222") or "nats://localhost:4222",
         stream_name=_env_str("STREAM_NAME", "MTMC") or "MTMC",
@@ -617,6 +802,10 @@ def create_app_from_env() -> FastAPI:
         sqlite_path=_env_str("CENTRAL_SQLITE_PATH", None),
         webhook_urls=webhook_urls,
         webhook_secret=_env_str("ALERT_WEBHOOK_SECRET", None),
+        verifier_config=verifier_cfg,
+        go2rtc_internal_url=_env_str("GO2RTC_INTERNAL_URL", "http://go2rtc:1984")
+        or "http://go2rtc:1984",
+        go2rtc_public_url=_env_str("GO2RTC_PUBLIC_URL", "/go2rtc") or "/go2rtc",
     )
 
 

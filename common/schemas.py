@@ -141,6 +141,17 @@ class LiveMapTrackItem(BaseModel):
     coord_space: CoordSpace = "pixel"
 
 
+class GlobalIDMergedEvent(BaseModel):
+    """Retroactive MTMC identity merge notification pushed over WS /ws/live-map."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    event_type: Literal["global_id.merged"] = "global_id.merged"
+    source_global_id: str = Field(min_length=1)
+    target_global_id: str = Field(min_length=1)
+    confidence: FiniteFloat = Field(ge=0.0, le=1.0)
+    ts_ms: NonBoolInt = Field(ge=0)
+
+
 class LiveMapSnapshot(BaseModel):
     """Real-time 2D tactical map WebSocket payload."""
 
@@ -148,6 +159,32 @@ class LiveMapSnapshot(BaseModel):
     ts_ms: NonBoolInt = Field(ge=0)
     active_tracks: list[LiveMapTrackItem] = Field(default_factory=list)
     new_alerts: list[dict[str, Any]] = Field(default_factory=list)
+    merged_events: list[GlobalIDMergedEvent] = Field(default_factory=list)
+
+
+class Tier2VerdictSchema(BaseModel):
+    """Structured Tier-2 semantic verification verdict attached to alert evidence_meta."""
+
+    provider: Literal["gemini_decisions", "openai_compat"]
+    decision: Literal["confirmed", "suppressed", "fallback_local"]
+    model: str = Field(min_length=1)
+    noul: FiniteFloat | None = Field(default=None, ge=0.0, le=1.0)
+    confidence: FiniteFloat | None = Field(default=None, ge=0.0, le=1.0)
+    severity_choice: str | None = None
+    is_authorized_noul: FiniteFloat | None = Field(default=None, ge=0.0, le=1.0)
+    is_artifact_noul: FiniteFloat | None = Field(default=None, ge=0.0, le=1.0)
+    reason: str | None = None
+    checked_ts_ms: NonBoolInt = Field(ge=0)
+
+
+class UIConfigResponse(BaseModel):
+    """Runtime UI configuration served by GET /api/v1/ui/config."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    go2rtc_url: str = Field(default="/go2rtc", min_length=1)
+    tier2_verifier_enabled: bool = False
+    tier2_provider: Literal["gemini_decisions", "openai_compat"] | None = None
+    privacy_mode: Literal["strict", "balanced"] = "strict"
 
 
 class ErrorDetail(BaseModel):
