@@ -83,6 +83,13 @@ ops/grafana-data/
 ui/node_modules/
 ui/dist/
 
+# Cloud Worker / Wrangler
+**/node_modules/
+**/.wrangler/
+**/.wrangler.*.jsonc
+cloud/worker/dist/
+**/.dev.vars
+
 # OS & Editor
 .DS_Store
 Thumbs.db

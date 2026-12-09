@@ -1,0 +1,33 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "edge-mtmc-cloud",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/health", "/evidence/*"]
+  },
+  "triggers": {
+    "crons": ["0 3 * * *"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "edge-mtmc-db",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vectorize": [
+    {
+      "binding": "VECTORIZE",
+      "index_name": "edge-mtmc-reid"
+    }
+  ],
+  "vars": {
+    "RETENTION_DAYS": "14",
+    "MAX_EVIDENCE_BLOBS": "500",
+    "ENABLE_VECTORIZE": "true",
+    "CLOUD_PUBLIC_READ": "false"
+  }
+}

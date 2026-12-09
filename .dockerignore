@@ -16,3 +16,8 @@ target/
 .cargo/
 *.whl
 *.so
+cloud/
+**/node_modules/
+**/.wrangler/
+**/.wrangler.*.jsonc
+**/.dev.vars
