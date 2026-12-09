@@ -1624,3 +1624,60 @@ def test_api_metrics_rss_mb_and_keyframe_process_duration_strict_observation(
     monkeypatch.setattr(Path, "read_text", _failing_statm_read_text)
     fallback_rss = read_process_rss_mb()
     assert isinstance(fallback_rss, float) and fallback_rss > 0.0
+
+
+def test_create_app_from_env_mtmc_disabled_ignores_qdrant_and_rejects_invalid_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ENABLE_MTMC=false ignores QDRANT_URL in create_app_from_env() while preserving create_app(qdrant_url=...), and invalid env vars raise ValueError."""
+    for key in (
+        "NATS_URL",
+        "QDRANT_URL",
+        "ENABLE_MTMC",
+        "ENABLE_NATS",
+        "TOPOLOGY_PATH",
+        "TRACK_TTL_MS",
+        "STREAM_NAME",
+        "SUBJECT_PREFIX",
+        "ST_D_MAX_NOMINAL_M",
+        "ST_D_MAX_OCCLUDED_M",
+        "MTMC_TAU_ONLINE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("ENABLE_NATS", "false")
+    monkeypatch.setenv("ENABLE_MTMC", "false")
+    monkeypatch.setenv("QDRANT_URL", "http://127.0.0.1:6333")
+
+    qdrant_inits: list[str] = []
+
+    class _SpyQdrantGallery:
+        def __init__(self, *, url: str, **_kwargs) -> None:
+            qdrant_inits.append(url)
+
+    monkeypatch.setattr("central.api.QdrantVectorGallery", _SpyQdrantGallery)
+
+    app_disabled = create_app_from_env()
+    assert app_disabled.state.associator is None
+    assert qdrant_inits == []
+
+    # Direct create_app(qdrant_url=...) retains its existing auto-enable behavior
+    app_direct = create_app(enable_nats=False, qdrant_url="http://127.0.0.1:6333")
+    assert app_direct.state.associator is not None
+    assert qdrant_inits == ["http://127.0.0.1:6333"]
+
+    # Invalid bool / int / float / NaN / Inf env vars raise ValueError
+    monkeypatch.setenv("ENABLE_MTMC", "maybe")
+    with pytest.raises(ValueError, match="ENABLE_MTMC"):
+        create_app_from_env()
+    monkeypatch.setenv("ENABLE_MTMC", "false")
+
+    monkeypatch.setenv("TRACK_TTL_MS", "not-an-int")
+    with pytest.raises(ValueError):
+        create_app_from_env()
+    monkeypatch.delenv("TRACK_TTL_MS")
+
+    for bad_float in ("nan", "inf", "-inf", "not-a-float"):
+        monkeypatch.setenv("MTMC_TAU_ONLINE", bad_float)
+        with pytest.raises(ValueError):
+            create_app_from_env()

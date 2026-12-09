@@ -286,6 +286,9 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
             ) as client:
                 health_deadline = time.monotonic() + 10.0
                 while time.monotonic() < health_deadline:
+                    if server_task.done():
+                        await server_task
+                        raise AssertionError("Central server exited unexpectedly during startup")
                     if server.started:
                         resp = await client.get("/health")
                         if resp.status_code == 200 and resp.json().get("status") == "ok":
@@ -350,6 +353,7 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                 seen_update_cams: set[str] = set()
                 seen_keyframe_cams: set[str] = set()
                 seen_world_cams: set[str] = set()
+                seen_world_path_cams: set[str] = set()
                 last_health: dict[str, Any] = {}
 
                 e2e_deadline = time.monotonic() + 30.0
@@ -381,6 +385,9 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                         assert trk["coord_space"] == "world", (
                             f"Expected coord_space='world', got {trk}"
                         )
+                        if trk.get("world_path"):
+                            for pt in trk["world_path"]:
+                                assert len(pt) == 2
                         detail_resp = await client.get(
                             f"/api/v1/tracks/global/{trk['global_id']}"
                         )
@@ -393,6 +400,10 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                             seen_update_cams.add(cam_id)
                             if local_trk["coord_space"] == "world":
                                 seen_world_cams.add(cam_id)
+                                wp = local_trk.get("world_path") or []
+                                if len(wp) > 0:
+                                    assert all(len(pt) == 2 for pt in wp)
+                                    seen_world_path_cams.add(cam_id)
                             if local_trk["keyframe_count"] > 0:
                                 seen_keyframe_cams.add(cam_id)
 
@@ -401,6 +412,7 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                         and last_health.get("gallery_size", 0) > 0
                         and set(_CAM_IDS).issubset(seen_update_cams)
                         and set(_CAM_IDS).issubset(seen_world_cams)
+                        and set(_CAM_IDS).issubset(seen_world_path_cams)
                         and set(_CAM_IDS).issubset(seen_keyframe_cams)
                     ):
                         break
@@ -445,7 +457,17 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                     edge_metrics_resp = await edge_client.get("/metrics")
                     assert edge_metrics_resp.status_code == 200
                     for cam_id in _CAM_IDS:
-                        assert f'edge_fps{{cam_id="{cam_id}"}}' in edge_metrics_resp.text
+                        fps_match = re.search(
+                            rf'^edge_fps\{{cam_id="{re.escape(cam_id)}"\}}\s+([0-9eE.+\-]+)$',
+                            edge_metrics_resp.text,
+                            re.MULTILINE,
+                        )
+                        assert fps_match is not None, (
+                            f"Missing edge_fps metric for {cam_id} in {edge_metrics_resp.text}"
+                        )
+                        assert float(fps_match.group(1)) > 0.0, (
+                            f"Expected edge_fps > 0.0 for {cam_id}, got {fps_match.group(1)}"
+                        )
 
                 current_vram_mb = read_gpu_device_vram_mb()
                 peak_vram_mb = max(peak_vram_mb, current_vram_mb)
@@ -480,7 +502,11 @@ def test_m4_trt_4stream_rtsp_nvdec_nats_qdrant_e2e(tmp_path: Path) -> None:
                         # Clean up NATS JetStream stream
                         with suppress(asyncio.CancelledError, Exception):
                             nc = await asyncio.wait_for(
-                                nats.connect("nats://127.0.0.1:4222"),
+                                nats.connect(
+                                    "nats://127.0.0.1:4222",
+                                    allow_reconnect=False,
+                                    connect_timeout=2.0,
+                                ),
                                 timeout=2.0,
                             )
                             try:

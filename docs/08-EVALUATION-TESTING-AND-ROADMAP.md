@@ -8,7 +8,7 @@
 
 Để đảm bảo lõi thuật toán Tracking không sai lệch toán học âm thầm và hệ thống Edge-Cloud chạy ổn định khi mở rộng đa luồng, bộ test được chia thành **4 tầng bắt buộc**:
 
-### Tầng 1 — Unit Tests (`tests/unit/`, chạy offline không cần GPU/Docker, ~15–55s cho 222 tests)
+### Tầng 1 — Unit Tests (`tests/unit/`, chạy offline không cần GPU/Docker, ~15–60s cho 236 tests)
 - **SCT & Edge Ingest/Pipeline:** `test_cbiou.py`, `test_nsa_kalman.py`, `test_cmc_and_mod_gate.py`, `test_improved_tracker.py`, `test_bytetrack_adapter.py`, `test_cached_detector.py`, `test_ingest.py`, `test_edge_publisher.py`, `test_logging.py`, `test_schemas.py`.
 - **TensorRT, NVDEC & 4-Stream Edge Worker (`M4`):** `test_trt_runtime_and_export.py`, `test_trt_detector_and_reid.py`, `test_ffmpeg_nvdec_and_bench.py`, `test_edge_worker.py`.
 - **Eval & Datasets (`VisDrone` / `Synthehicle`):** `test_class_mapping.py`, `test_visdrone_eval_ignore.py`, `test_prepare_and_eval_runner.py`, `test_mtmc_metrics.py`, `test_synthehicle_prepare_and_ingest.py`, `test_mtmc_eval_runner.py`.
@@ -37,38 +37,44 @@
 Mọi thí nghiệm chạy qua config YAML (không hardcode tham số trong code Python):
 
 ```yaml
-# Ví dụ configs/mtmc/e5_rerank_hac_synthehicle.yaml (hoặc bộ Wildtrack mở rộng)
-experiment_id: "E5_wildtrack_fp16"
-seed: 42
+# Ví dụ cấu trúc config chuẩn (khớp configs/mtmc/e5_rerank_hac_synthehicle.yaml & configs/edge/sim_4cam_trt_fp16.yaml)
+experiment_id: E5_rerank_hac_synthehicle
 detector:
-  backend: "tensorrt"
-  model: "yolo11s"
-  precision: "fp16"
+  type: trt                    # hoặc ultralytics
+  model_path: models/yolo11s_fp16_b4.engine
   imgsz: 640
   conf_floor: 0.10
+  preprocess_mode: gpu
 tracker:
-  type: "improved"
+  type: improved
   conf_low: 0.15
   track_activation_threshold: 0.55
   high_conf_det_threshold: 0.55
-  frame_rate: 15.0
+  frame_rate: 10.0
   buffer_seconds: 2.0
   cbiou_beta1: 0.50
   cbiou_beta2: 0.85
   size_ratio_max: 2.5
   use_nsa_kalman: true
   use_cmc: false
-lazy_reid:
-  model: "osnet_x0_25"
+reid:
+  backend: trt                 # hoặc onnx / torch
+  model_path: models/resnet34_veri776_fp16.engine
+  embedding_dim: 512
+  input_size_hw: [256, 256]
+  max_batch_size: 32
+quality_gate:                  # trong edge config dùng key lazy_reid
+  enabled: true
   min_quality: 0.45
   max_keyframes_per_track: 8
-  refresh_seconds: 2.0
+  refresh_interval_ms: 2000
 mtmc:
-  mode: "offline_hac"          # hoặc "online_sliding_window"
-  use_spatio_temporal: true
-  use_reranking: true
-  rerank_k1: 10
-  rerank_lambda: 0.3
+  mode: offline_hac            # hoặc online_sliding_window
+  offline:
+    use_spatio_temporal: true
+    use_reranking: true
+    rerank_k1: 20
+    rerank_lambda: 0.30
 ```
 
 ---
@@ -80,7 +86,7 @@ mtmc:
 | **Tuần 1–2** | **M1: Env, Baseline `B0` & 2-Cam Walking Skeleton (Done)** | Dựng `uv` venv **`Python 3.12`** trên WSL2 (`torch cu128`, `RTX 5060 sm_120`); tải & chuẩn hóa `VisDrone-MOT` (`Synthehicle` lùi sang M3); tích hợp `TrackEval` (NumPy 2 shim); chạy `B0` **VÀ nối thông 2-cam Walking Skeleton** (`MediaMTX → Native WSL2 Worker → NATS → FastAPI`) | `eval/run_sct_eval.py` ra bảng `B0` lưu vào `STATUS.md`; 2 luồng RTSP đẩy metadata xuyên suốt qua `NATS` tới `FastAPI` |
 | **Tuần 3–4** | **M2: Improved SCT (`E1–E2`) (Done)** | Cài đặt `C-BIoU` (đã vá thứ tự cascade & size-ratio guard), scale-proportional `NSA Kalman`, `FPS-invariant`, `CMC` (VisDrone), `MOD Gate`; full Unit Tests Tầng 1 | `pytest tests/unit` & `test_walking_skeleton.py` pass 100%; `E2+CMC` giảm `-74.8% IDSW` (`238 → 60`) trên cùng detections `B0`; báo cáo Go/No-Go Diagnostic (`IDF1 29.18%` vs `B0 33.47%`) đã ghi trong `STATUS.md` & `LESSONS.md` |
 | **Tuần 5–7** | **M3: Lazy Re-ID & Central MTMC (`E3–E5`) (Done)** | Chuẩn hóa `Synthehicle`; cài đặt `LazyQualityGate`, `OnnxReIDEmbedder`/`TorchReIDEmbedder` (`ResNet34-VeRi776`, `512-dim f16`), `QualityWeightedPooler`, `SpatioTemporalGraph`, `QdrantVectorGallery` & `OnlineMTMCAssociator`, `k-Reciprocal + Constrained HAC` Offline, tích hợp `eval/mtmc_metrics.py` & `eval/run_mtmc_eval.py` | `pytest tests/unit` (173 passed) & `tests/integration` (3 passed) pass 100%; hoàn thành Ablation `M-Base → E5` (`-95.86%` Re-ID forward, `8.40 KB/s/cam`, `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` `gallery>=100`, `MTMC IDF1 35.45% → 39.18%`, `Town01-N +8.20%`) + Go/No-Go Diagnostic trong `STATUS.md` & `LESSONS.md` |
-| **Tuần 8–9** | **M4: Edge TRT & 4-Stream Batched Sim (Done)** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16`/`INT8`/`INT8-mixed` (`TRT 10.16.1.11`, `sm_120`); `TrtDetector` + `TrtReIDEmbedder` + `FFmpegNVDEC*Source` (`6`-slot pinned ring buffer + depth-2 burst queue); chạy **1 Native WSL2 4-Stream Batched GPU Worker** + Docker CPU infra (`MediaMTX`, `NATS`, `Qdrant`, `central-mtmc`) | `pytest tests/unit` (222 passed) & `tests/integration` (4/4 passed, 0 skipped) pass 100%; `M4_precision.json` (`TRT FP16` VisDrone `HOTA=29.37%`, Re-ID cos `min=0.999770`, `INT8`/`INT8-mixed` bị `CV_MODEL_004` từ chối & fallback `FP16`), `M4_pipeline.json` (`v1_target B=4`: `27.11 FPS/stream`, `max_streams=216`, `nvdec_fallback_cams=[]`), và Live 15-min Soak (`M4_soak_15m.json`, `git_sha="aeb9382"`): **`29.50 FPS/stream`**, Peak VRAM **`1,481.56 MiB`**, Wire **`8.30 KB/s/cam`**, Central **`P95=18.00 ms`**, `rss_stable=true`, `tracks_stable=true` |
+| **Tuần 8–9** | **M4: Edge TRT & 4-Stream Batched Sim (Done)** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16`/`INT8`/`INT8-mixed` (`TRT 10.16.1.11`, `sm_120`); `TrtDetector` + `TrtReIDEmbedder` + `FFmpegNVDEC*Source` (`8`-slot RTSP / `6`-slot Video pinned ring buffer + depth-2 burst queue); chạy **1 Native WSL2 4-Stream Batched GPU Worker** + Docker CPU infra (`MediaMTX`, `NATS`, `Qdrant`, `central-mtmc`) | `pytest tests/unit` (236 passed) & `tests/integration` (4/4 passed, 0 skipped) pass 100%; `M4_precision.json` (`TRT FP16` VisDrone `HOTA=29.37%`, Re-ID cos `min=0.999770`, `INT8`/`INT8-mixed` bị `CV_MODEL_004` từ chối & fallback `FP16`), `M4_pipeline.json` (`v1_target B=4`: `27.11 FPS/stream`, `max_streams=216`, `nvdec_fallback_cams=[]`), và Live 15-min Soak (`M4_soak_15m.json`, `git_sha="aeb9382"`): **`29.50 FPS/stream`**, Peak VRAM **`1,481.56 MiB`**, Wire **`8.30 KB/s/cam`**, Central **`P95=18.00 ms`**, `rss_stable=true`, `tracks_stable=true` |
 | **Tuần 10–11** | **M5: Smart City Rules & Demo UI** | Cài đặt 4 State Machine chống báo giả (Illegal Parking có ambient flow, Intrusion, Loitering, Dual-rate MOD Abandoned); hoàn thiện `FastAPI` REST/WS + 2D Map / `Rerun.io` `.rrd` replay | Giảm `>= 70%` false alarm so với baseline theo frame; full test suite pass; có video/screenshot demo 2D Map & báo cáo hoàn chỉnh trong `STATUS.md` |
 | **Post-M5** | **v2 Extensions *(Optional)*** | Rust `edge-rs` / `PyO3` SCT, `Axum`, `$0` Cloudflare (`Workers/D1/R2/Vectorize`), `go2rtc` MSE-WS, Tier-2 `gemini-decision-1` | Triển khai tách biệt sau khi `v1` đạt mọi KPI `M1–M5` |
 

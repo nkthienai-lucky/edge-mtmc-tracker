@@ -398,3 +398,131 @@ def test_edge_worker_run_uses_event_driven_rtsp_when_all_uses_monotonic_ts(
     syn_elapsed, syn_timeouts = _run_case([False, False], target_batches=3)
     assert syn_elapsed >= 0.17, f"Expected synthetic target_fps pacing (>=0.17s for 3 batches at 10fps), took {syn_elapsed:.3f}s"
     assert any(t >= 0.05 for t in syn_timeouts), f"Expected tick_interval wait_for timeouts, got {syn_timeouts}"
+
+
+def test_edge_worker_warns_on_mixed_monotonic_ts_and_coalesces_by_connected_subset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed uses_monotonic_ts logs CV_INGEST_001 warning without crashing, and coalescing checks connected_cams.issubset(pending)."""
+    import io
+
+    from common.errors import ErrorCode
+    from common.logging import get_logger
+
+    _patch_fake_nats(monkeypatch)
+    monkeypatch.setattr(edge_main, "read_process_vram_mb", lambda: 100.0)
+
+    class _MixedSource(_CountingSource):
+        def __init__(self, cam_id: str, *, monotonic: bool, connected: bool, delay_sec: float = 0.0) -> None:
+            super().__init__(cam_id)
+            self.uses_monotonic_ts = monotonic
+            self.is_connected = connected
+            self._delay_sec = delay_sec
+            self._open_t = 0.0
+
+        def open(self) -> None:
+            super().open()
+            self._open_t = time.monotonic()
+
+        def read(self) -> FramePacket | None:
+            if time.monotonic() - self._open_t < self._delay_sec:
+                return None
+            return super().read()
+
+    log_buf = io.StringIO()
+    logger = get_logger("test.edge.mixed", stream=log_buf)
+    stop_mixed = asyncio.Event()
+
+    class _StopAfterOneDetector(BaseDetector):
+        def __init__(self) -> None:
+            self.batches: list[list[str]] = []
+
+        def warmup(self) -> None:
+            return None
+
+        def predict_batch(self, frames: list[np.ndarray]) -> list[Any]:
+            self.batches.append([f"n={len(frames)}"])
+            stop_mixed.set()
+            return [empty_detection() for _ in frames]
+
+    # C01 is disconnected (is_connected=False) yet delivers a buffered frame immediately.
+    # C02 is connected (is_connected=True) and arrives 5ms later.
+    # len(pending) == 1 == active_cams would prematurely break without connected_cams.issubset(pending)!
+    mixed_sources = {
+        "C01": _MixedSource("C01", monotonic=True, connected=False, delay_sec=0.0),
+        "C02": _MixedSource("C02", monotonic=False, connected=True, delay_sec=0.005),
+    }
+    spy_det = _StopAfterOneDetector()
+    worker = EdgeWorker(
+        cameras=[
+            {"cam_id": "C01", "rtsp_url": "rtsp://unused/C01"},
+            {"cam_id": "C02", "rtsp_url": "rtsp://unused/C02"},
+        ],
+        detector=spy_det,
+        tracker_factory=lambda _fps: _DummyTracker(),
+        source_factory=lambda cid, _u, _t, _l: mixed_sources[cid],  # type: ignore[arg-type]
+        metrics_port=None,
+        logger=logger,
+        target_fps=30.0,
+        batch_coalesce_ms=30.0,
+    )
+    asyncio.run(worker.run(stop_event=stop_mixed))
+    assert ErrorCode.CV_INGEST_001.value in log_buf.getvalue()
+    assert spy_det.batches == [["n=2"]]
+
+
+def test_edge_worker_validates_batch_coalesce_ms_and_none_strings_in_from_config(
+    tmp_path: Any,
+) -> None:
+    """EdgeWorker rejects invalid batch_coalesce_ms in __init__/from_config and handles None optional strings."""
+    import yaml
+
+    cams = [{"cam_id": "C01", "rtsp_url": "rtsp://unused/C01"}]
+    for bad_ms, exc_cls in (
+        (True, TypeError),
+        (-1.0, ValueError),
+        (float("nan"), ValueError),
+        ("10", TypeError),
+    ):
+        with pytest.raises(exc_cls):
+            EdgeWorker(
+                cameras=cams,
+                detector=_DummyDetector(),
+                tracker_factory=lambda _fps: _DummyTracker(),
+                source_factory=lambda cid, _u, _t, _l: _CountingSource(cid),
+                metrics_port=None,
+                batch_coalesce_ms=bad_ms,  # type: ignore[arg-type]
+            )
+
+        cfg_path = tmp_path / f"bad_{type(bad_ms).__name__}.yaml"
+        cfg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "detector": {"type": "color_box"},
+                    "worker": {"metrics_port": None, "batch_coalesce_ms": bad_ms},
+                    "cameras": cams,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(exc_cls):
+            EdgeWorker.from_config(cfg_path)
+
+    none_cfg_path = tmp_path / "none_strings.yaml"
+    none_cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "edge_node_id": None,
+                "nats": {"url": None, "stream_name": None, "subject_prefix": None},
+                "detector": {"type": "color_box"},
+                "worker": {"metrics_port": None, "batch_coalesce_ms": None},
+                "cameras": cams,
+            }
+        ),
+        encoding="utf-8",
+    )
+    w_ok = EdgeWorker.from_config(none_cfg_path)
+    assert w_ok._edge_node_id == "edge-box-01"
+    assert w_ok._publisher._nats_url == "nats://localhost:4222"
+    assert w_ok._publisher._stream_name == "MTMC"
+    assert w_ok._publisher._subject_prefix == "mtmc"

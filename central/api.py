@@ -409,6 +409,7 @@ def create_app(
 
 def create_app_from_env() -> FastAPI:
     """Build a Central Server FastAPI instance configured from environment variables."""
+    enable_mtmc = _env_bool("ENABLE_MTMC", False)
     return create_app(
         nats_url=_env_str("NATS_URL", "nats://localhost:4222") or "nats://localhost:4222",
         stream_name=_env_str("STREAM_NAME", "MTMC") or "MTMC",
@@ -416,8 +417,8 @@ def create_app_from_env() -> FastAPI:
         track_ttl_ms=_env_int("TRACK_TTL_MS", 60_000),
         enable_nats=_env_bool("ENABLE_NATS", True),
         topology_path=_env_str("TOPOLOGY_PATH", None),
-        qdrant_url=_env_str("QDRANT_URL", None),
-        enable_mtmc=_env_bool("ENABLE_MTMC", False),
+        qdrant_url=_env_str("QDRANT_URL", None) if enable_mtmc else None,
+        enable_mtmc=enable_mtmc,
         st_d_max_nominal_m=_env_float("ST_D_MAX_NOMINAL_M", 4.5),
         st_d_max_occluded_m=_env_float("ST_D_MAX_OCCLUDED_M", 6.5),
         mtmc_tau_online=_env_float("MTMC_TAU_ONLINE", 0.55),

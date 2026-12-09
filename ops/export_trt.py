@@ -197,7 +197,7 @@ def select_head_fp16_layers(
     network: Any,
     pattern: str = DEFAULT_HEAD_FP16_PATTERN,
 ) -> list[Any]:
-    """Select compute layers in the YOLO11s detect head for FP16 precision constraints."""
+    """Select compute layers in the YOLO11s detect head for FP32 (default) or FP16 (--int8-allow-fp16) constraints during INT8."""
     trt = _import_tensorrt()
     regex = re.compile(pattern)
 
@@ -591,7 +591,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--head-fp16-pattern",
         type=str,
         default=DEFAULT_HEAD_FP16_PATTERN,
-        help="Regex matching detect head layers constrained to FP16.",
+        help="Regex matching detect head layers kept in FP32 (default during INT8) or FP16 (when --int8-allow-fp16 is set).",
     )
     parser.add_argument(
         "--min-batch",

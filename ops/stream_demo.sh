@@ -52,14 +52,37 @@ fi
 
 PIDS=()
 cleanup() {
+  trap - EXIT INT TERM
   if [[ "${#PIDS[@]}" -gt 0 ]]; then
-    for pid in "${PIDS[@]}"; do
+    for pid in "${PIDS[@]:-}"; do
+      [[ -n "${pid}" ]] || continue
       if kill -0 "${pid}" 2>/dev/null; then
-        kill "${pid}" 2>/dev/null || true
-        wait "${pid}" 2>/dev/null || true
+        kill -TERM "${pid}" 2>/dev/null || true
       fi
     done
+    local attempt=0
+    while [[ "${attempt}" -lt 20 ]]; do
+      local any_alive=0
+      for pid in "${PIDS[@]:-}"; do
+        [[ -n "${pid}" ]] || continue
+        if kill -0 "${pid}" 2>/dev/null; then
+          any_alive=1
+          break
+        fi
+      done
+      [[ "${any_alive}" -eq 0 ]] && break
+      sleep 0.1
+      attempt=$((attempt + 1))
+    done
+    for pid in "${PIDS[@]:-}"; do
+      [[ -n "${pid}" ]] || continue
+      if kill -0 "${pid}" 2>/dev/null; then
+        kill -KILL "${pid}" 2>/dev/null || true
+      fi
+      wait "${pid}" 2>/dev/null || true
+    done
   fi
+  PIDS=()
 }
 trap cleanup EXIT INT TERM
 
@@ -157,8 +180,9 @@ fi
 status=0
 if [[ "${#PIDS[@]}" -gt 0 ]]; then
   wait -n "${PIDS[@]}" || status=$?
+  echo "Error: looping RTSP stream child exited unexpectedly (status=${status})" >&2
   if [[ "${status}" -eq 0 ]]; then
-    wait "${PIDS[@]}" || status=$?
+    status=1
   fi
 fi
 cleanup

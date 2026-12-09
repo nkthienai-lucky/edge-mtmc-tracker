@@ -1803,7 +1803,7 @@ def test_bench_run_soak_async_wiring_and_teardown(tmp_path: Path, monkeypatch) -
     monkeypatch.setattr(uvicorn, "Config", lambda *a, **kw: ("CFG", a, kw))
     monkeypatch.setattr(edge_main, "EdgeWorker", _FakeEdgeWorker)
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
-    monkeypatch.setattr(nats, "connect", lambda _url: asyncio.sleep(0, result=_FakeNatsConn()))
+    monkeypatch.setattr(nats, "connect", lambda _url, **_kw: asyncio.sleep(0, result=_FakeNatsConn()))
     monkeypatch.setattr(qdrant_client, "QdrantClient", _FakeQdrantClient)
     monkeypatch.setattr(bench_edge, "_bind_ephemeral_socket", lambda: (fake_sock, 18000))
     monkeypatch.setattr(bench_edge, "_probe_rtsp_ready", lambda _url: True)
@@ -2363,6 +2363,219 @@ def test_bench_soak_scrape_uses_connection_close_and_retries_transient_error(
     for _url, hdrs in seen_client_headers:
         assert {k.lower(): v.lower() for k, v in hdrs.items()}.get("connection") == "close"
     assert hasattr(bench_edge, "_scrape_soak_sample")
+
+
+def test_redact_rtsp_malformed_port_and_rtsps() -> None:
+    """_redact_rtsp_url handles malformed ports without raising and _redact_text scrubs rtsps:// credentials."""
+    from edge.ingest import _redact_rtsp_url, _redact_text
+
+    malformed = "rtsp://user:secret@host:bad/stream"
+    redacted = _redact_rtsp_url(malformed)
+    assert "secret" not in redacted
+    assert "user" not in redacted
+    assert "host:bad/stream" in redacted
+
+    msg = "failed opening rtsps://admin:topsecret@cam.local:322/h264"
+    scrubbed = _redact_text(msg)
+    assert "topsecret" not in scrubbed
+    assert "admin" not in scrubbed
+    assert "rtsps://***@cam.local:322/h264" in scrubbed
+
+
+def test_read_exact_frame_into_validation_and_blocking_io_recovery(monkeypatch) -> None:
+    """_read_exact_frame_into validates geometry/flags, handles BlockingIOError(characters_written), and bounds stalls."""
+    import errno
+
+    from edge.ingest import _read_exact_frame, _read_exact_frame_into
+
+    monkeypatch.setattr(edge_ingest.time, "sleep", lambda _s: None)
+
+    valid_pipe = _FakePipe([b"\x01" * 12])
+    with pytest.raises(ValueError):
+        _read_exact_frame_into(valid_pipe, 0, 2)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        _read_exact_frame_into(valid_pipe, 2, 0)  # type: ignore[arg-type]
+
+    non_contig = np.zeros((2, 4, 3), dtype=np.uint8)[:, ::2, :]
+    assert not non_contig.flags.c_contiguous
+    with pytest.raises(ValueError, match="C-contiguous"):
+        _read_exact_frame_into(valid_pipe, 2, 2, out_buf=non_contig)  # type: ignore[arg-type]
+
+    read_only_buf = np.zeros((2, 2, 3), dtype=np.uint8)
+    read_only_buf.setflags(write=False)
+    with pytest.raises(ValueError, match="writeable"):
+        _read_exact_frame_into(valid_pipe, 2, 2, out_buf=read_only_buf)  # type: ignore[arg-type]
+
+    # Transient BlockingIOError with characters_written=4 followed by None then remaining 8 bytes
+    payload = bytes(range(12))
+
+    class _TransientReadIntoPipe:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def readinto(self, mv: memoryview) -> int | None:
+            self.step += 1
+            if self.step == 1:
+                mv[:4] = payload[:4]
+                raise BlockingIOError(errno.EAGAIN, "partial", 4)
+            if self.step == 2:
+                return None
+            if self.step == 3:
+                assert len(mv) == 8
+                mv[:8] = payload[4:]
+                return 8
+            return 0
+
+    arr, n_read = _read_exact_frame_into(_TransientReadIntoPipe(), 2, 2)  # type: ignore[arg-type]
+    assert n_read == 12
+    assert arr is not None
+    assert arr.tobytes() == payload
+
+    # Transient BlockingIOError / None in _read_exact_frame fallback
+    class _TransientReadPipe:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def read(self, _n: int = -1) -> bytes | None:
+            self.step += 1
+            if self.step == 1:
+                raise BlockingIOError(errno.EAGAIN, "try again")
+            if self.step == 2:
+                return None  # type: ignore[return-value]
+            if self.step == 3:
+                return payload
+            return b""
+
+    raw = _read_exact_frame(_TransientReadPipe(), 12)  # type: ignore[arg-type]
+    assert raw == payload
+
+    # Unbounded consecutive empty stalls must not hang forever
+    class _InfiniteEmptyReadIntoPipe:
+        def readinto(self, _mv: memoryview) -> int | None:
+            raise BlockingIOError(errno.EAGAIN, "stalled")
+
+    with pytest.raises((TimeoutError, OSError)):
+        _read_exact_frame_into(_InfiniteEmptyReadIntoPipe(), 2, 2)  # type: ignore[arg-type]
+
+
+def test_ffmpeg_nvdec_rtsp_source_defaults_ring_buffer_8_slots(monkeypatch) -> None:
+    """FFmpegNVDECRTSPSource allocates _FrameRingBuffer with slots=8."""
+    seen_slots: list[int] = []
+    orig_ring = edge_ingest._FrameRingBuffer
+
+    def _spy_ring(*args, **kwargs):
+        slots = kwargs.get("slots", args[0] if args else None)
+        seen_slots.append(int(slots))
+        return orig_ring(*args, **kwargs)
+
+    monkeypatch.setattr(edge_ingest, "_FrameRingBuffer", _spy_ring)
+    src = FFmpegNVDECRTSPSource("C01", "rtsp://127.0.0.1:8554/C01", fallback_to_opencv=False)
+    proc = _FakePopen(["ffmpeg"], stdout_chunks=[_make_bgr_bytes(8, 6, 7)])
+    src._consume_ffmpeg_stdout(proc, width=8, height=6, fps=30.0)  # type: ignore[arg-type]
+    assert seen_slots == [8]
+
+
+def test_bench_soak_fails_fast_when_stream_proc_dies_mid_soak(tmp_path: Path, monkeypatch) -> None:
+    """_run_soak_async detects premature stream_proc.poll() is not None mid-soak and fails fast."""
+    import asyncio
+
+    import httpx
+
+    from eval import bench_edge
+
+    cfg_dir = tmp_path / "edge_cfg"
+    cfg_dir.mkdir()
+    edge_cfg = cfg_dir / "edge.yaml"
+    edge_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "nats": {"url": "nats://127.0.0.1:4222"},
+                "cameras": [{"cam_id": "C01", "rtsp_url": "rtsp://127.0.0.1:8554/C01"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeAsyncClient:
+        def __init__(self, *, base_url: str, **_kwargs) -> None:
+            self.base_url = str(base_url)
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def get(self, path: str) -> httpx.Response:
+            req = httpx.Request("GET", f"{self.base_url}{path}")
+            if "19101" in self.base_url and path == "/metrics":
+                return httpx.Response(200, text='edge_fps{cam_id="C01"} 30.0\npayload_bytes_total 10\n', request=req)
+            if path == "/health":
+                return httpx.Response(200, json={"status": "ok", "gallery_size": 1, "active_global_tracks": 1}, request=req)
+            if path == "/metrics":
+                return httpx.Response(200, text="central_rss_mb 100.0\nactive_global_tracks 1\n", request=req)
+            raise AssertionError(path)
+
+    class _FakeEdgeWorker:
+        def __init__(self) -> None:
+            self.metrics_port = 19101
+
+        @classmethod
+        def from_config(cls, _path: Path, **_kwargs) -> _FakeEdgeWorker:
+            return cls()
+
+        async def run(self, stop_event: asyncio.Event) -> None:
+            await stop_event.wait()
+
+        async def stop(self) -> None:
+            return None
+
+    class _DyingStreamProc:
+        def __init__(self) -> None:
+            self.pid = 999999
+            self.returncode = 1
+            self._polls = 0
+
+        def poll(self) -> int | None:
+            self._polls += 1
+            # Alive during _wait_for_rtsp_streams, dies on 1st mid-soak check
+            return None if self._polls <= 1 else 1
+
+    import edge.main as edge_main
+
+    probe_calls = 0
+
+    def _fake_probe(_url: str) -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        # False initially so _spawn_stream_demo runs, True on _wait_for_rtsp_streams check
+        return probe_calls > 1
+
+    monkeypatch.setattr(edge_main, "EdgeWorker", _FakeEdgeWorker)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(bench_edge, "_probe_rtsp_ready", _fake_probe)
+    monkeypatch.setattr(bench_edge, "_spawn_stream_demo", lambda *_a, **_kw: _DyingStreamProc())
+    monkeypatch.setattr(bench_edge, "_stop_process_group", lambda _p: None)
+    monkeypatch.setattr(bench_edge, "_safe_read_gpu_vram_mb", lambda: 1500.0)
+
+    with pytest.raises(RuntimeError, match="stream_demo.sh"):
+        asyncio.run(
+            bench_edge._run_soak_async(
+                edge_config=edge_cfg,
+                duration_sec=5.0,
+                sample_interval_sec=0.05,
+                warmup_sec=0.0,
+                central_url="http://127.0.0.1:8000",
+                edge_metrics_url=None,
+                nats_url_override=None,
+                qdrant_url_override=None,
+                rtsp_base_override=None,
+                spawn_streams=True,
+                results_dir=tmp_path / "res",
+                out_path=tmp_path / "out.json",
+                logger=bench_edge.get_logger("eval.bench_edge", stream=io.StringIO()),
+            )
+        )
 
 
 

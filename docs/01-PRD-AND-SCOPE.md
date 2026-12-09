@@ -18,7 +18,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 4. **Tỷ lệ báo động giả cao (High False Alarm Rate) & thiếu liên kết đa camera:**  
    Phát hiện dựa trên từng frame rời rạc dễ báo giả do bóng cây, mưa, lóa đèn pha hoặc rung camera. Khi thiếu **Global ID xuyên camera**, hệ thống không thể truy vết hành trình đối tượng đi qua nhiều góc máy hay chống cảnh báo trùng lặp.
 
-**`edge-mtmc-tracker`** giải quyết trọn vẹn cả 4 nút thắt bằng kiến trúc **Edge-Cloud Hybrid** tách biệt rõ: **Edge Node** làm Detection + Improved SCT + **Lazy Quality-Aware Re-ID**, chỉ gửi metadata siêu nhẹ (`~2–5 KB/s/cam`); **Central Server** giải bài toán **Spatio-Temporal Cross-Camera MTMC** và **Track-based Anti-False-Alarm Rules**.
+**`edge-mtmc-tracker`** giải quyết trọn vẹn cả 4 nút thắt bằng kiến trúc **Edge-Cloud Hybrid** tách biệt rõ: **Edge Node** làm Detection + Improved SCT + **Lazy Quality-Aware Re-ID**, chỉ gửi metadata siêu nhẹ (`~8.3 KB/s/cam`, `<= 10 KB/s/cam`); **Central Server** giải bài toán **Spatio-Temporal Cross-Camera MTMC** và **Track-based Anti-False-Alarm Rules**.
 
 ---
 

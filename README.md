@@ -20,6 +20,8 @@ docker compose -p ops -f ops/docker-compose.yml --profile central up -d
 
 # 3. Export TensorRT 10.16 engines trên máy đích (RTX 5060 sm_120)
 .venv/bin/python -m ops.export_trt --task detect --weights models/yolo11s.pt --onnx-out models/yolo11s_b4.onnx --engine-out models/yolo11s_fp16_b4.engine --precision fp16 --imgsz 640 --max-batch 4
+.venv/bin/python -m ops.export_trt --task detect --onnx models/yolo11s_b4.onnx --engine-out models/yolo11s_int8_b4.engine --precision int8 --imgsz 640 --max-batch 4 --calib-dir data/prepared/visdrone_mot
+.venv/bin/python -m ops.export_trt --task detect --onnx models/yolo11s_b4.onnx --engine-out models/yolo11s_int8_mixed_b4.engine --precision int8 --imgsz 640 --max-batch 4 --calib-dir data/prepared/visdrone_mot --mixed-precision-head-fp32
 .venv/bin/python -m ops.export_trt --task reid --onnx models/resnet34_veri776.onnx --engine-out models/resnet34_veri776_fp16.engine --precision fp16 --min-batch 1 --opt-batch 8 --max-batch 32
 
 # 4. Chạy 4 luồng RTSP demo (cần 4 input video/dir, mặc định dùng Synthehicle Town01-O-day) -> EdgeWorker TRT FP16
@@ -48,7 +50,7 @@ docker compose -p ops -f ops/docker-compose.yml --profile central up -d
 ## Điểm nhấn kỹ thuật cốt lõi (Kiến trúc chốt v1 vs Mở rộng v2)
 
 ### Ngăn xếp v1 (`M1–M5` — Đóng băng để triển khai ngay)
-1. **Edge-Cloud Hybrid Bandwidth-First:** Media Plane dùng **`MediaMTX`** (Docker CPU); Edge chạy **1 Native WSL2 Multi-Stream Batched GPU Worker** (`Python 3.12` via `uv`, `FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16` via Python `trt.Builder`) và chỉ gửi metadata + vector Re-ID `512-dim float16` (`~3.2–5.5 KB/s/camera`) qua **`NATS JetStream`** (Apache-2.0; `Valkey` BSD-3 làm lựa chọn thay thế) thay vì stream RTSP thô (`4–8 Mbps`), **tiết kiệm ~99% băng thông mạng**.
+1. **Edge-Cloud Hybrid Bandwidth-First:** Media Plane dùng **`MediaMTX`** (Docker CPU); Edge chạy **1 Native WSL2 Multi-Stream Batched GPU Worker** (`Python 3.12` via `uv`, `FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16` via Python `trt.Builder`) và chỉ gửi metadata + vector Re-ID `512-dim float16` (`~8.3 KB/s/cam` đo thực tế trên 4-stream M4 soak) qua **`NATS JetStream`** (Apache-2.0; `Valkey` BSD-3 làm lựa chọn thay thế) thay vì stream RTSP thô (`4–8 Mbps`), **tiết kiệm ~98–99% băng thông mạng**.
 2. **Cải tiến lõi Single-Camera Tracking (SCT):** Thay thế matching IoU mặc định và Kalman tuyến tính bằng **Cascaded Buffered IoU (`C-BIoU`)** + **Noise-Scale Adaptive Kalman Filter (`NSA Kalman`)** + ngưỡng **Scale/FPS-Invariant** (tương thích `supervision`/`trackers`, sạch bản quyền Apache-2.0/MIT; `BaseDetector` tách `YOLO11` AGPL-3.0 khỏi `RT-DETR`/`DEIMv2-Nano` Apache-2.0).
 3. **Lazy Quality-Aware Keyframe Re-ID:** Thay vì chạy mạng Re-ID ở mọi frame cho mọi box, Edge Node chỉ trích xuất đặc trưng trên các khung hình đạt chuẩn chất lượng qua **standalone TRT FP16 `.engine`** (`OSNet-AIN` / `ResNet18-IBN`, `512-dim`, dynamic batch `1..32`) — giảm 80–90% chi phí Re-ID mà vẫn tăng `IDF1`.
 4. **Cross-Camera Spatio-Temporal Association:** Kết hợp **Quality-Weighted Tracklet Pooling**, **Camera Topology Transition Window** ($[t_{\min}, t_{\max}]$), **`Qdrant`** (Filter-aware HNSW trên Docker CPU; `USearch` embedded làm phương án nhẹ; `FAISS` chỉ dùng offline eval) và **$k$-Reciprocal Re-ranking / Constrained HAC** để gán **Global ID** xuyên camera.
@@ -87,7 +89,7 @@ flowchart LR
         RULES --> API
     end
 
-    LAZY -->|"~3.2-5.5 KB/s metadata"| BUS_NODE
+    LAZY -->|"~8.3 KB/s/cam metadata"| BUS_NODE
     BUS_NODE --> ST
 ```
 

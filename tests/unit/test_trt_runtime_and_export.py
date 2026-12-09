@@ -761,3 +761,178 @@ def test_build_trt_engine_precision_flags_head_constraints_and_calib_cache_skip(
     with pytest.raises(OSError, match="disk error"):
         export_trt._atomic_write_bytes(target, b"data")
     assert list(tmp_path.glob("fail.bin.*.tmp")) == []
+
+
+def test_trt_engine_meta_from_dict_strict_validation() -> None:
+    """TrtEngineMeta.from_dict rejects malformed field types/values with AppError(CV_MODEL_001)."""
+    from common.trt_runtime import TrtEngineMeta
+
+    base: dict[str, object] = {
+        "schema_version": "1.0",
+        "model_role": "detect",
+        "precision": "fp16",
+        "trt_version": "10.16.1.11",
+        "sm_capability": "12.0",
+        "onnx_sha256": "0" * 64,
+        "engine_sha256": "1" * 64,
+        "input_name": "images",
+        "output_names": ["output0"],
+        "input_shapes": {
+            "min": [1, 3, 640, 640],
+            "opt": [4, 3, 640, 640],
+            "max": [4, 3, 640, 640],
+        },
+        "preprocess": {"imgsz": 640, "to_rgb": True},
+    }
+
+    bad_payloads = [
+        {**base, "output_names": "output0"},
+        {**base, "output_names": b"x"},
+        {**base, "output_names": []},
+        {**base, "output_names": ["   "]},
+        {**base, "input_name": ""},
+        {**base, "input_name": "   "},
+        {**base, "input_name": 123},
+        {**base, "input_shapes": {"min": ["1", 3, 640, 640], "opt": [4, 3, 640, 640], "max": [4, 3, 640, 640]}},
+        {**base, "input_shapes": {"min": [True, 3, 640, 640], "opt": [4, 3, 640, 640], "max": [4, 3, 640, 640]}},
+        {**base, "input_shapes": {"min": [0, 3, 640, 640], "opt": [4, 3, 640, 640], "max": [4, 3, 640, 640]}},
+        {**base, "input_shapes": {"min": [1, 3, -1, 640], "opt": [4, 3, 640, 640], "max": [4, 3, 640, 640]}},
+        {**base, "preprocess": "not-a-mapping"},
+        {**base, "preprocess": ["imgsz"]},
+    ]
+    for bad in bad_payloads:
+        with pytest.raises(AppError) as exc_info:
+            TrtEngineMeta.from_dict(bad)
+        assert exc_info.value.code is ErrorCode.CV_MODEL_001
+
+
+def test_trt_runner_wraps_get_device_capability_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TrtEngineRunner.__init__ wraps get_device_capability errors (e.g. cuda:99) in AppError(CV_MODEL_001)."""
+    import torch
+
+    from common.trt_runtime import TrtEngineRunner
+
+    engine_path, _ = _write_engine_and_meta(tmp_path)
+    fake_trt = SimpleNamespace(
+        __version__="10.16.1.11",
+        DataType=_FakeDataType,
+        Logger=SimpleNamespace(WARNING="WARNING"),
+    )
+    monkeypatch.setattr("common.trt_runtime._import_tensorrt", lambda: fake_trt)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
+    def _bad_cap(device_index: int) -> tuple[int, int]:
+        raise RuntimeError(f"invalid device ordinal {device_index}")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _bad_cap)
+    with pytest.raises(AppError) as exc_info:
+        TrtEngineRunner(engine_path, device="cuda:99")
+    assert exc_info.value.code is ErrorCode.CV_MODEL_001
+
+
+def test_export_trt_main_plumbing_and_missing_calib_dir_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ops.export_trt.main() plumbs --int8-allow-fp16/--mixed-precision-head-fp32 and build_trt_engine requires calib_dir."""
+    from ops import export_trt
+
+    onnx_file = tmp_path / "yolo11s.onnx"
+    onnx_file.write_bytes(b"fake-onnx")
+
+    fake_torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            is_available=lambda: True,
+            get_device_capability=lambda idx=0: (12, 0),
+        )
+    )
+
+    class _MinParser:
+        num_errors = 0
+
+        def __init__(self, *_a: object) -> None:
+            return None
+
+        def parse_from_file(self, _path: str) -> bool:
+            return True
+
+    class _MinNet:
+        num_inputs = 1
+        num_outputs = 1
+
+        def get_input(self, _idx: int) -> SimpleNamespace:
+            return SimpleNamespace(name="images")
+
+        def get_output(self, _idx: int) -> SimpleNamespace:
+            return SimpleNamespace(name="output0")
+
+    class _MinConfig:
+        def set_memory_pool_limit(self, *_a: object) -> None:
+            return None
+
+        def add_optimization_profile(self, *_a: object) -> None:
+            return None
+
+    class _MinBuilder:
+        def __init__(self, *_a: object) -> None:
+            return None
+
+        def create_network(self, _flags: int) -> _MinNet:
+            return _MinNet()
+
+        def create_builder_config(self) -> _MinConfig:
+            return _MinConfig()
+
+        def create_optimization_profile(self) -> SimpleNamespace:
+            return SimpleNamespace(set_shape=lambda *_a: None)
+
+    monkeypatch.setattr(
+        export_trt,
+        "_import_tensorrt",
+        lambda: SimpleNamespace(
+            __version__="10.16.1.11",
+            Builder=_MinBuilder,
+            OnnxParser=_MinParser,
+            MemoryPoolType=SimpleNamespace(WORKSPACE="WORKSPACE"),
+        ),
+    )
+    monkeypatch.setattr(export_trt, "_import_torch", lambda: fake_torch)
+    monkeypatch.setattr(export_trt, "_get_trt_logger", lambda: object())
+
+    with pytest.raises(ValueError, match="calib-dir"):
+        export_trt.build_trt_engine(
+            onnx_path=onnx_file,
+            engine_out=tmp_path / "out.engine",
+            model_role="detect",
+            precision="int8",
+            calib_dir=None,
+            calib_cache=tmp_path / "missing.calib",
+        )
+
+    captured: list[dict[str, object]] = []
+
+    def _spy_build(**kwargs: object) -> tuple[Path, Path]:
+        captured.append(dict(kwargs))
+        return tmp_path / "e.engine", tmp_path / "e.engine.meta.json"
+
+    monkeypatch.setattr(export_trt, "build_trt_engine", _spy_build)
+    rc = export_trt.main(
+        [
+            "--task",
+            "detect",
+            "--onnx",
+            str(onnx_file),
+            "--engine-out",
+            str(tmp_path / "out.engine"),
+            "--precision",
+            "int8",
+            "--int8-allow-fp16",
+            "--mixed-precision-head-fp32",
+        ]
+    )
+    assert rc == 0
+    assert captured[0]["int8_allow_fp16"] is True
+    assert captured[0]["mixed_precision_head_fp16"] is True

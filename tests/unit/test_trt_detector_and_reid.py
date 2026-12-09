@@ -1039,3 +1039,211 @@ def test_trt_detector_postprocess_vectorized_batched_nms_parity() -> None:
             assert np.allclose(v_det.xyxy, r_det.xyxy, atol=1e-4)
 
 
+def test_trt_detector_gpu_u8_buf_grows_on_batch_increase_same_hw() -> None:
+    """_preprocess_chunk grows _gpu_u8_buf cleanly when batch size increases 2 -> 4 on same (H, W)."""
+    import torch
+
+    from edge.detectors import TrtDetector
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    meta = _make_meta(max_batch=4)
+    runner = _FakeTrtRunner(meta, lambda _x: {}, device=device)
+    det = TrtDetector(imgsz=640, device=device, preprocess_mode="gpu", runner=runner)
+
+    rng = np.random.default_rng(77)
+    frames_4 = [rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8) for _ in range(4)]
+
+    t2, g2 = det._preprocess_chunk(frames_4[:2], torch)
+    assert det._gpu_u8_buf is not None
+    assert tuple(det._gpu_u8_buf.shape) == (2, 480, 640, 3)
+    assert tuple(t2.shape) == (2, 3, 640, 640)
+    assert len(g2) == 2
+
+    t4, g4 = det._preprocess_chunk(frames_4, torch)
+    assert tuple(det._gpu_u8_buf.shape) == (4, 480, 640, 3)
+    assert tuple(t4.shape) == (4, 3, 640, 640)
+    assert len(g4) == 4
+    assert np.allclose(t4[:2].detach().cpu().numpy(), t2.detach().cpu().numpy(), atol=1e-5)
+
+    for idx in (2, 3):
+        t_single, _ = det._preprocess_chunk([frames_4[idx]], torch)
+        assert np.allclose(t4[idx].detach().cpu().numpy(), t_single[0].detach().cpu().numpy(), atol=5e-3)
+
+
+def test_trt_detector_postprocess_huge_coords_and_dense_batch_no_starvation() -> None:
+    """Vectorized _postprocess_chunk resists huge finite coords and >_MAX_NMS_BOXES without starving sibling images."""
+    import torch
+    import torchvision.ops as tv_ops
+
+    from edge.detectors import TrtDetector
+    from edge.detectors.trt_detector import _MAX_NMS_BOXES
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    meta = _make_meta(max_batch=2)
+    runner = _FakeTrtRunner(meta, lambda _x: {}, device=device)
+    geom_list = [(480, 640, 80, 0, 1.0, 1.0), (480, 640, 80, 0, 1.0, 1.0)]
+
+    class _NoBatchTvOps:
+        @staticmethod
+        def nms(boxes: Any, scores: Any, iou: float) -> Any:
+            return tv_ops.nms(boxes, scores, iou)
+
+    # 1. Huge diverging finite coords (>= 10000) in two different batch elements must NOT collide in batched_nms
+    raw_huge = torch.zeros((2, 84, 2), dtype=torch.float32, device=device)
+    raw_huge[0, 0:4, 0] = torch.tensor([1e12, 1e12, 40.0, 40.0], dtype=torch.float32, device=device)
+    raw_huge[0, 4 + 2, 0] = 0.95
+    raw_huge[1, 0:4, 0] = torch.tensor([1e12, 1e12, 40.0, 40.0], dtype=torch.float32, device=device)
+    raw_huge[1, 4 + 2, 0] = 0.85
+
+    for agnostic in (True, False):
+        det = TrtDetector(
+            imgsz=640,
+            conf_floor=0.10,
+            iou=0.70,
+            max_det=10,
+            agnostic_nms=agnostic,
+            device=device,
+            preprocess_mode="gpu",
+            runner=runner,
+        )
+        vec_huge = det._postprocess_chunk(raw_huge, geom_list, torch, tv_ops)
+        assert len(vec_huge[0].xyxy) == 1
+        assert len(vec_huge[1].xyxy) == 1
+        ref_huge = [
+            det._postprocess_chunk(
+                raw_huge[idx : idx + 1], [geom], torch, _NoBatchTvOps() if agnostic else tv_ops
+            )[0]
+            for idx, geom in enumerate(geom_list)
+        ]
+        for v_det, r_det in zip(vec_huge, ref_huge, strict=True):
+            assert np.array_equal(v_det.cls_id, r_det.cls_id)
+            assert np.allclose(v_det.conf, r_det.conf, atol=1e-6)
+            assert np.allclose(v_det.xyxy, r_det.xyxy, atol=1e-4)
+
+    # 2. >_MAX_NMS_BOXES high-scoring boxes in image 0 must NOT starve image 1
+    num_anchors = _MAX_NMS_BOXES * 2 + 10
+    raw_dense = torch.zeros((2, 84, num_anchors), dtype=torch.float32, device=device)
+    raw_dense[0, 0, :] = 320.0
+    raw_dense[0, 1, :] = 320.0
+    raw_dense[0, 2, :] = 20.0
+    raw_dense[0, 3, :] = 20.0
+    raw_dense[0, 4 + 2, :] = 0.90
+
+    raw_dense[1, 0:4, 0] = torch.tensor([200.0, 200.0, 40.0, 40.0], dtype=torch.float32, device=device)
+    raw_dense[1, 4 + 2, 0] = 0.50
+
+    det_dense = TrtDetector(
+        imgsz=640,
+        conf_floor=0.10,
+        iou=0.70,
+        max_det=10,
+        agnostic_nms=True,
+        device=device,
+        preprocess_mode="gpu",
+        runner=runner,
+    )
+    vec_dense = det_dense._postprocess_chunk(raw_dense, geom_list, torch, tv_ops)
+    ref_dense = [
+        det_dense._postprocess_chunk(raw_dense[idx : idx + 1], [geom], torch, _NoBatchTvOps())[0]
+        for idx, geom in enumerate(geom_list)
+    ]
+    assert len(vec_dense[1].xyxy) == 1
+    for v_det, r_det in zip(vec_dense, ref_dense, strict=True):
+        assert np.array_equal(v_det.cls_id, r_det.cls_id)
+        assert np.allclose(v_det.conf, r_det.conf, atol=1e-6)
+        assert np.allclose(v_det.xyxy, r_det.xyxy, atol=1e-4)
+
+
+def test_config_and_batch_validation_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Validate max_batch_size>=1, extract_detector_common_kwargs, detector: null, and create_reid_embedder nulls."""
+    from edge.detectors import TrtDetector
+    from edge.detectors.base import extract_detector_common_kwargs
+    from eval.detector_resolver import resolve_eval_detector
+    from tracking.reid import TrtReIDEmbedder, create_reid_embedder
+
+    # 1. TrtDetector & TrtReIDEmbedder reject max_batch_size=0 (runner & arg)
+    zero_meta = _make_meta(max_batch=0)
+    zero_runner = _FakeTrtRunner(zero_meta, lambda _x: {}, device="cpu")
+    with pytest.raises(ValueError, match="max_batch_size"):
+        TrtDetector(imgsz=640, device="cpu", preprocess_mode="cpu", runner=zero_runner)
+
+    ok_reid_meta = _make_meta(model_role="reid", max_batch=4, spatial_hw=(256, 256))
+    ok_reid_runner = _FakeTrtRunner(ok_reid_meta, lambda _x: {}, device="cpu")
+    with pytest.raises(ValueError, match="max_batch_size"):
+        TrtReIDEmbedder(engine_path="x.engine", max_batch_size=0, device="cpu", runner=ok_reid_runner)
+
+    zero_reid_runner = _FakeTrtRunner(
+        _make_meta(model_role="reid", max_batch=0, spatial_hw=(256, 256)),
+        lambda _x: {},
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="max_batch_size"):
+        TrtReIDEmbedder(engine_path="x.engine", max_batch_size=4, device="cpu", runner=zero_reid_runner)
+
+    # 2. extract_detector_common_kwargs rejects bool/str for numeric/bool fields while allowing int->float
+    with pytest.raises((TypeError, ValueError)):
+        extract_detector_common_kwargs({"conf_floor": True})
+    with pytest.raises((TypeError, ValueError)):
+        extract_detector_common_kwargs({"conf_floor": "0.2"})
+    with pytest.raises((TypeError, ValueError)):
+        extract_detector_common_kwargs({"iou": False})
+    with pytest.raises((TypeError, ValueError)):
+        extract_detector_common_kwargs({"imgsz": True})
+    with pytest.raises((TypeError, ValueError)):
+        extract_detector_common_kwargs({"max_det": "500"})
+    with pytest.raises((TypeError, ValueError)):
+        extract_detector_common_kwargs({"agnostic_nms": "false"})
+
+    valid_common = extract_detector_common_kwargs({"conf_floor": 0, "iou": 1, "imgsz": 640, "max_det": 100})
+    assert valid_common["conf_floor"] == 0.0
+    assert valid_common["iou"] == 1.0
+
+    # 3. resolve_eval_detector handles detector: null
+    calls: list[dict[str, Any]] = []
+
+    class _FakeDet:
+        def cache_metadata(self) -> dict[str, Any]:
+            return {"backend": "fake"}
+
+        def cache_key(self) -> str:
+            return "0123456789abcdef"
+
+    def _fake_ultra(**kwargs: Any) -> _FakeDet:
+        calls.append(kwargs)
+        return _FakeDet()
+
+    det_null, meta_null, _ = resolve_eval_detector({"detector": None}, None, ultralytics_cls=_fake_ultra)
+    assert isinstance(det_null, _FakeDet)
+    assert meta_null["backend"] == "fake"
+    assert calls[0]["model_path"] == "models/yolo11s.pt"
+
+    # 4. create_reid_embedder handles mean: null, std: null, preprocess_mode: null and rejects input_size_hw: "256"
+    captured: dict[str, Any] = {}
+
+    class _SpyTrtReID(TrtReIDEmbedder):
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("tracking.reid.embedder.TrtReIDEmbedder", _SpyTrtReID)
+        create_reid_embedder(
+            {
+                "backend": "trt",
+                "engine_path": "x.engine",
+                "mean": None,
+                "std": None,
+                "preprocess_mode": None,
+            }
+        )
+    assert captured["mean"] == (0.485, 0.456, 0.406)
+    assert captured["std"] == (0.229, 0.224, 0.225)
+    assert captured["preprocess_mode"] == "cpu"
+
+    with pytest.raises((TypeError, ValueError)):
+        create_reid_embedder({"backend": "trt", "engine_path": "x.engine", "input_size_hw": "256"})
+    with pytest.raises((TypeError, ValueError)):
+        create_reid_embedder({"backend": "trt", "engine_path": "x.engine", "mean": "0.5"})
+    with pytest.raises((TypeError, ValueError)):
+        create_reid_embedder({"backend": "trt", "engine_path": "x.engine", "std": "0.2"})
+
+

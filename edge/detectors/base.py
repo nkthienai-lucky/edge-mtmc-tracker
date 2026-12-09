@@ -11,27 +11,48 @@ import numpy as np
 from tracking.types import Detection
 
 
+def _parse_int_field(raw: Any, default: int, name: str) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+        raise TypeError(f"{name} must be a non-bool int, got {type(raw).__name__} ({raw!r})")
+    return int(raw)
+
+
+def _parse_float_field(raw: Any, default: float, name: str) -> float:
+    if raw is None:
+        return default
+    if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, float, np.number)):
+        raise TypeError(f"{name} must be a numeric float, got {type(raw).__name__} ({raw!r})")
+    return float(raw)
+
+
+def _parse_bool_field(raw: Any, default: bool, name: str) -> bool:
+    if raw is None:
+        return default
+    if not isinstance(raw, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a bool, got {type(raw).__name__} ({raw!r})")
+    return bool(raw)
+
+
 def extract_detector_common_kwargs(det_cfg: Mapping[str, Any]) -> dict[str, Any]:
     """Extract common detector kwargs from config, treating None as unset while preserving 0.0 and ''."""
     raw_conf = det_cfg.get("conf_floor")
     if raw_conf is None:
         raw_conf = det_cfg.get("conf_thres")
-    conf_floor = float(0.10 if raw_conf is None else raw_conf)
+    conf_floor = _parse_float_field(raw_conf, 0.10, "conf_floor")
 
     raw_device = det_cfg.get("device")
-    device = str("cuda:0" if raw_device is None else raw_device)
-
-    raw_imgsz = det_cfg.get("imgsz")
-    raw_iou = det_cfg.get("iou")
-    raw_max_det = det_cfg.get("max_det")
-    raw_agnostic_nms = det_cfg.get("agnostic_nms")
+    if raw_device is not None and not isinstance(raw_device, str):
+        raise TypeError(f"device must be a str or None, got {type(raw_device).__name__}")
+    device = "cuda:0" if raw_device is None else raw_device
 
     return {
-        "imgsz": int(640 if raw_imgsz is None else raw_imgsz),
+        "imgsz": _parse_int_field(det_cfg.get("imgsz"), 640, "imgsz"),
         "conf_floor": conf_floor,
-        "iou": float(0.70 if raw_iou is None else raw_iou),
-        "max_det": int(500 if raw_max_det is None else raw_max_det),
-        "agnostic_nms": bool(True if raw_agnostic_nms is None else raw_agnostic_nms),
+        "iou": _parse_float_field(det_cfg.get("iou"), 0.70, "iou"),
+        "max_det": _parse_int_field(det_cfg.get("max_det"), 500, "max_det"),
+        "agnostic_nms": _parse_bool_field(det_cfg.get("agnostic_nms"), True, "agnostic_nms"),
         "device": device,
     }
 

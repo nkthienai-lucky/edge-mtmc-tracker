@@ -51,18 +51,19 @@ _NVDEC_ERROR_TOKENS = (
 
 
 def _redact_rtsp_url(url: str) -> str:
-    """Redact embedded username/password from an RTSP URL before logging."""
+    """Redact embedded username/password from an RTSP/RTSPS URL before logging."""
     try:
         parts = urlsplit(url)
+        if parts.username is None and parts.password is None:
+            return url
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parts.port
+        netloc = f"***@{host}" if port is None else f"***@{host}:{port}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
     except ValueError:
-        return url
-    if parts.username is None and parts.password is None:
-        return url
-    host = parts.hostname or ""
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    netloc = f"***@{host}" if parts.port is None else f"***@{host}:{parts.port}"
-    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        return re.sub(r"(rtsps?://)([^\s/'\"]+@)", r"\1***@", url, flags=re.IGNORECASE)
 
 
 def _redact_text(
@@ -70,12 +71,12 @@ def _redact_text(
     raw_url: str | None = None,
     safe_url: str | None = None,
 ) -> str:
-    """Scrub raw RTSP URLs and embedded credentials from exception/stderr text."""
+    """Scrub raw RTSP/RTSPS URLs and embedded credentials from exception/stderr text."""
     out = text
     if raw_url and safe_url and raw_url != safe_url:
         out = out.replace(raw_url, safe_url)
-    if "rtsp://" in out.lower():
-        out = re.sub(r"(rtsp://)([^\s/'\"]+@)", r"\1***@", out, flags=re.IGNORECASE)
+    if re.search(r"rtsps?://", out, re.IGNORECASE):
+        out = re.sub(r"(rtsps?://)([^\s/'\"]+@)", r"\1***@", out, flags=re.IGNORECASE)
     return out
 
 
@@ -293,14 +294,36 @@ def _terminate_process(
                 proc.stderr.close()
 
 
+_MAX_CONSECUTIVE_BLOCKING_STALLS = 1000
+
+
 def _read_exact_frame(stdout: IO[bytes], frame_bytes: int) -> bytes:
     """Read up to frame_bytes from a rawvideo pipe, assembling split chunks unless EOF."""
     chunks: list[bytes] = []
     remaining = frame_bytes
+    stalls = 0
     while remaining > 0:
-        chunk = stdout.read(remaining)
+        try:
+            chunk = stdout.read(remaining)
+        except BlockingIOError as exc:
+            stalls += 1
+            if stalls > _MAX_CONSECUTIVE_BLOCKING_STALLS:
+                raise TimeoutError(
+                    f"Pipe read stalled after {_MAX_CONSECUTIVE_BLOCKING_STALLS} consecutive BlockingIOError retries"
+                ) from exc
+            time.sleep(0.0005)
+            continue
+        if chunk is None:
+            stalls += 1
+            if stalls > _MAX_CONSECUTIVE_BLOCKING_STALLS:
+                raise TimeoutError(
+                    f"Pipe read stalled after {_MAX_CONSECUTIVE_BLOCKING_STALLS} consecutive None returns"
+                )
+            time.sleep(0.0005)
+            continue
         if not chunk:
             break
+        stalls = 0
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
@@ -376,28 +399,52 @@ def _read_exact_frame_into(
     """Read an exact BGR24 frame directly into out_buf or a preallocated uint8 ndarray."""
     h = int(height)
     w = int(width)
+    if h <= 0 or w <= 0:
+        raise ValueError(f"height and width must be positive, got {(height, width)}")
     frame_bytes = h * w * 3
-    if out_buf is not None and (out_buf.shape != (h, w, 3) or out_buf.dtype != np.uint8):
-        raise ValueError(
-            f"out_buf must have shape {(h, w, 3)} and dtype uint8, "
-            f"got shape={out_buf.shape} dtype={out_buf.dtype}"
-        )
+    if out_buf is not None:
+        if out_buf.shape != (h, w, 3) or out_buf.dtype != np.uint8:
+            raise ValueError(
+                f"out_buf must have shape {(h, w, 3)} and dtype uint8, "
+                f"got shape={out_buf.shape} dtype={out_buf.dtype}"
+            )
+        if not out_buf.flags.c_contiguous:
+            raise ValueError("out_buf must be C-contiguous")
+        if not out_buf.flags.writeable:
+            raise ValueError("out_buf must be writeable")
 
     if hasattr(stdout, "readinto"):
         arr = out_buf if out_buf is not None else np.empty((h, w, 3), dtype=np.uint8)
         mv = memoryview(arr).cast("B")
         offset = 0
+        stalls = 0
         while offset < frame_bytes:
             try:
                 n = stdout.readinto(mv[offset:])
-            except BlockingIOError:
+            except BlockingIOError as exc:
+                written = int(getattr(exc, "characters_written", 0) or 0)
+                if written > 0:
+                    offset = min(frame_bytes, offset + written)
+                    stalls = 0
+                    continue
+                stalls += 1
+                if stalls > _MAX_CONSECUTIVE_BLOCKING_STALLS:
+                    raise TimeoutError(
+                        f"Pipe readinto stalled after {_MAX_CONSECUTIVE_BLOCKING_STALLS} consecutive BlockingIOError retries"
+                    ) from exc
                 time.sleep(0.0005)
                 continue
             if n is None:
+                stalls += 1
+                if stalls > _MAX_CONSECUTIVE_BLOCKING_STALLS:
+                    raise TimeoutError(
+                        f"Pipe readinto stalled after {_MAX_CONSECUTIVE_BLOCKING_STALLS} consecutive None returns"
+                    )
                 time.sleep(0.0005)
                 continue
             if n == 0:
                 return None, offset
+            stalls = 0
             offset += int(n)
         return arr, offset
 
@@ -546,7 +593,11 @@ class ImageSequenceSource(FrameSource):
         self._opened = True
 
     def read(self) -> FramePacket | None:
-        """Decode and return the next valid frame with 1-based frame_id, or None at EOF."""
+        """Decode and return the next valid frame with 1-based frame_id, or None at EOF.
+
+        Invariant: returned ``image_bgr`` aliases a 6-slot ``_FrameRingBuffer``;
+        fewer than 6 live packets may be retained simultaneously without copying.
+        """
         if not self._opened:
             return None
 
@@ -657,7 +708,11 @@ class VideoFileSource(FrameSource):
         self._opened = True
 
     def read(self) -> FramePacket | None:
-        """Decode and return the next valid frame with 1-based frame_id, or None at EOF."""
+        """Decode and return the next valid frame with 1-based frame_id, or None at EOF.
+
+        Invariant: returned ``image_bgr`` aliases a 6-slot ``_FrameRingBuffer``;
+        fewer than 6 live packets may be retained simultaneously without copying.
+        """
         if not self._opened or self._cap is None:
             return None
 
@@ -1129,7 +1184,7 @@ class FFmpegNVDECRTSPSource(FrameSource):
             return False
         frame_bytes = width * height * 3
         received_valid_frame = False
-        ring = _FrameRingBuffer(slots=6, height=height, width=width, prefer_pinned=True)
+        ring = _FrameRingBuffer(slots=8, height=height, width=width, prefer_pinned=True)
         with self._lock:
             prev_ring = self._ring_buffer
             self._ring_buffer = ring
@@ -1321,7 +1376,13 @@ class FFmpegNVDECRTSPSource(FrameSource):
 
 
 class FFmpegNVDECVideoSource(FrameSource):
-    """Deterministic video file source decoded via FFmpeg NVDEC with OpenCV fallback."""
+    """Deterministic video file source decoded via FFmpeg NVDEC with OpenCV fallback.
+
+    Note on zero-copy ring buffer lifetime: ``read()`` returns ``FramePacket``
+    objects whose ``image_bgr`` array aliases one slot of a 6-slot
+    ``_FrameRingBuffer``. Callers MUST keep fewer than ``slots`` (``< 6``)
+    unconsumed packets alive concurrently (process or copy before reading 6 more).
+    """
 
     def __init__(
         self,
@@ -1481,7 +1542,11 @@ class FFmpegNVDECVideoSource(FrameSource):
             raise RuntimeError(f"Failed to open video via FFmpeg NVDEC: {exc}") from exc
 
     def read(self) -> FramePacket | None:
-        """Decode and return the next valid frame with 1-based frame_id, or None at EOF."""
+        """Decode and return the next valid frame with 1-based frame_id, or None at EOF.
+
+        Invariant: returned ``image_bgr`` aliases a 6-slot ``_FrameRingBuffer``;
+        fewer than 6 live packets may be retained simultaneously without copying.
+        """
         if self._opencv_fallback is not None:
             return self._opencv_fallback.read()
         if not self._opened or self._proc is None or self._proc.stdout is None:

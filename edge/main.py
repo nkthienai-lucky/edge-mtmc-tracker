@@ -566,6 +566,11 @@ class EdgeWorker:
         metrics_port = _validate_metrics_port(metrics_port_raw)
         decoder_backend = _validate_decoder_backend(worker_cfg.get("decoder_backend", "opencv"))
 
+        raw_edge_node_id = cfg.get("edge_node_id")
+        raw_nats_url = nats_cfg.get("url")
+        raw_stream_name = nats_cfg.get("stream_name")
+        raw_subject_prefix = nats_cfg.get("subject_prefix")
+
         return cls(
             cameras=cfg["cameras"],
             detector=detector,
@@ -574,10 +579,10 @@ class EdgeWorker:
             reid_embedder=reid_embedder,
             lazy_gate_factory=lazy_gate_factory,
             topology=topology,
-            edge_node_id=str(cfg.get("edge_node_id", "edge-box-01")),
-            nats_url=str(nats_cfg.get("url", "nats://localhost:4222")),
-            stream_name=str(nats_cfg.get("stream_name", "MTMC")),
-            subject_prefix=str(nats_cfg.get("subject_prefix", "mtmc")),
+            edge_node_id=str("edge-box-01" if raw_edge_node_id is None else raw_edge_node_id),
+            nats_url=str("nats://localhost:4222" if raw_nats_url is None else raw_nats_url),
+            stream_name=str("MTMC" if raw_stream_name is None else raw_stream_name),
+            subject_prefix=str("mtmc" if raw_subject_prefix is None else raw_subject_prefix),
             target_fps=target_fps,
             publish_hz=publish_hz,
             heartbeat_interval_sec=heartbeat_interval_sec,
@@ -1227,9 +1232,16 @@ class EdgeWorker:
         next_flush = next_tick + flush_interval
         next_heartbeat = next_tick
         has_received_packet = False
-        all_live_rtsp = bool(self._sources) and all(
-            bool(getattr(src, "uses_monotonic_ts", False)) for src in self._sources.values()
-        )
+        mono_flags = [
+            bool(getattr(src, "uses_monotonic_ts", False))
+            for src in self._sources.values()
+        ]
+        all_live_rtsp = bool(mono_flags) and all(mono_flags)
+        if any(mono_flags) and not all_live_rtsp:
+            self._log.warning(
+                "Mixed monotonic/wall-clock frame sources detected; falling back to target_fps pacing",
+                error_code=ErrorCode.CV_INGEST_001,
+            )
 
         def _advance_deadline(deadline: float, interval: float, current: float) -> float:
             missed = int((current - deadline) // interval) + 1
@@ -1250,14 +1262,16 @@ class EdgeWorker:
                             pending[cam_id] = pkt
 
                     if self._batch_coalesce_sec > 0.0 and pending:
-                        active_cams = max(
-                            1,
-                            sum(1 for s in self._sources.values() if getattr(s, "is_connected", True)),
-                        )
-                        if len(pending) < active_cams:
+                        connected_cams = {
+                            cid
+                            for cid, s in self._sources.items()
+                            if getattr(s, "is_connected", True)
+                        }
+                        if connected_cams and not connected_cams.issubset(pending):
                             coalesce_deadline = now + self._batch_coalesce_sec
                             while (
-                                len(pending) < active_cams
+                                connected_cams
+                                and not connected_cams.issubset(pending)
                                 and not self._stop_event.is_set()
                                 and time.monotonic() < coalesce_deadline
                             ):
@@ -1268,14 +1282,11 @@ class EdgeWorker:
                                     pkt = self._poll_source(cam_id, src)
                                     if pkt is not None:
                                         pending[cam_id] = pkt
-                                active_cams = max(
-                                    1,
-                                    sum(
-                                        1
-                                        for s in self._sources.values()
-                                        if getattr(s, "is_connected", True)
-                                    ),
-                                )
+                                connected_cams = {
+                                    cid
+                                    for cid, s in self._sources.items()
+                                    if getattr(s, "is_connected", True)
+                                }
 
                     packets = [pending[cid] for cid in self._cam_ids if cid in pending]
 

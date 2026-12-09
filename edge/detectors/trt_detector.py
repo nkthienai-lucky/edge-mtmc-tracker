@@ -213,10 +213,10 @@ class TrtDetector(BaseDetector):
         else:
             self._runner = runner
 
-        self._max_batch = int(
-            getattr(self._runner, "max_batch_size", None)
-            or self._runner.meta.input_shapes["max"][0]
-        )
+        raw_max_batch = getattr(self._runner, "max_batch_size", None)
+        if raw_max_batch is None:
+            raw_max_batch = self._runner.meta.input_shapes["max"][0]
+        self._max_batch = _validate_int(raw_max_batch, "max_batch_size", min_value=1)
         self._coco_lookup_cache: dict[tuple[str, int], Any] = {}
         self._gpu_u8_buf: Any = None
         self._gpu_u8_key: tuple[str, int, int] | None = None
@@ -392,55 +392,54 @@ class TrtDetector(BaseDetector):
                     coco_lookup[coco_id] = canonical_id
             self._coco_lookup_cache[cache_key] = coco_lookup
 
+        coord_min = -float(self._imgsz) * 2.0
+        coord_max = float(self._imgsz) * 3.0
+        class_stride = max(8, max(COCO_TO_CANONICAL.values(), default=0) + 1)
+
         if hasattr(tv_ops, "batched_nms") and hasattr(preds, "nonzero"):
             scores, coco_cls = preds[:, :, 4:].max(dim=2)
             canonical_cls = coco_lookup[coco_cls]
             valid_mask = (scores > self._conf_floor) & (canonical_cls >= 0)
-            nz = valid_mask.nonzero(as_tuple=False)
-            if int(nz.numel()) == 0:
+            per_image_counts = valid_mask.sum(dim=1)
+            max_per_image = int(per_image_counts.max().item()) if len(geom_list) > 0 else 0
+            if max_per_image == 0:
                 return [empty_detection() for _ in geom_list]
+            if max_per_image <= _MAX_NMS_BOXES:
+                nz = valid_mask.nonzero(as_tuple=False)
+                b_idx = nz[:, 0]
+                n_idx = nz[:, 1]
+                boxes_xywh = preds[b_idx, n_idx, :4]
+                sel_scores = scores[b_idx, n_idx]
+                sel_cls = canonical_cls[b_idx, n_idx]
 
-            b_idx = nz[:, 0]
-            n_idx = nz[:, 1]
-            boxes_xywh = preds[b_idx, n_idx, :4]
-            sel_scores = scores[b_idx, n_idx]
-            sel_cls = canonical_cls[b_idx, n_idx]
-
-            max_total = _MAX_NMS_BOXES * len(geom_list)
-            if int(sel_scores.numel()) > max_total:
-                top_idx = sel_scores.argsort(descending=True)[:max_total]
-                b_idx = b_idx[top_idx]
-                boxes_xywh = boxes_xywh[top_idx]
-                sel_scores = sel_scores[top_idx]
-                sel_cls = sel_cls[top_idx]
-
-            boxes_xyxy, sel_scores, sel_cls, b_idx = _xywh_to_finite_xyxy(
-                boxes_xywh, sel_scores, sel_cls, torch_mod, b_idx=b_idx
-            )
-            assert b_idx is not None
-            if boxes_xyxy.shape[0] == 0:
-                return [empty_detection() for _ in geom_list]
-
-            nms_idxs = b_idx if self._agnostic_nms else (b_idx * 1024 + sel_cls)
-            keep = tv_ops.batched_nms(boxes_xyxy, sel_scores, nms_idxs, self._iou)
-            if int(keep.numel()) == 0:
-                return [empty_detection() for _ in geom_list]
-
-            keep_b_np = b_idx[keep].detach().cpu().numpy()
-            keep_xyxy_np = boxes_xyxy[keep].detach().cpu().numpy().astype(np.float32, copy=False)
-            keep_conf_np = sel_scores[keep].detach().cpu().numpy().astype(np.float32, copy=False)
-            keep_cls_np = sel_cls[keep].detach().cpu().numpy().astype(np.int32, copy=False)
-
-            return [
-                _package_image_detection(
-                    keep_xyxy_np[sel],
-                    keep_conf_np[sel],
-                    keep_cls_np[sel],
-                    geom,
+                boxes_xyxy, sel_scores, sel_cls, b_idx = _xywh_to_finite_xyxy(
+                    boxes_xywh, sel_scores, sel_cls, torch_mod, b_idx=b_idx
                 )
-                for idx, geom in enumerate(geom_list)
-                for sel in (np.flatnonzero(keep_b_np == idx)[: self._max_det],)
-            ]
+                assert b_idx is not None
+                if boxes_xyxy.shape[0] == 0:
+                    return [empty_detection() for _ in geom_list]
+                boxes_xyxy = boxes_xyxy.clamp(min=coord_min, max=coord_max)
+
+                nms_idxs = b_idx if self._agnostic_nms else (b_idx * class_stride + sel_cls)
+                keep = tv_ops.batched_nms(boxes_xyxy, sel_scores, nms_idxs, self._iou)
+                if int(keep.numel()) == 0:
+                    return [empty_detection() for _ in geom_list]
+
+                keep_b_np = b_idx[keep].detach().cpu().numpy()
+                keep_xyxy_np = boxes_xyxy[keep].detach().cpu().numpy().astype(np.float32, copy=False)
+                keep_conf_np = sel_scores[keep].detach().cpu().numpy().astype(np.float32, copy=False)
+                keep_cls_np = sel_cls[keep].detach().cpu().numpy().astype(np.int32, copy=False)
+
+                return [
+                    _package_image_detection(
+                        keep_xyxy_np[sel],
+                        keep_conf_np[sel],
+                        keep_cls_np[sel],
+                        geom,
+                    )
+                    for idx, geom in enumerate(geom_list)
+                    for sel in (np.flatnonzero(keep_b_np == idx)[: self._max_det],)
+                ]
 
         detections: list[Detection] = []
         for idx, geom in enumerate(geom_list):
@@ -475,6 +474,7 @@ class TrtDetector(BaseDetector):
             if boxes_xyxy.shape[0] == 0:
                 detections.append(empty_detection())
                 continue
+            boxes_xyxy = boxes_xyxy.clamp(min=coord_min, max=coord_max)
 
             if self._agnostic_nms:
                 keep = tv_ops.nms(boxes_xyxy, scores, self._iou)

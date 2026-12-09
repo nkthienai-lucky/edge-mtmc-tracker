@@ -163,7 +163,7 @@ Khác với phần mềm web thường báo `500`, hệ thống CV rất hay g�
 - **Xử lý:**
   1. Xóa file `.engine` cũ được chép từ máy khác và biên dịch lại tại chỗ từ `.onnx` bằng Python `trt.Builder` (`ops/export_trt.py`):
      ```bash
-     .venv/bin/python ops/export_trt.py --onnx models/yolo11s.onnx --fp16 --out models/engines/yolo11s_sm120_fp16.engine
+     .venv/bin/python -m ops.export_trt --task detect --onnx models/yolo11s.onnx --precision fp16 --engine-out models/yolo11s_fp16.engine
      ```
   2. Nếu lỗi từ PyTorch wheel cũ, cài lại đúng bản hỗ trợ `cu128+` trên Python `3.12` cho kiến trúc `(12, 0)`.
   3. Ghi chú vào `LESSONS.md` nếu gặp phiên bản driver/TRT cụ thể có bug mới.

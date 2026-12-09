@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -133,6 +134,11 @@ class TrtEngineMeta:
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> TrtEngineMeta:
         """Validate and construct TrtEngineMeta from a parsed JSON dictionary."""
+        if not isinstance(payload, Mapping):
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Engine metadata payload must be a mapping, got {type(payload).__name__}",
+            )
         required = (
             "schema_version",
             "model_role",
@@ -148,18 +154,76 @@ class TrtEngineMeta:
         )
         missing = [key for key in required if key not in payload]
         if missing:
-            raise ValueError(f"Missing required engine metadata fields: {missing}")
-        output_names = [str(name) for name in payload["output_names"]]
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Missing required engine metadata fields: {missing}",
+                {"missing": missing},
+            )
+
+        raw_input_name = payload["input_name"]
+        if not isinstance(raw_input_name, str) or not raw_input_name.strip():
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Engine metadata input_name must be a non-empty string, got {raw_input_name!r}",
+            )
+
+        raw_output_names = payload["output_names"]
+        if not isinstance(raw_output_names, Sequence) or isinstance(
+            raw_output_names, (str, bytes, bytearray)
+        ):
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Engine metadata output_names must be a sequence of strings, got {type(raw_output_names).__name__}",
+            )
+        output_names: list[str] = []
+        for name in raw_output_names:
+            if not isinstance(name, str) or not name.strip():
+                raise AppError(
+                    ErrorCode.CV_MODEL_001,
+                    f"Engine metadata output_names entries must be non-empty strings, got {name!r}",
+                )
+            output_names.append(name)
         if not output_names:
-            raise ValueError("Engine metadata output_names must not be empty")
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                "Engine metadata output_names must not be empty",
+            )
+
         raw_shapes = payload["input_shapes"]
-        if not isinstance(raw_shapes, dict) or not all(
+        if not isinstance(raw_shapes, Mapping) or not all(
             k in raw_shapes for k in ("min", "opt", "max")
         ):
-            raise ValueError("Engine metadata input_shapes must contain 'min', 'opt', 'max'")
-        input_shapes = {
-            key: [int(dim) for dim in raw_shapes[key]] for key in ("min", "opt", "max")
-        }
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                "Engine metadata input_shapes must be a mapping containing 'min', 'opt', 'max'",
+            )
+        input_shapes: dict[str, list[int]] = {}
+        for key in ("min", "opt", "max"):
+            raw_dims = raw_shapes[key]
+            if not isinstance(raw_dims, Sequence) or isinstance(
+                raw_dims, (str, bytes, bytearray)
+            ) or not raw_dims:
+                raise AppError(
+                    ErrorCode.CV_MODEL_001,
+                    f"Engine metadata input_shapes[{key!r}] must be a non-empty sequence of positive ints",
+                )
+            dims: list[int] = []
+            for dim in raw_dims:
+                if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+                    raise AppError(
+                        ErrorCode.CV_MODEL_001,
+                        f"Engine metadata input_shapes[{key!r}] dims must be positive non-bool ints, got {dim!r}",
+                    )
+                dims.append(int(dim))
+            input_shapes[key] = dims
+
+        raw_preprocess = payload["preprocess"]
+        if not isinstance(raw_preprocess, Mapping):
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Engine metadata preprocess must be a mapping, got {type(raw_preprocess).__name__}",
+            )
+
         return cls(
             schema_version=str(payload["schema_version"]),
             model_role=str(payload["model_role"]),
@@ -168,10 +232,10 @@ class TrtEngineMeta:
             sm_capability=str(payload["sm_capability"]),
             onnx_sha256=str(payload["onnx_sha256"]),
             engine_sha256=str(payload["engine_sha256"]),
-            input_name=str(payload["input_name"]),
+            input_name=raw_input_name,
             output_names=output_names,
             input_shapes=input_shapes,
-            preprocess=dict(payload["preprocess"]),
+            preprocess=dict(raw_preprocess),
         )
 
 
@@ -233,7 +297,14 @@ class TrtEngineRunner:
                 {"device": self._device},
             )
 
-        major, minor = torch.cuda.get_device_capability(device_index)
+        try:
+            major, minor = torch.cuda.get_device_capability(device_index)
+        except Exception as exc:
+            raise AppError(
+                ErrorCode.CV_MODEL_001,
+                f"Failed to query CUDA device capability for {self._device}: {exc}",
+                {"device": self._device, "device_index": device_index},
+            ) from exc
         runtime_sm = f"{major}.{minor}"
         if self._meta.sm_capability != runtime_sm:
             raise AppError(

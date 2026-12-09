@@ -18,7 +18,7 @@ def resolve_eval_detector(
     trt_cls: Callable[..., BaseDetector] | None = None,
 ) -> tuple[BaseDetector, dict[str, Any], str]:
     """Instantiate an eval detector from config (if None) and return ``(detector, meta, key)``."""
-    det_cfg = dict(cfg.get("detector", {}))
+    det_cfg = dict(cfg.get("detector") or {})
     if detector is None:
         raw_type = det_cfg.get("type")
         det_type = str("ultralytics" if raw_type is None else raw_type).strip().lower()

@@ -6,7 +6,7 @@ Modes:
   - ``pipeline``: OpenCV CPU + PyTorch FP32 vs FFmpeg NVDEC + GPU Preprocess + TRT FP16
     at B=1 and B=4, plus max-stream capacity estimation under 6,656 MiB.
   - ``soak``: Live 4-stream C01..C04 RTSP->NVDEC->TRT->NATS->Central->Qdrant soak test
-    scraping Edge + Central metrics and enforcing all 5 M4 soak gates.
+    scraping Edge + Central metrics and enforcing all 7 M4 soak gates.
 """
 
 from __future__ import annotations
@@ -377,7 +377,7 @@ def evaluate_soak_gates(
     max_wire_kbps_per_cam: float = 10.0,
     max_central_p95_ms: float = 50.0,
 ) -> dict[str, Any]:
-    """Evaluate all 5 M4 soak pass/fail gates over collected time-series samples."""
+    """Evaluate all 7 M4 soak pass/fail gates over collected time-series samples."""
     if not samples:
         return {
             "passed": False,
@@ -1696,6 +1696,16 @@ async def _run_soak_async(
                     if worker_task is not None and worker_task.done():
                         await worker_task
                         raise RuntimeError("EdgeWorker exited unexpectedly during soak")
+                    if stream_proc is not None and stream_proc.poll() is not None:
+                        stderr_tail = _read_stderr_tail(stream_stderr_path)
+                        msg = (
+                            f"ops/stream_demo.sh exited unexpectedly mid-soak "
+                            f"(rc={stream_proc.returncode})"
+                        )
+                        if stderr_tail:
+                            msg = f"{msg}; stderr={stderr_tail}"
+                        logger.error(msg, error_code=ErrorCode.CV_INGEST_001)
+                        raise RuntimeError(msg)
 
                     edge_resp, central_m_resp, central_h_resp = await _scrape_soak_sample(
                         edge_client, central_client
@@ -1801,7 +1811,14 @@ async def _run_soak_async(
                             gallery.close()
                     if ephemeral_central:
                         with suppress(asyncio.CancelledError, Exception):
-                            nc = await asyncio.wait_for(nats.connect(nats_url), timeout=2.0)
+                            nc = await asyncio.wait_for(
+                                nats.connect(
+                                    nats_url,
+                                    allow_reconnect=False,
+                                    connect_timeout=2.0,
+                                ),
+                                timeout=2.0,
+                            )
                             try:
                                 await asyncio.wait_for(
                                     nc.jetstream().delete_stream(ephemeral_stream), timeout=2.0
