@@ -3,10 +3,1978 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Edge-MTMC Smart City Operations</title>
+  <title>Edge-MTMC Smart City Operations — 2D Tactical Map</title>
+  <style>
+    :root {
+      --bg-app: #080c14;
+      --bg-panel: #0f172a;
+      --bg-card: #162033;
+      --bg-input: #0b1220;
+      --border: #24324a;
+      --border-strong: #334766;
+      --text-main: #e2e8f0;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --purple: #a855f7;
+      --pink: #ec4899;
+      --cyan: #06b6d4;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-app);
+      color: var(--text-main);
+      font-family: var(--sans);
+      font-size: 13px;
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      z-index: 10;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-main);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-main);
+      white-space: nowrap;
+    }
+
+    .pill-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-dim);
+    }
+
+    .pill-ws.is-live .pill-dot {
+      background: var(--ok);
+      box-shadow: 0 0 8px var(--ok);
+    }
+
+    .pill-ws.is-reconnecting .pill-dot {
+      background: var(--warn);
+    }
+
+    .pill-ws.is-down .pill-dot {
+      background: var(--danger);
+    }
+
+    .pill-value {
+      font-family: var(--mono);
+      color: var(--accent);
+    }
+
+    .pill-danger .pill-value {
+      color: var(--danger);
+    }
+
+    .pill-warn .pill-value {
+      color: var(--warn);
+    }
+
+    .controls-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    label.ctrl-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    select, input[type="text"], button {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text-main);
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      padding: 4px 8px;
+      outline: none;
+    }
+
+    select:focus, input[type="text"]:focus {
+      border-color: var(--accent);
+    }
+
+    button {
+      background: var(--bg-card);
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #1e293b;
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.btn-primary {
+      background: #0369a1;
+      border-color: #0284c7;
+      color: #f8fafc;
+    }
+
+    button.btn-primary:hover:not(:disabled) {
+      background: #0284c7;
+    }
+
+    button.btn-active {
+      background: #991b1b;
+      border-color: var(--danger);
+      color: #fef2f2;
+    }
+
+    button.btn-ok {
+      background: #14532d;
+      border-color: #16a34a;
+      color: #dcfce7;
+    }
+
+    button.btn-warn {
+      background: #7c2d12;
+      border-color: #ea580c;
+      color: #ffedd5;
+    }
+
+    .roi-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      background: #0c1424;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .roi-toolbar.is-hidden {
+      display: none;
+    }
+
+    .roi-hint {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-left: auto;
+    }
+
+    .main-grid {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: 1fr 390px;
+      min-height: 0;
+    }
+
+    .map-pane {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      background: radial-gradient(circle at 50% 50%, #0d1526 0%, #060a12 100%);
+      overflow: hidden;
+    }
+
+    canvas#tactical-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+
+    canvas#tactical-canvas.is-dragging {
+      cursor: grabbing;
+    }
+
+    canvas#tactical-canvas.is-drawing {
+      cursor: crosshair;
+    }
+
+    .map-hud-bottom {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .hud-chip {
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .map-toast {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      max-width: 460px;
+      padding: 7px 11px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid var(--border-strong);
+      font-size: 12px;
+      color: var(--text-main);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+
+    .map-toast.is-visible {
+      opacity: 1;
+    }
+
+    .map-toast.is-error {
+      border-color: var(--danger);
+      color: #fecaca;
+    }
+
+    .map-toast.is-ok {
+      border-color: var(--ok);
+      color: #bbf7d0;
+    }
+
+    .map-legend {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.84);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      pointer-events: none;
+    }
+
+    .legend-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-muted);
+    }
+
+    .legend-swatch {
+      width: 10px;
+      height: 10px;
+      border-radius: 2px;
+      flex: 0 0 auto;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+    }
+
+    .sidebar-section {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar-section-alerts {
+      flex: 1.25 1 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sidebar-section-inspector {
+      flex: 1 1 0;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      background: #131d31;
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      color: var(--text-main);
+    }
+
+    .section-sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      text-transform: none;
+    }
+
+    .scroll-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .empty-state {
+      padding: 16px 12px;
+      text-align: center;
+      color: var(--text-dim);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+
+    .alert-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 6px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .alert-card.state-CONFIRMED {
+      border-left-color: var(--danger);
+    }
+
+    .alert-card.state-ACKED {
+      border-left-color: var(--ok);
+    }
+
+    .alert-card.state-FALSE_POSITIVE {
+      border-left-color: var(--warn);
+      opacity: 0.78;
+    }
+
+    .alert-card.state-RESOLVED {
+      border-left-color: var(--text-dim);
+      opacity: 0.78;
+    }
+
+    .alert-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .alert-title {
+      font-weight: 700;
+      font-size: 12px;
+      color: var(--text-main);
+    }
+
+    .badge-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .badge {
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      background: #1e293b;
+      color: var(--text-muted);
+      border: 1px solid var(--border-strong);
+    }
+
+    .badge-sev-high {
+      color: #fecaca;
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.5);
+    }
+
+    .badge-sev-medium {
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+
+    .badge-state-CONFIRMED {
+      color: #fca5a5;
+      border-color: var(--danger);
+    }
+
+    .badge-state-ACKED {
+      color: #86efac;
+      border-color: var(--ok);
+    }
+
+    .badge-state-FALSE_POSITIVE {
+      color: #fdba74;
+      border-color: var(--warn);
+    }
+
+    .alert-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .link-btn {
+      padding: 1px 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #7dd3fc;
+      border-radius: 4px;
+    }
+
+    .link-btn:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.25);
+    }
+
+    .alert-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .alert-actions button {
+      padding: 3px 8px;
+      font-size: 11px;
+    }
+
+    .inspector-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+    }
+
+    .kv-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .kv-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      font-weight: 700;
+    }
+
+    .kv-val {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-main);
+      word-break: break-all;
+    }
+
+    .tracklet-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .tracklet-head {
+      display: flex;
+      justify-content: space-between;
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .tracklet-meta {
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    @media (max-width: 980px) {
+      .main-grid {
+        grid-template-columns: 1fr;
+        grid-template-rows: 55% 45%;
+      }
+      .sidebar {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+    }
+  </style>
 </head>
 <body>
-  <h1>Edge-MTMC 2D Tactical Map</h1>
-  <p>Tactical Map UI placeholder.</p>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-title">Edge-MTMC Tactical Map</span>
+        <span id="ws-pill" class="pill pill-ws is-reconnecting">
+          <span class="pill-dot"></span>
+          <span id="ws-status-text">Connecting</span>
+        </span>
+        <span class="pill">
+          <span>Active Tracks</span>
+          <span id="stat-active-tracks" class="pill-value">0</span>
+        </span>
+        <span class="pill pill-danger">
+          <span>Confirmed Alerts</span>
+          <span id="stat-confirmed-alerts" class="pill-value">0</span>
+        </span>
+        <span class="pill pill-warn">
+          <span>False Positives</span>
+          <span id="stat-false-positives" class="pill-value">0</span>
+        </span>
+      </div>
+
+      <div class="controls-group">
+        <label class="ctrl-label">
+          <span>Rule</span>
+          <select id="filter-rule-type">
+            <option value="">All Rules</option>
+            <option value="ILLEGAL_PARKING">ILLEGAL_PARKING</option>
+            <option value="INTRUSION">INTRUSION</option>
+            <option value="LOITERING">LOITERING</option>
+            <option value="ABANDONED_OBJECT">ABANDONED_OBJECT</option>
+          </select>
+        </label>
+
+        <label class="ctrl-label">
+          <span>State</span>
+          <select id="filter-state">
+            <option value="">All States</option>
+            <option value="CONFIRMED">CONFIRMED</option>
+            <option value="ACKED">ACKED</option>
+            <option value="FALSE_POSITIVE">FALSE_POSITIVE</option>
+            <option value="RESOLVED">RESOLVED</option>
+          </select>
+        </label>
+
+        <button id="btn-draw-roi" type="button">Draw ROI</button>
+        <button id="btn-reset-view" type="button">Reset View</button>
+      </div>
+    </header>
+
+    <div id="roi-toolbar" class="roi-toolbar is-hidden">
+      <label class="ctrl-label">
+        <span>Camera</span>
+        <select id="roi-cam-select"></select>
+      </label>
+
+      <label class="ctrl-label">
+        <span>Zone Type</span>
+        <select id="roi-zone-type">
+          <option value="no_parking">no_parking</option>
+          <option value="restricted_zone">restricted_zone</option>
+          <option value="virtual_fence">virtual_fence</option>
+          <option value="sensitive_zone">sensitive_zone</option>
+          <option value="abandon_zone">abandon_zone</option>
+        </select>
+      </label>
+
+      <label class="ctrl-label">
+        <span>Zone ID</span>
+        <input id="roi-zone-id" type="text" placeholder="auto-generated" size="16" />
+      </label>
+
+      <label id="roi-direction-wrap" class="ctrl-label">
+        <span>Direction</span>
+        <select id="roi-direction">
+          <option value="any">any</option>
+          <option value="left_to_right">left_to_right</option>
+          <option value="right_to_left">right_to_left</option>
+        </select>
+      </label>
+
+      <button id="btn-undo-vertex" type="button">Undo</button>
+      <button id="btn-clear-vertices" type="button">Clear</button>
+      <button id="btn-save-roi" class="btn-primary" type="button">Save ROI</button>
+      <button id="btn-cancel-roi" type="button">Cancel Draw</button>
+      <span id="roi-vertex-hint" class="roi-hint">Click map to add vertices (0 placed)</span>
+    </div>
+
+    <main class="main-grid">
+      <section class="map-pane" id="map-pane">
+        <canvas id="tactical-canvas"></canvas>
+
+        <div id="map-toast" class="map-toast"></div>
+
+        <div class="map-legend">
+          <div class="legend-row">
+            <span class="legend-swatch" style="background: #f59e0b;"></span>
+            <span>no_parking</span>
+          </div>
+          <div class="legend-row">
+            <span class="legend-swatch" style="background: #ef4444;"></span>
+            <span>restricted_zone</span>
+          </div>
+          <div class="legend-row">
+            <span class="legend-swatch" style="background: #ec4899;"></span>
+            <span>virtual_fence</span>
+          </div>
+          <div class="legend-row">
+            <span class="legend-swatch" style="background: #a855f7;"></span>
+            <span>sensitive_zone</span>
+          </div>
+          <div class="legend-row">
+            <span class="legend-swatch" style="background: #06b6d4;"></span>
+            <span>abandon_zone</span>
+          </div>
+        </div>
+
+        <div class="map-hud-bottom">
+          <span id="hud-cursor" class="hud-chip">World: --, -- m</span>
+          <span id="hud-zoom" class="hud-chip">Scale: -- px/m</span>
+          <span id="hud-cams" class="hud-chip">Cameras: 0</span>
+        </div>
+      </section>
+
+      <aside class="sidebar">
+        <section class="sidebar-section sidebar-section-alerts">
+          <div class="section-header">
+            <span>Alerts Feed</span>
+            <span id="alerts-count-label" class="section-sub">0 shown</span>
+          </div>
+          <div id="alerts-feed" class="scroll-body"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-section-inspector">
+          <div class="section-header">
+            <span>Global Track Inspector</span>
+            <span id="inspector-target-label" class="section-sub">none</span>
+          </div>
+          <div id="track-inspector" class="scroll-body"></div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const ZONE_COLORS = {
+        no_parking: { stroke: "#f59e0b", fill: "rgba(245, 158, 11, 0.16)" },
+        restricted_zone: { stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.16)" },
+        virtual_fence: { stroke: "#ec4899", fill: "rgba(236, 72, 153, 0.14)" },
+        sensitive_zone: { stroke: "#a855f7", fill: "rgba(168, 85, 247, 0.16)" },
+        abandon_zone: { stroke: "#06b6d4", fill: "rgba(6, 182, 212, 0.16)" }
+      };
+
+      const CLASS_COLORS = {
+        person: "#38bdf8",
+        car: "#22c55e",
+        vehicle: "#22c55e",
+        truck: "#eab308",
+        bus: "#eab308",
+        motorcycle: "#fb923c",
+        bicycle: "#fb923c",
+        suitcase: "#f43f5e",
+        backpack: "#f43f5e",
+        handbag: "#f43f5e",
+        box: "#f43f5e",
+        package: "#f43f5e"
+      };
+
+      const state = {
+        topology: { cameras: [], overlap_pairs: [], transition_edges: [] },
+        activeTracks: [],
+        alertsById: new Map(),
+        selectedGlobalId: null,
+        selectedInspectorData: null,
+        selectedInspectorError: null,
+        selectedInspectorOwnerId: null,
+        filterRuleType: "",
+        filterState: "",
+        drawMode: false,
+        draftVertices: [],
+        hoverWorld: null,
+        hasAutoFitted: false,
+        userTransformedView: false,
+        view: {
+          cx: 50,
+          cy: 50,
+          scale: 5,
+          panX: 0,
+          panY: 0,
+          width: 800,
+          height: 600,
+          dpr: 1
+        },
+        dragging: false,
+        dragMoved: false,
+        dragStartX: 0,
+        dragStartY: 0,
+        panStartX: 0,
+        panStartY: 0,
+        trackHitboxes: [],
+        ws: null,
+        wsReconnectAttempt: 0,
+        wsReconnectTimer: null,
+        toastTimer: null
+      };
+
+      const dom = {
+        wsPill: document.getElementById("ws-pill"),
+        wsStatusText: document.getElementById("ws-status-text"),
+        statActiveTracks: document.getElementById("stat-active-tracks"),
+        statConfirmedAlerts: document.getElementById("stat-confirmed-alerts"),
+        statFalsePositives: document.getElementById("stat-false-positives"),
+        filterRuleType: document.getElementById("filter-rule-type"),
+        filterState: document.getElementById("filter-state"),
+        btnDrawRoi: document.getElementById("btn-draw-roi"),
+        btnResetView: document.getElementById("btn-reset-view"),
+        roiToolbar: document.getElementById("roi-toolbar"),
+        roiCamSelect: document.getElementById("roi-cam-select"),
+        roiZoneType: document.getElementById("roi-zone-type"),
+        roiZoneId: document.getElementById("roi-zone-id"),
+        roiDirectionWrap: document.getElementById("roi-direction-wrap"),
+        roiDirection: document.getElementById("roi-direction"),
+        btnUndoVertex: document.getElementById("btn-undo-vertex"),
+        btnClearVertices: document.getElementById("btn-clear-vertices"),
+        btnSaveRoi: document.getElementById("btn-save-roi"),
+        btnCancelRoi: document.getElementById("btn-cancel-roi"),
+        roiVertexHint: document.getElementById("roi-vertex-hint"),
+        mapPane: document.getElementById("map-pane"),
+        canvas: document.getElementById("tactical-canvas"),
+        mapToast: document.getElementById("map-toast"),
+        hudCursor: document.getElementById("hud-cursor"),
+        hudZoom: document.getElementById("hud-zoom"),
+        hudCams: document.getElementById("hud-cams"),
+        alertsCountLabel: document.getElementById("alerts-count-label"),
+        alertsFeed: document.getElementById("alerts-feed"),
+        inspectorTargetLabel: document.getElementById("inspector-target-label"),
+        trackInspector: document.getElementById("track-inspector")
+      };
+
+      const ctx = dom.canvas.getContext("2d");
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) {
+          node.className = className;
+        }
+        if (text !== undefined && text !== null) {
+          node.textContent = String(text);
+        }
+        return node;
+      }
+
+      function showToast(message, kind) {
+        dom.mapToast.textContent = message;
+        dom.mapToast.className = "map-toast is-visible";
+        if (kind === "error") {
+          dom.mapToast.classList.add("is-error");
+        } else if (kind === "ok") {
+          dom.mapToast.classList.add("is-ok");
+        }
+        if (state.toastTimer !== null) {
+          window.clearTimeout(state.toastTimer);
+        }
+        state.toastTimer = window.setTimeout(() => {
+          dom.mapToast.classList.remove("is-visible");
+        }, 4000);
+      }
+
+      function isFinitePt(pt) {
+        return Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1]);
+      }
+
+      function formatTs(tsMs) {
+        if (!Number.isFinite(tsMs)) {
+          return "--";
+        }
+        const d = new Date(tsMs);
+        return d.toISOString().slice(11, 23);
+      }
+
+      function formatDurationMs(ms) {
+        if (!Number.isFinite(ms) || ms < 0) {
+          return "--";
+        }
+        return (ms / 1000).toFixed(1) + "s";
+      }
+
+      async function extractErrorMessage(res) {
+        try {
+          const data = await res.json();
+          if (data && data.error && data.error.message) {
+            return data.error.code ? data.error.code + ": " + data.error.message : data.error.message;
+          }
+          if (data && data.detail) {
+            return String(data.detail);
+          }
+        } catch (_err) {
+          // Ignore non-JSON error body
+        }
+        return "HTTP " + res.status;
+      }
+
+      function worldToScreen(wx, wy) {
+        const sx = state.view.width / 2 + state.view.panX + (wx - state.view.cx) * state.view.scale;
+        const sy = state.view.height / 2 + state.view.panY - (wy - state.view.cy) * state.view.scale;
+        return [sx, sy];
+      }
+
+      function screenToWorld(sx, sy) {
+        const wx = state.view.cx + (sx - state.view.width / 2 - state.view.panX) / state.view.scale;
+        const wy = state.view.cy - (sy - state.view.height / 2 - state.view.panY) / state.view.scale;
+        return [wx, wy];
+      }
+
+      function collectWorldBoundsPoints() {
+        const pts = [];
+        const cameras = state.topology.cameras || [];
+        for (const cam of cameras) {
+          if (isFinitePt(cam.cam_origin_xyz)) {
+            pts.push([cam.cam_origin_xyz[0], cam.cam_origin_xyz[1]]);
+          }
+          for (const roi of cam.rois || []) {
+            if (roi.coord_space === "world" && Array.isArray(roi.vertices)) {
+              for (const v of roi.vertices) {
+                if (isFinitePt(v)) {
+                  pts.push([v[0], v[1]]);
+                }
+              }
+            }
+          }
+        }
+        for (const track of state.activeTracks) {
+          if (track.coord_space === "world") {
+            if (isFinitePt(track.world_xy)) {
+              pts.push([track.world_xy[0], track.world_xy[1]]);
+            }
+            if (Array.isArray(track.trail)) {
+              for (const v of track.trail) {
+                if (isFinitePt(v)) {
+                  pts.push([v[0], v[1]]);
+                }
+              }
+            }
+          }
+        }
+        return pts;
+      }
+
+      function fitViewToBounds(force) {
+        if (!force && state.userTransformedView) {
+          return;
+        }
+        const pts = collectWorldBoundsPoints();
+        let minX = 0;
+        let maxX = 100;
+        let minY = 0;
+        let maxY = 100;
+
+        if (pts.length > 0) {
+          minX = Infinity;
+          maxX = -Infinity;
+          minY = Infinity;
+          maxY = -Infinity;
+          for (const pt of pts) {
+            if (pt[0] < minX) minX = pt[0];
+            if (pt[0] > maxX) maxX = pt[0];
+            if (pt[1] < minY) minY = pt[1];
+            if (pt[1] > maxY) maxY = pt[1];
+          }
+        }
+
+        const spanX = Math.max(maxX - minX, 20.0);
+        const spanY = Math.max(maxY - minY, 20.0);
+        const usableW = Math.max(state.view.width, 100);
+        const usableH = Math.max(state.view.height, 100);
+        const paddingFactor = 1.18;
+
+        state.view.cx = (minX + maxX) / 2;
+        state.view.cy = (minY + maxY) / 2;
+        state.view.panX = 0;
+        state.view.panY = 0;
+        state.view.scale = Math.max(
+          0.25,
+          Math.min(200, Math.min(usableW / (spanX * paddingFactor), usableH / (spanY * paddingFactor)))
+        );
+        state.hasAutoFitted = pts.length > 0;
+        updateZoomHud();
+      }
+
+      function updateZoomHud() {
+        dom.hudZoom.textContent = "Scale: " + state.view.scale.toFixed(2) + " px/m";
+      }
+
+      function syncCanvasSize() {
+        const rect = dom.mapPane.getBoundingClientRect();
+        const w = Math.max(1, Math.floor(rect.width));
+        const h = Math.max(1, Math.floor(rect.height));
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+
+        state.view.width = w;
+        state.view.height = h;
+        state.view.dpr = dpr;
+
+        dom.canvas.width = Math.round(w * dpr);
+        dom.canvas.height = Math.round(h * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        if (!state.userTransformedView) {
+          fitViewToBounds(true);
+        }
+      }
+
+      function populateCameraSelector() {
+        const prev = dom.roiCamSelect.value;
+        dom.roiCamSelect.replaceChildren();
+        const cams = state.topology.cameras || [];
+        if (cams.length === 0) {
+          const opt = el("option", "", "C01");
+          opt.value = "C01";
+          dom.roiCamSelect.appendChild(opt);
+          dom.hudCams.textContent = "Cameras: 0";
+          return;
+        }
+        for (const cam of cams) {
+          const opt = el("option", "", cam.cam_id);
+          opt.value = cam.cam_id;
+          dom.roiCamSelect.appendChild(opt);
+        }
+        if (prev && cams.some((c) => c.cam_id === prev)) {
+          dom.roiCamSelect.value = prev;
+        }
+        dom.hudCams.textContent = "Cameras: " + cams.length;
+      }
+
+      function updateCounters() {
+        dom.statActiveTracks.textContent = String(state.activeTracks.length);
+        let confirmed = 0;
+        let falsePos = 0;
+        for (const alert of state.alertsById.values()) {
+          if (alert.state === "CONFIRMED") {
+            confirmed += 1;
+          } else if (alert.state === "FALSE_POSITIVE") {
+            falsePos += 1;
+          }
+        }
+        dom.statConfirmedAlerts.textContent = String(confirmed);
+        dom.statFalsePositives.textContent = String(falsePos);
+      }
+
+      function getConfirmedGlobalIds() {
+        const set = new Set();
+        for (const alert of state.alertsById.values()) {
+          if (alert.state === "CONFIRMED" && alert.global_id) {
+            set.add(alert.global_id);
+          }
+        }
+        return set;
+      }
+
+      function mergeAlertList(alerts) {
+        if (!Array.isArray(alerts)) {
+          return;
+        }
+        for (const item of alerts) {
+          if (item && item.alert_id) {
+            state.alertsById.set(item.alert_id, item);
+          }
+        }
+        updateCounters();
+        renderAlertsFeed();
+      }
+
+      function renderAlertsFeed() {
+        const all = Array.from(state.alertsById.values());
+        all.sort((a, b) => (b.confirmed_ts_ms || 0) - (a.confirmed_ts_ms || 0));
+
+        const filtered = all.filter((item) => {
+          if (state.filterRuleType && item.rule_type !== state.filterRuleType) {
+            return false;
+          }
+          if (state.filterState && item.state !== state.filterState) {
+            return false;
+          }
+          return true;
+        });
+
+        dom.alertsCountLabel.textContent = filtered.length + " shown";
+        dom.alertsFeed.replaceChildren();
+
+        if (filtered.length === 0) {
+          dom.alertsFeed.appendChild(el("div", "empty-state", "No alerts match current filters."));
+          return;
+        }
+
+        for (const alert of filtered) {
+          const card = el("div", "alert-card state-" + alert.state);
+
+          const top = el("div", "alert-top");
+          top.appendChild(el("span", "alert-title", alert.rule_type));
+
+          const badges = el("div", "badge-row");
+          const sevClass = alert.severity === "high" ? "badge badge-sev-high" : "badge badge-sev-medium";
+          badges.appendChild(el("span", sevClass, alert.severity || "info"));
+          badges.appendChild(el("span", "badge badge-state-" + alert.state, alert.state));
+          top.appendChild(badges);
+          card.appendChild(top);
+
+          const meta = el("div", "alert-meta");
+          const gidBtn = el("button", "link-btn", alert.global_id);
+          gidBtn.type = "button";
+          gidBtn.title = "Inspect Global Track";
+          gidBtn.addEventListener("click", () => {
+            const ownerId =
+              alert.evidence_meta && alert.evidence_meta.owner_global_id
+                ? String(alert.evidence_meta.owner_global_id)
+                : null;
+            inspectGlobalTrack(alert.global_id, ownerId);
+          });
+          meta.appendChild(gidBtn);
+
+          if (alert.evidence_meta && alert.evidence_meta.owner_global_id) {
+            const ownerId = String(alert.evidence_meta.owner_global_id);
+            const ownerBtn = el("button", "link-btn", "Owner: " + ownerId);
+            ownerBtn.type = "button";
+            ownerBtn.title = "Inspect suspected owner track";
+            ownerBtn.addEventListener("click", () => {
+              inspectGlobalTrack(ownerId, null);
+            });
+            meta.appendChild(ownerBtn);
+          }
+
+          meta.appendChild(el("span", "", "cam:" + alert.cam_id));
+          meta.appendChild(el("span", "", "zone:" + alert.zone_id));
+          if (Number.isFinite(alert.dwell_sec)) {
+            meta.appendChild(el("span", "", "dwell:" + alert.dwell_sec.toFixed(1) + "s"));
+          }
+          meta.appendChild(el("span", "", formatTs(alert.confirmed_ts_ms)));
+          card.appendChild(meta);
+
+          const actions = el("div", "alert-actions");
+          const btnAck = el("button", "btn-ok", "ACK");
+          btnAck.type = "button";
+          btnAck.disabled = alert.state !== "CONFIRMED";
+          btnAck.addEventListener("click", () => patchAlert(alert.alert_id, "ack", btnAck));
+
+          const btnFp = el("button", "btn-warn", "False Alarm");
+          btnFp.type = "button";
+          btnFp.disabled = alert.state === "FALSE_POSITIVE";
+          btnFp.addEventListener("click", () => patchAlert(alert.alert_id, "false_positive", btnFp));
+
+          actions.appendChild(btnAck);
+          actions.appendChild(btnFp);
+          card.appendChild(actions);
+
+          dom.alertsFeed.appendChild(card);
+        }
+      }
+
+      function renderTrackInspector() {
+        dom.trackInspector.replaceChildren();
+
+        if (!state.selectedGlobalId) {
+          dom.inspectorTargetLabel.textContent = "none";
+          dom.trackInspector.appendChild(
+            el("div", "empty-state", "Click a track on the map or an alert ID to inspect cross-camera history.")
+          );
+          return;
+        }
+
+        dom.inspectorTargetLabel.textContent = state.selectedGlobalId;
+
+        if (state.selectedInspectorError) {
+          const box = el("div", "inspector-box");
+          box.appendChild(el("div", "empty-state", state.selectedInspectorError));
+          if (state.selectedInspectorOwnerId) {
+            const ownerBtn = el("button", "link-btn", "Inspect Owner: " + state.selectedInspectorOwnerId);
+            ownerBtn.type = "button";
+            ownerBtn.addEventListener("click", () => {
+              inspectGlobalTrack(state.selectedInspectorOwnerId, null);
+            });
+            box.appendChild(ownerBtn);
+          }
+          dom.trackInspector.appendChild(box);
+          return;
+        }
+
+        const data = state.selectedInspectorData;
+        if (!data) {
+          dom.trackInspector.appendChild(el("div", "empty-state", "Loading track details..."));
+          return;
+        }
+
+        const box = el("div", "inspector-box");
+        const grid = el("div", "kv-grid");
+
+        const fields = [
+          ["Global ID", data.global_id],
+          ["Class / Status", data.cls_name + " (" + data.status + ")"],
+          ["Cam History", (data.cam_history || []).join(" -> ") || "--"],
+          ["Coord Space", data.coord_space || "--"],
+          ["Time Span", formatTs(data.first_seen_ms) + " - " + formatTs(data.last_seen_ms)],
+          ["Duration", formatDurationMs((data.last_seen_ms || 0) - (data.first_seen_ms || 0))]
+        ];
+
+        for (const pair of fields) {
+          const item = el("div", "kv-item");
+          item.appendChild(el("span", "kv-label", pair[0]));
+          item.appendChild(el("span", "kv-val", pair[1]));
+          grid.appendChild(item);
+        }
+        box.appendChild(grid);
+
+        if (state.selectedInspectorOwnerId) {
+          const ownerBtn = el("button", "link-btn", "Inspect Owner: " + state.selectedInspectorOwnerId);
+          ownerBtn.type = "button";
+          ownerBtn.addEventListener("click", () => {
+            inspectGlobalTrack(state.selectedInspectorOwnerId, null);
+          });
+          box.appendChild(ownerBtn);
+        }
+
+        const tracklets = data.local_tracklets || [];
+        if (tracklets.length === 0) {
+          box.appendChild(el("div", "empty-state", "No local tracklets recorded."));
+        } else {
+          for (const t of tracklets) {
+            const card = el("div", "tracklet-card");
+            const head = el("div", "tracklet-head");
+            head.appendChild(el("span", "", t.cam_id + " / local #" + t.local_id));
+            head.appendChild(el("span", "", t.status || "active"));
+            card.appendChild(head);
+
+            const meta = el("div", "tracklet-meta");
+            const q = Number.isFinite(t.best_quality_score) ? t.best_quality_score.toFixed(2) : "--";
+            meta.appendChild(el("span", "", "q:" + q));
+            meta.appendChild(el("span", "", "kf:" + String(t.keyframe_count || 0)));
+            meta.appendChild(
+              el("span", "", formatTs(t.start_ts_ms) + " .. " + formatTs(t.end_ts_ms))
+            );
+            card.appendChild(meta);
+            box.appendChild(card);
+          }
+        }
+
+        dom.trackInspector.appendChild(box);
+      }
+
+      async function fetchTopology(shouldFit) {
+        try {
+          const res = await fetch("/api/v1/cameras/topology");
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const data = await res.json();
+          state.topology = data;
+          populateCameraSelector();
+          if (shouldFit || !state.hasAutoFitted) {
+            fitViewToBounds(Boolean(shouldFit));
+          }
+        } catch (err) {
+          showToast("Topology fetch error: " + err.message, "error");
+        }
+      }
+
+      async function fetchAlerts() {
+        try {
+          const params = new URLSearchParams();
+          if (state.filterRuleType) {
+            params.set("rule_type", state.filterRuleType);
+          }
+          if (state.filterState) {
+            params.set("state", state.filterState);
+          }
+          const qs = params.toString();
+          const url = qs ? "/api/v1/alerts?" + qs : "/api/v1/alerts";
+          const res = await fetch(url);
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const data = await res.json();
+          if (!qs) {
+            state.alertsById.clear();
+          }
+          mergeAlertList(data.alerts || []);
+        } catch (err) {
+          showToast("Alerts fetch error: " + err.message, "error");
+        }
+      }
+
+      async function patchAlert(alertId, action, triggerBtn) {
+        if (triggerBtn) {
+          triggerBtn.disabled = true;
+        }
+        try {
+          const url = "/api/v1/alerts/" + encodeURIComponent(alertId);
+          const res = await fetch(url, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: action })
+          });
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const updated = await res.json();
+          state.alertsById.set(updated.alert_id, updated);
+          updateCounters();
+          renderAlertsFeed();
+          showToast("Alert " + alertId + " -> " + updated.state, "ok");
+        } catch (err) {
+          showToast("Failed to update alert: " + err.message, "error");
+          renderAlertsFeed();
+        }
+      }
+
+      async function inspectGlobalTrack(globalId, ownerGlobalId) {
+        state.selectedGlobalId = globalId;
+        state.selectedInspectorData = null;
+        state.selectedInspectorError = null;
+        state.selectedInspectorOwnerId = ownerGlobalId || null;
+        renderTrackInspector();
+
+        try {
+          const url = "/api/v1/tracks/global/" + encodeURIComponent(globalId);
+          const res = await fetch(url);
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const data = await res.json();
+          if (state.selectedGlobalId === globalId) {
+            state.selectedInspectorData = data;
+            renderTrackInspector();
+          }
+        } catch (err) {
+          if (state.selectedGlobalId === globalId) {
+            state.selectedInspectorError = "Track details unavailable (" + err.message + ")";
+            renderTrackInspector();
+          }
+        }
+      }
+
+      function setDrawMode(enabled) {
+        state.drawMode = Boolean(enabled);
+        if (state.drawMode) {
+          dom.roiToolbar.classList.remove("is-hidden");
+          dom.btnDrawRoi.classList.add("btn-active");
+          dom.btnDrawRoi.textContent = "Drawing ROI";
+          dom.canvas.classList.add("is-drawing");
+        } else {
+          dom.roiToolbar.classList.add("is-hidden");
+          dom.btnDrawRoi.classList.remove("btn-active");
+          dom.btnDrawRoi.textContent = "Draw ROI";
+          dom.canvas.classList.remove("is-drawing");
+          state.draftVertices = [];
+          state.hoverWorld = null;
+        }
+        updateRoiHint();
+      }
+
+      function updateRoiHint() {
+        const zoneType = dom.roiZoneType.value;
+        const minPts = zoneType === "virtual_fence" ? 2 : 3;
+        const count = state.draftVertices.length;
+        dom.roiDirectionWrap.style.display = zoneType === "virtual_fence" ? "inline-flex" : "none";
+        dom.roiVertexHint.textContent =
+          "Click map to add vertices (" + count + " placed, min " + minPts + ")";
+      }
+
+      async function saveDraftRoi() {
+        const camId = dom.roiCamSelect.value;
+        const zoneType = dom.roiZoneType.value;
+        const minPts = zoneType === "virtual_fence" ? 2 : 3;
+        if (!camId) {
+          showToast("Select a target camera before saving ROI", "error");
+          return;
+        }
+        if (state.draftVertices.length < minPts) {
+          showToast(
+            zoneType + " requires at least " + minPts + " vertices (have " + state.draftVertices.length + ")",
+            "error"
+          );
+          return;
+        }
+
+        const customId = dom.roiZoneId.value.trim();
+        const zoneId = customId || zoneType + "_" + Date.now();
+        const camObj = (state.topology.cameras || []).find((c) => c.cam_id === camId);
+        const existingRois = camObj && Array.isArray(camObj.rois) ? camObj.rois : [];
+
+        const newRoi = {
+          zone_id: zoneId,
+          zone_type: zoneType,
+          coord_space: "world",
+          vertices: state.draftVertices.map((pt) => [
+            Number(pt[0].toFixed(3)),
+            Number(pt[1].toFixed(3))
+          ]),
+          enabled: true,
+          params: zoneType === "virtual_fence" ? { direction: dom.roiDirection.value } : {}
+        };
+
+        const mergedRois = existingRois.filter((r) => r.zone_id !== zoneId);
+        mergedRois.push(newRoi);
+
+        dom.btnSaveRoi.disabled = true;
+        try {
+          const url = "/api/v1/cameras/" + encodeURIComponent(camId) + "/rois";
+          const res = await fetch(url, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ rois: mergedRois })
+          });
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          await fetchTopology(false);
+          dom.roiZoneId.value = "";
+          setDrawMode(false);
+          showToast("Saved ROI " + zoneId + " on " + camId, "ok");
+        } catch (err) {
+          showToast("Save ROI failed: " + err.message, "error");
+        } finally {
+          dom.btnSaveRoi.disabled = false;
+        }
+      }
+
+      function setWsBadge(mode, label) {
+        dom.wsPill.classList.remove("is-live", "is-reconnecting", "is-down");
+        dom.wsPill.classList.add(mode);
+        dom.wsStatusText.textContent = label;
+      }
+
+      function connectWebSocket() {
+        if (state.wsReconnectTimer !== null) {
+          window.clearTimeout(state.wsReconnectTimer);
+          state.wsReconnectTimer = null;
+        }
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const wsUrl = proto + "//" + window.location.host + "/ws/live-map";
+        const ws = new WebSocket(wsUrl);
+        state.ws = ws;
+
+        ws.onopen = () => {
+          state.wsReconnectAttempt = 0;
+          setWsBadge("is-live", "Live");
+          // Recover any alerts created while disconnected
+          fetchAlerts();
+        };
+
+        ws.onmessage = (event) => {
+          try {
+            const snap = JSON.parse(event.data);
+            if (Array.isArray(snap.active_tracks)) {
+              state.activeTracks = snap.active_tracks;
+              if (!state.hasAutoFitted && !state.userTransformedView) {
+                fitViewToBounds(true);
+              }
+            }
+            if (Array.isArray(snap.new_alerts) && snap.new_alerts.length > 0) {
+              mergeAlertList(snap.new_alerts);
+            } else {
+              updateCounters();
+            }
+          } catch (_err) {
+            // Ignore malformed WS frame
+          }
+        };
+
+        ws.onerror = () => {
+          setWsBadge("is-down", "Error");
+        };
+
+        ws.onclose = () => {
+          if (state.ws !== ws) {
+            return;
+          }
+          const delayMs = Math.min(15000, 1000 * Math.pow(2, state.wsReconnectAttempt));
+          state.wsReconnectAttempt += 1;
+          setWsBadge("is-reconnecting", "Retry " + Math.round(delayMs / 1000) + "s");
+          state.wsReconnectTimer = window.setTimeout(connectWebSocket, delayMs);
+        };
+      }
+
+      function pickGridStepMeters(scalePxPerM) {
+        const candidates = [1, 2, 5, 10, 20, 50, 100, 200];
+        for (const step of candidates) {
+          if (step * scalePxPerM >= 48) {
+            return step;
+          }
+        }
+        return 200;
+      }
+
+      function drawArrowHead(x, y, angleRad, size) {
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.rotate(angleRad);
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(-size, -size * 0.55);
+        ctx.lineTo(-size, size * 0.55);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawWorldGrid() {
+        const w = state.view.width;
+        const h = state.view.height;
+        const topLeft = screenToWorld(0, 0);
+        const botRight = screenToWorld(w, h);
+        const minX = Math.min(topLeft[0], botRight[0]);
+        const maxX = Math.max(topLeft[0], botRight[0]);
+        const minY = Math.min(topLeft[1], botRight[1]);
+        const maxY = Math.max(topLeft[1], botRight[1]);
+
+        const step = pickGridStepMeters(state.view.scale);
+        const startX = Math.floor(minX / step) * step;
+        const startY = Math.floor(minY / step) * step;
+
+        ctx.save();
+        ctx.lineWidth = 1;
+        ctx.font = "10px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+        ctx.fillStyle = "#475569";
+
+        for (let gx = startX; gx <= maxX; gx += step) {
+          const sx = worldToScreen(gx, 0)[0];
+          ctx.strokeStyle = Math.abs(gx) < 1e-6 ? "rgba(148, 163, 184, 0.25)" : "rgba(51, 65, 85, 0.35)";
+          ctx.beginPath();
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, h);
+          ctx.stroke();
+          ctx.fillText(gx.toFixed(0) + "m", sx + 3, h - 6);
+        }
+
+        for (let gy = startY; gy <= maxY; gy += step) {
+          const sy = worldToScreen(0, gy)[1];
+          ctx.strokeStyle = Math.abs(gy) < 1e-6 ? "rgba(148, 163, 184, 0.25)" : "rgba(51, 65, 85, 0.35)";
+          ctx.beginPath();
+          ctx.moveTo(0, sy);
+          ctx.lineTo(w, sy);
+          ctx.stroke();
+          ctx.fillText(gy.toFixed(0) + "m", 6, sy - 3);
+        }
+        ctx.restore();
+      }
+
+      function drawOverlapLinks() {
+        const cameras = state.topology.cameras || [];
+        const camById = new Map();
+        for (const c of cameras) {
+          camById.set(c.cam_id, c);
+        }
+        const pairs = state.topology.overlap_pairs || [];
+        ctx.save();
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.35)";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([6, 6]);
+        for (const pair of pairs) {
+          if (!Array.isArray(pair) || pair.length < 2) continue;
+          const a = camById.get(pair[0]);
+          const b = camById.get(pair[1]);
+          if (!a || !b || !isFinitePt(a.cam_origin_xyz) || !isFinitePt(b.cam_origin_xyz)) {
+            continue;
+          }
+          const pa = worldToScreen(a.cam_origin_xyz[0], a.cam_origin_xyz[1]);
+          const pb = worldToScreen(b.cam_origin_xyz[0], b.cam_origin_xyz[1]);
+          ctx.beginPath();
+          ctx.moveTo(pa[0], pa[1]);
+          ctx.lineTo(pb[0], pb[1]);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function drawRois() {
+        const cameras = state.topology.cameras || [];
+        const renderedWorldZoneIds = new Set();
+
+        for (const cam of cameras) {
+          for (const roi of cam.rois || []) {
+            if (roi.coord_space !== "world" || !Array.isArray(roi.vertices) || roi.vertices.length < 2) {
+              continue;
+            }
+            if (renderedWorldZoneIds.has(roi.zone_id)) {
+              continue;
+            }
+            renderedWorldZoneIds.add(roi.zone_id);
+
+            const palette = ZONE_COLORS[roi.zone_type] || ZONE_COLORS.restricted_zone;
+            const screenPts = roi.vertices.filter(isFinitePt).map((v) => worldToScreen(v[0], v[1]));
+            if (screenPts.length < 2) continue;
+
+            ctx.save();
+            ctx.globalAlpha = roi.enabled === false ? 0.35 : 1.0;
+            ctx.strokeStyle = palette.stroke;
+            ctx.fillStyle = palette.fill;
+            ctx.lineWidth = roi.zone_type === "virtual_fence" ? 3 : 2;
+            if (roi.enabled === false) {
+              ctx.setLineDash([5, 5]);
+            }
+
+            ctx.beginPath();
+            ctx.moveTo(screenPts[0][0], screenPts[0][1]);
+            for (let i = 1; i < screenPts.length; i += 1) {
+              ctx.lineTo(screenPts[i][0], screenPts[i][1]);
+            }
+            if (roi.zone_type !== "virtual_fence" && screenPts.length >= 3) {
+              ctx.closePath();
+              ctx.fill();
+            }
+            ctx.stroke();
+
+            if (roi.zone_type === "virtual_fence") {
+              const dir = (roi.params && roi.params.direction) || "any";
+              ctx.fillStyle = palette.stroke;
+              for (let i = 0; i < screenPts.length - 1; i += 1) {
+                const a = screenPts[i];
+                const b = screenPts[i + 1];
+                const dx = b[0] - a[0];
+                const dy = b[1] - a[1];
+                const len = Math.hypot(dx, dy);
+                if (len < 12) continue;
+                const mx = (a[0] + b[0]) / 2;
+                const my = (a[1] + b[1]) / 2;
+                // World right-hand normal corresponds to (-dy, dx) in screen coords
+                const nx = -dy / len;
+                const ny = dx / len;
+                const arrowLen = 14;
+
+                if (dir === "left_to_right" || dir === "any") {
+                  const tx = mx + nx * arrowLen;
+                  const ty = my + ny * arrowLen;
+                  ctx.beginPath();
+                  ctx.moveTo(mx, my);
+                  ctx.lineTo(tx, ty);
+                  ctx.stroke();
+                  drawArrowHead(tx, ty, Math.atan2(ny, nx), 7);
+                }
+                if (dir === "right_to_left" || dir === "any") {
+                  const tx = mx - nx * arrowLen;
+                  const ty = my - ny * arrowLen;
+                  ctx.beginPath();
+                  ctx.moveTo(mx, my);
+                  ctx.lineTo(tx, ty);
+                  ctx.stroke();
+                  drawArrowHead(tx, ty, Math.atan2(-ny, -nx), 7);
+                }
+              }
+            }
+
+            let cx = 0;
+            let cy = 0;
+            for (const sp of screenPts) {
+              cx += sp[0];
+              cy += sp[1];
+            }
+            cx /= screenPts.length;
+            cy /= screenPts.length;
+            ctx.fillStyle = palette.stroke;
+            ctx.font = "600 11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+            ctx.textAlign = "center";
+            ctx.fillText(roi.zone_id, cx, cy - 4);
+            ctx.restore();
+          }
+        }
+      }
+
+      function drawCameraOrigins() {
+        const cameras = state.topology.cameras || [];
+        ctx.save();
+        for (const cam of cameras) {
+          if (!isFinitePt(cam.cam_origin_xyz)) continue;
+          const sp = worldToScreen(cam.cam_origin_xyz[0], cam.cam_origin_xyz[1]);
+          ctx.fillStyle = "#0f172a";
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 2;
+
+          ctx.beginPath();
+          ctx.moveTo(sp[0], sp[1] - 8);
+          ctx.lineTo(sp[0] + 7, sp[1] + 6);
+          ctx.lineTo(sp[0] - 7, sp[1] + 6);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = "#bae6fd";
+          ctx.font = "700 11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+          ctx.textAlign = "center";
+          ctx.fillText(cam.cam_id, sp[0], sp[1] - 12);
+        }
+        ctx.restore();
+      }
+
+      function drawDraftRoi() {
+        if (!state.drawMode || state.draftVertices.length === 0) {
+          return;
+        }
+        const zoneType = dom.roiZoneType.value;
+        const palette = ZONE_COLORS[zoneType] || ZONE_COLORS.restricted_zone;
+        const pts = state.draftVertices.map((v) => worldToScreen(v[0], v[1]));
+
+        ctx.save();
+        ctx.strokeStyle = "#f8fafc";
+        ctx.fillStyle = palette.fill;
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 4]);
+
+        ctx.beginPath();
+        ctx.moveTo(pts[0][0], pts[0][1]);
+        for (let i = 1; i < pts.length; i += 1) {
+          ctx.lineTo(pts[i][0], pts[i][1]);
+        }
+        if (state.hoverWorld) {
+          const hp = worldToScreen(state.hoverWorld[0], state.hoverWorld[1]);
+          ctx.lineTo(hp[0], hp[1]);
+        }
+        if (zoneType !== "virtual_fence" && pts.length >= 3) {
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        for (let i = 0; i < pts.length; i += 1) {
+          ctx.fillStyle = palette.stroke;
+          ctx.strokeStyle = "#f8fafc";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(pts[i][0], pts[i][1], 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      function drawTracks(nowMs) {
+        state.trackHitboxes = [];
+        const confirmedIds = getConfirmedGlobalIds();
+        const pulse = 0.5 + 0.5 * Math.sin(nowMs / 210);
+
+        for (const track of state.activeTracks) {
+          const color = CLASS_COLORS[track.cls_name] || "#cbd5e1";
+          const trail = Array.isArray(track.trail) ? track.trail.filter(isFinitePt) : [];
+          if (trail.length >= 2) {
+            ctx.save();
+            ctx.lineWidth = 2;
+            for (let i = 1; i < trail.length; i += 1) {
+              const p0 = worldToScreen(trail[i - 1][0], trail[i - 1][1]);
+              const p1 = worldToScreen(trail[i][0], trail[i][1]);
+              const alpha = 0.12 + 0.7 * (i / trail.length);
+              ctx.strokeStyle = color;
+              ctx.globalAlpha = alpha;
+              ctx.beginPath();
+              ctx.moveTo(p0[0], p0[1]);
+              ctx.lineTo(p1[0], p1[1]);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          const headPt = isFinitePt(track.world_xy)
+            ? track.world_xy
+            : trail.length > 0
+              ? trail[trail.length - 1]
+              : null;
+          if (!headPt) continue;
+
+          const sp = worldToScreen(headPt[0], headPt[1]);
+          const isConfirmed = confirmedIds.has(track.global_id);
+          const isSelected = state.selectedGlobalId === track.global_id;
+
+          if (isConfirmed) {
+            ctx.save();
+            const haloRadius = 11 + pulse * 10;
+            ctx.strokeStyle = "rgba(239, 68, 68, " + (0.9 - pulse * 0.45).toFixed(2) + ")";
+            ctx.fillStyle = "rgba(239, 68, 68, " + (0.22 - pulse * 0.12).toFixed(2) + ")";
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(sp[0], sp[1], haloRadius, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          if (isSelected) {
+            ctx.save();
+            ctx.strokeStyle = "#f8fafc";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(sp[0], sp[1], 10, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          ctx.save();
+          ctx.fillStyle = color;
+          ctx.strokeStyle = "#080c14";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(sp[0], sp[1], 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = "#f8fafc";
+          ctx.font = "600 10px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+          ctx.textAlign = "left";
+          ctx.fillText(track.global_id + " (" + track.cls_name + ")", sp[0] + 9, sp[1] + 3);
+          ctx.restore();
+
+          state.trackHitboxes.push({
+            global_id: track.global_id,
+            sx: sp[0],
+            sy: sp[1],
+            radius: 14
+          });
+        }
+      }
+
+      function renderLoop(nowMs) {
+        ctx.clearRect(0, 0, state.view.width, state.view.height);
+        drawWorldGrid();
+        drawOverlapLinks();
+        drawRois();
+        drawCameraOrigins();
+        drawDraftRoi();
+        drawTracks(nowMs);
+        window.requestAnimationFrame(renderLoop);
+      }
+
+      function getCanvasLocalPoint(ev) {
+        const rect = dom.canvas.getBoundingClientRect();
+        return [ev.clientX - rect.left, ev.clientY - rect.top];
+      }
+
+      function findHitTrack(sx, sy) {
+        let best = null;
+        let bestDist = Infinity;
+        for (const hb of state.trackHitboxes) {
+          const d = Math.hypot(sx - hb.sx, sy - hb.sy);
+          if (d <= hb.radius && d < bestDist) {
+            bestDist = d;
+            best = hb.global_id;
+          }
+        }
+        return best;
+      }
+
+      function attachListeners() {
+        dom.filterRuleType.addEventListener("change", () => {
+          state.filterRuleType = dom.filterRuleType.value;
+          fetchAlerts();
+        });
+
+        dom.filterState.addEventListener("change", () => {
+          state.filterState = dom.filterState.value;
+          fetchAlerts();
+        });
+
+        dom.btnResetView.addEventListener("click", () => {
+          state.userTransformedView = false;
+          fitViewToBounds(true);
+        });
+
+        dom.btnDrawRoi.addEventListener("click", () => {
+          setDrawMode(!state.drawMode);
+        });
+
+        dom.btnCancelRoi.addEventListener("click", () => {
+          setDrawMode(false);
+        });
+
+        dom.roiZoneType.addEventListener("change", updateRoiHint);
+
+        dom.btnUndoVertex.addEventListener("click", () => {
+          state.draftVertices.pop();
+          updateRoiHint();
+        });
+
+        dom.btnClearVertices.addEventListener("click", () => {
+          state.draftVertices = [];
+          updateRoiHint();
+        });
+
+        dom.btnSaveRoi.addEventListener("click", saveDraftRoi);
+
+        dom.canvas.addEventListener("pointerdown", (ev) => {
+          const pt = getCanvasLocalPoint(ev);
+          state.dragging = true;
+          state.dragMoved = false;
+          state.dragStartX = pt[0];
+          state.dragStartY = pt[1];
+          state.panStartX = state.view.panX;
+          state.panStartY = state.view.panY;
+          if (!state.drawMode || ev.button !== 0 || ev.shiftKey) {
+            dom.canvas.classList.add("is-dragging");
+          }
+        });
+
+        dom.canvas.addEventListener("pointermove", (ev) => {
+          const pt = getCanvasLocalPoint(ev);
+          const world = screenToWorld(pt[0], pt[1]);
+          state.hoverWorld = world;
+          dom.hudCursor.textContent =
+            "World: " + world[0].toFixed(1) + ", " + world[1].toFixed(1) + " m";
+
+          if (!state.dragging) return;
+          const dx = pt[0] - state.dragStartX;
+          const dy = pt[1] - state.dragStartY;
+          if (Math.hypot(dx, dy) > 4) {
+            state.dragMoved = true;
+          }
+          if (state.dragMoved && (!state.drawMode || ev.buttons !== 1 || ev.shiftKey)) {
+            state.userTransformedView = true;
+            state.view.panX = state.panStartX + dx;
+            state.view.panY = state.panStartY + dy;
+          }
+        });
+
+        dom.canvas.addEventListener("pointerup", (ev) => {
+          const pt = getCanvasLocalPoint(ev);
+          const wasMoved = state.dragMoved;
+          state.dragging = false;
+          dom.canvas.classList.remove("is-dragging");
+
+          if (wasMoved || ev.button !== 0) {
+            return;
+          }
+
+          if (state.drawMode && !ev.shiftKey) {
+            const worldPt = screenToWorld(pt[0], pt[1]);
+            state.draftVertices.push(worldPt);
+            updateRoiHint();
+            return;
+          }
+
+          const hitGlobalId = findHitTrack(pt[0], pt[1]);
+          if (hitGlobalId) {
+            inspectGlobalTrack(hitGlobalId, null);
+          }
+        });
+
+        dom.canvas.addEventListener("pointerleave", () => {
+          state.dragging = false;
+          state.hoverWorld = null;
+          dom.canvas.classList.remove("is-dragging");
+        });
+
+        dom.canvas.addEventListener(
+          "wheel",
+          (ev) => {
+            ev.preventDefault();
+            const pt = getCanvasLocalPoint(ev);
+            const before = screenToWorld(pt[0], pt[1]);
+            const factor = ev.deltaY < 0 ? 1.14 : 1 / 1.14;
+            const nextScale = Math.max(0.25, Math.min(200, state.view.scale * factor));
+            state.userTransformedView = true;
+            state.view.scale = nextScale;
+            const after = worldToScreen(before[0], before[1]);
+            state.view.panX += pt[0] - after[0];
+            state.view.panY += pt[1] - after[1];
+            updateZoomHud();
+          },
+          { passive: false }
+        );
+
+        const ro = new ResizeObserver(() => {
+          syncCanvasSize();
+        });
+        ro.observe(dom.mapPane);
+      }
+
+      async function boot() {
+        syncCanvasSize();
+        attachListeners();
+        renderAlertsFeed();
+        renderTrackInspector();
+        updateRoiHint();
+        await Promise.all([fetchTopology(true), fetchAlerts()]);
+        connectWebSocket();
+        window.requestAnimationFrame(renderLoop);
+      }
+
+      boot();
+    })();
+  </script>
 </body>
 </html>
