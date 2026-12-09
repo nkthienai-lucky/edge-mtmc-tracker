@@ -1459,6 +1459,31 @@ def _extract_edge_sample(edge_prom_text: str, cam_ids: Sequence[str]) -> tuple[d
     return edge_fps_by_cam, avg_fps, payload_bytes
 
 
+async def _scrape_soak_sample(
+    edge_client: httpx.AsyncClient,
+    central_client: httpx.AsyncClient,
+) -> tuple[httpx.Response, httpx.Response, httpx.Response]:
+    """Fetch edge /metrics plus central /metrics and /health with 1-retry on transient socket errors."""
+    for attempt in range(2):
+        try:
+            edge_resp, central_m_resp, central_h_resp = await asyncio.gather(
+                edge_client.get("/metrics"),
+                central_client.get("/metrics"),
+                central_client.get("/health"),
+            )
+            edge_resp.raise_for_status()
+            central_m_resp.raise_for_status()
+            if central_h_resp.status_code not in (200, 503):
+                central_h_resp.raise_for_status()
+            return edge_resp, central_m_resp, central_h_resp
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError):
+            if attempt == 0:
+                await asyncio.sleep(0.05)
+                continue
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 async def _run_soak_async(
     *,
     edge_config: Path,
@@ -1570,7 +1595,11 @@ async def _run_soak_async(
         else:
             active_central_url = central_url.rstrip("/")
 
-        async with httpx.AsyncClient(base_url=active_central_url, timeout=10.0) as central_client:
+        async with httpx.AsyncClient(
+            base_url=active_central_url,
+            timeout=10.0,
+            headers={"Connection": "close"},
+        ) as central_client:
             deadline = time.monotonic() + 15.0
             while time.monotonic() < deadline:
                 if server_task is not None and server_task.done():
@@ -1656,7 +1685,11 @@ async def _run_soak_async(
             samples: list[dict[str, Any]] = []
             t_start = time.monotonic()
             next_sample = t_start
-            async with httpx.AsyncClient(base_url=active_edge_url, timeout=10.0) as edge_client:
+            async with httpx.AsyncClient(
+                base_url=active_edge_url,
+                timeout=10.0,
+                headers={"Connection": "close"},
+            ) as edge_client:
                 while True:
                     now = time.monotonic()
                     elapsed = now - t_start
@@ -1664,15 +1697,9 @@ async def _run_soak_async(
                         await worker_task
                         raise RuntimeError("EdgeWorker exited unexpectedly during soak")
 
-                    edge_resp, central_m_resp, central_h_resp = await asyncio.gather(
-                        edge_client.get("/metrics"),
-                        central_client.get("/metrics"),
-                        central_client.get("/health"),
+                    edge_resp, central_m_resp, central_h_resp = await _scrape_soak_sample(
+                        edge_client, central_client
                     )
-                    edge_resp.raise_for_status()
-                    central_m_resp.raise_for_status()
-                    if central_h_resp.status_code not in (200, 503):
-                        central_h_resp.raise_for_status()
                     edge_fps_by_cam, avg_fps, payload_bytes = _extract_edge_sample(
                         edge_resp.text, cam_ids
                     )

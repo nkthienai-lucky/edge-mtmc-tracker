@@ -1982,3 +1982,388 @@ def test_bench_run_batch_loop_reads_sources_concurrently_preserving_order() -> N
     assert res["batch_size"] == 4
 
 
+def test_read_exact_frame_into_split_full_partial_and_read_fallback() -> None:
+    """_read_exact_frame_into handles split readinto chunks, full frames, partial EOF, and read-only fallback."""
+    from edge.ingest import _read_exact_frame_into
+
+    height, width = 4, 6
+    frame_bytes = height * width * 3
+    expected = np.arange(frame_bytes, dtype=np.uint8).reshape((height, width, 3))
+    raw_bytes = expected.tobytes()
+
+    class _ReadIntoPipe:
+        def __init__(self, chunks: list[bytes | None]) -> None:
+            self._chunks = list(chunks)
+            self._idx = 0
+            self.read_called = False
+
+        def readinto(self, buf: memoryview) -> int | None:
+            if self._idx >= len(self._chunks):
+                return 0
+            chunk = self._chunks[self._idx]
+            self._idx += 1
+            if chunk is None:
+                return None
+            n = min(len(buf), len(chunk))
+            buf[:n] = chunk[:n]
+            return n
+
+        def read(self, _n: int = -1) -> bytes:
+            self.read_called = True
+            return b""
+
+    # 1. Split readinto chunks (including None transient non-blocking return)
+    split_pipe = _ReadIntoPipe([raw_bytes[:11], None, raw_bytes[11:37], raw_bytes[37:]])
+    arr_split, n_split = _read_exact_frame_into(split_pipe, height, width)  # type: ignore[arg-type]
+    assert split_pipe.read_called is False
+    assert n_split == frame_bytes
+    assert arr_split is not None
+    assert arr_split.shape == (height, width, 3)
+    assert arr_split.dtype == np.uint8
+    assert np.array_equal(arr_split, expected)
+
+    # 2. Full exact frame in single readinto call
+    full_pipe = _ReadIntoPipe([raw_bytes])
+    arr_full, n_full = _read_exact_frame_into(full_pipe, height, width)  # type: ignore[arg-type]
+    assert n_full == frame_bytes
+    assert arr_full is not None
+    assert np.array_equal(arr_full, expected)
+
+    # 3. Partial frame on EOF and immediate EOF
+    partial_pipe = _ReadIntoPipe([raw_bytes[:10]])
+    arr_partial, n_partial = _read_exact_frame_into(partial_pipe, height, width)  # type: ignore[arg-type]
+    assert arr_partial is None
+    assert n_partial == 10
+
+    eof_pipe = _ReadIntoPipe([])
+    arr_eof, n_eof = _read_exact_frame_into(eof_pipe, height, width)  # type: ignore[arg-type]
+    assert arr_eof is None
+    assert n_eof == 0
+
+    # 4. Mock reader without readinto falls back to _read_exact_frame
+    read_only_ok = _FakePipe([raw_bytes[:19], raw_bytes[19:]])
+    arr_fb, n_fb = _read_exact_frame_into(read_only_ok, height, width)  # type: ignore[arg-type]
+    assert n_fb == frame_bytes
+    assert arr_fb is not None
+    assert np.array_equal(arr_fb, expected)
+
+    read_only_partial = _FakePipe([raw_bytes[:9]])
+    arr_fb_part, n_fb_part = _read_exact_frame_into(read_only_partial, height, width)  # type: ignore[arg-type]
+    assert arr_fb_part is None
+    assert n_fb_part == 9
+
+
+def test_frame_ring_buffer_cycles_slots_and_releases_and_out_buf(monkeypatch) -> None:
+    """_FrameRingBuffer cycles slots, wraps cleanly, clears references, falls back on CPU, and _read_exact_frame_into writes into out_buf."""
+    import sys
+    from types import ModuleType
+
+    from edge.ingest import _FrameRingBuffer, _read_exact_frame_into
+
+    ring = _FrameRingBuffer(slots=4, height=8, width=10, prefer_pinned=False)
+    seen = [ring.next_buffer() for _ in range(4)]
+    assert len({id(b) for b in seen}) == 4
+    for buf in seen:
+        assert buf.shape == (8, 10, 3)
+        assert buf.dtype == np.uint8
+
+    # Wraps around cleanly on call slots + 1
+    assert ring.next_buffer() is seen[0]
+    assert ring.next_buffer() is seen[1]
+
+    # _read_exact_frame_into writes directly into supplied out_buf (both readinto and read-only fallback)
+    frame_bytes = 8 * 10 * 3
+    expected = np.arange(frame_bytes, dtype=np.uint8).reshape((8, 10, 3))
+    raw_bytes = expected.tobytes()
+
+    class _ReadIntoPipe:
+        def __init__(self, data: bytes) -> None:
+            self._data = data
+            self._done = False
+
+        def readinto(self, mv: memoryview) -> int:
+            if self._done:
+                return 0
+            self._done = True
+            n = min(len(mv), len(self._data))
+            mv[:n] = self._data[:n]
+            return n
+
+    target_buf = ring.next_buffer()
+    arr_direct, n_direct = _read_exact_frame_into(
+        _ReadIntoPipe(raw_bytes), 8, 10, out_buf=target_buf  # type: ignore[arg-type]
+    )
+    assert n_direct == frame_bytes
+    assert arr_direct is target_buf
+    assert np.array_equal(target_buf, expected)
+
+    # Read-only fallback also populates supplied out_buf in place
+    target_buf_fb = ring.next_buffer()
+    arr_fb, n_fb = _read_exact_frame_into(
+        _FakePipe([raw_bytes[:50], raw_bytes[50:]]), 8, 10, out_buf=target_buf_fb  # type: ignore[arg-type]
+    )
+    assert n_fb == frame_bytes
+    assert arr_fb is target_buf_fb
+    assert np.array_equal(target_buf_fb, expected)
+
+    # clear() releases references
+    ring.clear()
+    assert ring._buffers == []
+    assert ring._tensors == []
+
+    # prefer_pinned=True falls back gracefully to CPU when CUDA is unavailable
+    fake_torch_no_cuda = ModuleType("torch")
+    fake_torch_no_cuda.cuda = SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_no_cuda)
+    ring_fallback = _FrameRingBuffer(slots=2, height=4, width=6, prefer_pinned=True)
+    assert ring_fallback._tensors == []
+    assert len(ring_fallback._buffers) == 2
+    assert ring_fallback.next_buffer().shape == (4, 6, 3)
+    ring_fallback.clear()
+
+    # prefer_pinned=True uses pinned tensors when CUDA is available
+    created_pins: list[tuple[tuple[int, ...], object, bool]] = []
+
+    class _FakePinnedTensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self._arr = np.zeros(shape, dtype=np.uint8)
+
+        def numpy(self) -> np.ndarray:
+            return self._arr
+
+    def _fake_empty(shape: tuple[int, ...], *, dtype: object = None, pin_memory: bool = False) -> _FakePinnedTensor:
+        created_pins.append((shape, dtype, pin_memory))
+        return _FakePinnedTensor(shape)
+
+    fake_torch_cuda = ModuleType("torch")
+    fake_torch_cuda.uint8 = "uint8"  # type: ignore[attr-defined]
+    fake_torch_cuda.empty = _fake_empty  # type: ignore[attr-defined]
+    fake_torch_cuda.cuda = SimpleNamespace(is_available=lambda: True)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch_cuda)
+
+    ring_pinned = _FrameRingBuffer(slots=3, height=4, width=5, prefer_pinned=True)
+    assert len(ring_pinned._tensors) == 3
+    assert len(ring_pinned._buffers) == 3
+    assert all(pin is True and shape == (4, 5, 3) for shape, _dt, pin in created_pins)
+    b0 = ring_pinned.next_buffer()
+    assert b0 is ring_pinned._tensors[0].numpy()
+    ring_pinned.clear()
+    assert ring_pinned._tensors == []
+    assert ring_pinned._buffers == []
+
+
+def test_ffmpeg_nvdec_rtsp_source_depth2_fifo_absorbs_burst_and_drops_oldest() -> None:
+    """FFmpegNVDECRTSPSource depth-2 queue preserves 2 burst frames FIFO, drops oldest on 3rd, and clears cleanly."""
+    frame1 = _make_bgr_bytes(8, 6, 11)
+    frame2 = _make_bgr_bytes(8, 6, 22)
+    frame3 = _make_bgr_bytes(8, 6, 33)
+
+    src = FFmpegNVDECRTSPSource("C01", "rtsp://127.0.0.1:8554/C01", fallback_to_opencv=False)
+    # 1. Push 2 frames back-to-back through _consume_ffmpeg_stdout (gated before EOF so thread stays alive or wait until consumed)
+    consumed_3 = threading.Event()
+
+    class _BurstPipe(_FakePipe):
+        def read(self, n: int = -1) -> bytes:
+            if self._idx == 2 and not consumed_3.is_set():
+                # Pause after 2 frames so test can read FIFO [11, 22] or test 3-frame drop-oldest
+                consumed_3.wait(timeout=2.0)
+            return super().read(n)
+
+    proc2 = _FakePopen(["ffmpeg"], stdout_chunks=[], returncode=0)
+    proc2.stdout = _BurstPipe([frame1, frame2], block_on_empty=True)  # type: ignore[assignment]
+    # Use _consume_ffmpeg_stdout directly in a thread to control exact burst arrival
+    t = threading.Thread(
+        target=src._consume_ffmpeg_stdout,
+        args=(proc2,),
+        kwargs={"width": 8, "height": 6, "fps": 30.0},
+        daemon=True,
+    )
+    t.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with src._lock:
+                if len(src._frame_queue) == 2:
+                    break
+            time.sleep(0.005)
+        assert len(src._frame_queue) == 2
+
+        pkt1 = src.read()
+        pkt2 = src.read()
+        assert pkt1 is not None and int(pkt1.image_bgr[0, 0, 0]) == 11
+        assert pkt2 is not None and int(pkt2.image_bgr[0, 0, 0]) == 22
+        assert src.read() is None
+    finally:
+        consumed_3.set()
+        src._stop_event.set()
+        proc2.stdout.close()
+        t.join(timeout=2.0)
+
+    # 2. Push 3 frames before any read(): drops oldest (11), yields 22 then 33
+    src._stop_event.clear()
+    src._clear_latest_frame()
+    proc3 = _FakePopen(["ffmpeg"], stdout_chunks=[frame1, frame2, frame3], block_stdout_on_empty=True)
+    t3 = threading.Thread(
+        target=src._consume_ffmpeg_stdout,
+        args=(proc3,),
+        kwargs={"width": 8, "height": 6, "fps": 30.0},
+        daemon=True,
+    )
+    t3.start()
+    try:
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            with src._lock:
+                if src._frame_seq >= 3 and len(src._frame_queue) == 2:
+                    break
+            time.sleep(0.005)
+        with src._lock:
+            assert src._frame_seq >= 3
+            assert len(src._frame_queue) == 2
+
+        p_a = src.read()
+        p_b = src.read()
+        assert p_a is not None and int(p_a.image_bgr[0, 0, 0]) == 22
+        assert p_b is not None and int(p_b.image_bgr[0, 0, 0]) == 33
+        assert src.read() is None
+    finally:
+        src._stop_event.set()
+        proc3.stdout.close()
+        t3.join(timeout=2.0)
+
+    # 3. _clear_latest_frame() empties the queue
+    with src._lock:
+        src._frame_queue.append(
+            FramePacket(cam_id="C01", frame_id=99, ts_ms=100, fps=30.0, image_bgr=np.zeros((6, 8, 3), dtype=np.uint8))
+        )
+    src._clear_latest_frame()
+    assert src.read() is None
+
+
+def test_bench_soak_scrape_uses_connection_close_and_retries_transient_error(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """_run_soak_async sends Connection: close and recovers via 1-retry on RemoteProtocolError / ReadError."""
+    import asyncio
+
+    import httpx
+
+    from eval import bench_edge
+
+    cfg_dir = tmp_path / "edge_cfg"
+    cfg_dir.mkdir()
+    edge_cfg = cfg_dir / "edge.yaml"
+    edge_cfg.write_text(
+        yaml.safe_dump(
+            {
+                "nats": {"url": "nats://127.0.0.1:4222"},
+                "cameras": [{"cam_id": "C01", "rtsp_url": "rtsp://127.0.0.1:8554/C01"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_client_headers: list[tuple[str, dict[str, str]]] = []
+    edge_metrics_calls = 0
+    health_calls = 0
+
+    class _FakeAsyncClient:
+        def __init__(self, *, base_url: str, headers: dict[str, str] | None = None, **_kwargs) -> None:
+            self.base_url = str(base_url)
+            seen_client_headers.append((self.base_url, dict(headers or {})))
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def get(self, path: str) -> httpx.Response:
+            nonlocal edge_metrics_calls, health_calls
+            req = httpx.Request("GET", f"{self.base_url}{path}")
+            if "19101" in self.base_url and path == "/metrics":
+                edge_metrics_calls += 1
+                if edge_metrics_calls == 1:
+                    raise httpx.RemoteProtocolError(
+                        "Server disconnected without sending a response.", request=req
+                    )
+                return httpx.Response(
+                    200,
+                    text='edge_fps{cam_id="C01"} 30.0\npayload_bytes_total 1024\n',
+                    request=req,
+                )
+            if path == "/health":
+                health_calls += 1
+                # Call 1 is startup /health check; Call 2 is sample 1; Call 3 is sample 1 retry (ok);
+                # Call 4 is sample 2 -> inject ReadError -> Call 5 is sample 2 retry (ok).
+                if health_calls == 4:
+                    raise httpx.ReadError("Connection reset by peer", request=req)
+                return httpx.Response(
+                    200,
+                    json={"status": "ok", "gallery_size": 2, "active_global_tracks": 1},
+                    request=req,
+                )
+            if path == "/metrics":
+                return httpx.Response(
+                    200,
+                    text=(
+                        'mtmc_keyframe_process_duration_seconds_bucket{le="0.01"} 5\n'
+                        'mtmc_keyframe_process_duration_seconds_bucket{le="+Inf"} 5\n'
+                        "central_rss_mb 120.0\nactive_global_tracks 1\n"
+                    ),
+                    request=req,
+                )
+            raise AssertionError(f"Unexpected GET {self.base_url}{path}")
+
+    class _FakeEdgeWorker:
+        def __init__(self) -> None:
+            self.metrics_port = 19101
+
+        @classmethod
+        def from_config(cls, _path: Path, **_kwargs) -> _FakeEdgeWorker:
+            return cls()
+
+        async def run(self, stop_event: asyncio.Event) -> None:
+            await stop_event.wait()
+
+        async def stop(self) -> None:
+            return None
+
+    import edge.main as edge_main
+
+    monkeypatch.setattr(edge_main, "EdgeWorker", _FakeEdgeWorker)
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    monkeypatch.setattr(bench_edge, "_probe_rtsp_ready", lambda _url: True)
+    monkeypatch.setattr(bench_edge, "_safe_read_gpu_vram_mb", lambda: 1800.0)
+
+    out_file = tmp_path / "soak_retry.json"
+    res = asyncio.run(
+        bench_edge._run_soak_async(
+            edge_config=edge_cfg,
+            duration_sec=0.12,
+            sample_interval_sec=0.05,
+            warmup_sec=0.0,
+            central_url="http://127.0.0.1:8000",
+            edge_metrics_url=None,
+            nats_url_override=None,
+            qdrant_url_override=None,
+            rtsp_base_override=None,
+            spawn_streams=False,
+            results_dir=tmp_path / "res",
+            out_path=out_file,
+            logger=bench_edge.get_logger("eval.bench_edge", stream=io.StringIO()),
+        )
+    )
+
+    assert len(res["samples"]) >= 2
+    assert edge_metrics_calls >= 4
+    assert health_calls >= 5
+    assert len(seen_client_headers) == 2
+    for _url, hdrs in seen_client_headers:
+        assert {k.lower(): v.lower() for k, v in hdrs.items()}.get("connection") == "close"
+    assert hasattr(bench_edge, "_scrape_soak_sample")
+
+
+
+

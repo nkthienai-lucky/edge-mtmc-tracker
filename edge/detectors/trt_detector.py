@@ -99,6 +99,79 @@ def _validate_frame(frame: np.ndarray, idx: int) -> tuple[int, int]:
     return int(frame.shape[0]), int(frame.shape[1])
 
 
+def _xywh_to_finite_xyxy(
+    boxes_xywh: Any,
+    scores: Any,
+    canonical_cls: Any,
+    torch_mod: Any,
+    b_idx: Any | None = None,
+) -> tuple[Any, Any, Any, Any | None]:
+    """Convert xywh boxes to float32 xyxy and filter non-finite rows with CV_MODEL_005 warning."""
+    boxes_f32 = boxes_xywh.to(dtype=torch_mod.float32)
+    scores_f32 = scores.to(dtype=torch_mod.float32)
+    half_w = boxes_f32[:, 2] * 0.5
+    half_h = boxes_f32[:, 3] * 0.5
+    boxes_xyxy = torch_mod.stack(
+        (
+            boxes_f32[:, 0] - half_w,
+            boxes_f32[:, 1] - half_h,
+            boxes_f32[:, 0] + half_w,
+            boxes_f32[:, 1] + half_h,
+        ),
+        dim=1,
+    )
+    finite_t = torch_mod.isfinite(boxes_xyxy).all(dim=1) & torch_mod.isfinite(scores_f32)
+    if not bool(finite_t.all()):
+        dropped = int((~finite_t).sum().item())
+        logger.warning(
+            "%s: dropped %d non-finite detection box(es) before NMS",
+            ErrorCode.CV_MODEL_005.value,
+            dropped,
+        )
+        boxes_xyxy = boxes_xyxy[finite_t]
+        scores_f32 = scores_f32[finite_t]
+        canonical_cls = canonical_cls[finite_t]
+        if b_idx is not None:
+            b_idx = b_idx[finite_t]
+    return boxes_xyxy, scores_f32, canonical_cls, b_idx
+
+
+def _package_image_detection(
+    xyxy_np: np.ndarray,
+    conf_np: np.ndarray,
+    cls_np: np.ndarray,
+    geom: tuple[int, int, int, int, float, float],
+) -> Detection:
+    """Un-letterbox, clip to original image bounds, drop non-finite boxes, and package Detection."""
+    if xyxy_np.shape[0] == 0:
+        return empty_detection()
+    orig_h, orig_w, pad_y, pad_x, gain_y, gain_x = geom
+    scaled = xyxy_np.astype(np.float32, copy=True)
+    scaled[:, 0::2] = np.clip((scaled[:, 0::2] - pad_x) / gain_x, 0.0, float(orig_w))
+    scaled[:, 1::2] = np.clip((scaled[:, 1::2] - pad_y) / gain_y, 0.0, float(orig_h))
+    conf_f32 = conf_np.astype(np.float32, copy=False)
+    cls_i32 = cls_np.astype(np.int32, copy=False)
+
+    finite_np = np.isfinite(scaled).all(axis=1) & np.isfinite(conf_f32)
+    if not bool(np.all(finite_np)):
+        logger.warning(
+            "%s: dropped %d non-finite scaled detection box(es)",
+            ErrorCode.CV_MODEL_005.value,
+            int((~finite_np).sum()),
+        )
+        scaled = scaled[finite_np]
+        conf_f32 = conf_f32[finite_np]
+        cls_i32 = cls_i32[finite_np]
+
+    if len(scaled) == 0:
+        return empty_detection()
+    return Detection(
+        xyxy=np.ascontiguousarray(scaled, dtype=np.float32),
+        conf=np.ascontiguousarray(conf_f32, dtype=np.float32),
+        cls_id=np.ascontiguousarray(cls_i32, dtype=np.int32),
+    )
+
+
 class TrtDetector(BaseDetector):
     """Decoupled TensorRT 10.x YOLO detector emitting canonical 6-class detections."""
 
@@ -145,6 +218,8 @@ class TrtDetector(BaseDetector):
             or self._runner.meta.input_shapes["max"][0]
         )
         self._coco_lookup_cache: dict[tuple[str, int], Any] = {}
+        self._gpu_u8_buf: Any = None
+        self._gpu_u8_key: tuple[str, int, int] | None = None
 
     def cache_metadata(self) -> dict[str, Any]:
         """Return cache-invalidating metadata dictionary for this TensorRT detector."""
@@ -211,6 +286,7 @@ class TrtDetector(BaseDetector):
 
         import torch.nn.functional as F
 
+        shapes = [_validate_frame(frame, idx) for idx, frame in enumerate(chunk)]
         target_device = str(getattr(self._runner, "device", self._device))
         batch_t = torch_mod.full(
             (len(chunk), 3, imgsz, imgsz),
@@ -218,7 +294,6 @@ class TrtDetector(BaseDetector):
             dtype=torch_mod.float32,
             device=target_device,
         )
-        shapes = [_validate_frame(frame, idx) for idx, frame in enumerate(chunk)]
         if not shapes:
             return batch_t, geom_list
 
@@ -229,9 +304,34 @@ class TrtDetector(BaseDetector):
             )
             geom = (orig_h, orig_w, pad_y, pad_x, gain_y, gain_x)
             geom_list.extend([geom] * len(chunk))
-            stacked_np = np.ascontiguousarray(np.stack(chunk, axis=0))
-            t = torch_mod.from_numpy(stacked_np).to(device=target_device)
-            t = t.flip(-1).permute(0, 3, 1, 2).to(dtype=torch_mod.float32) * (1.0 / 255.0)
+
+            buf_key = (target_device, orig_h, orig_w)
+            gpu_u8_full = self._gpu_u8_buf
+            if (
+                gpu_u8_full is None
+                or self._gpu_u8_key != buf_key
+                or int(gpu_u8_full.shape[0]) < len(chunk)
+            ):
+                gpu_u8_full = torch_mod.empty(
+                    (len(chunk), orig_h, orig_w, 3),
+                    dtype=torch_mod.uint8,
+                    device=target_device,
+                )
+                self._gpu_u8_buf = gpu_u8_full
+                self._gpu_u8_key = buf_key
+            gpu_u8 = gpu_u8_full[: len(chunk)]
+
+            is_cuda = target_device.startswith("cuda")
+            for idx, frame in enumerate(chunk):
+                contig = frame if frame.flags.c_contiguous else np.ascontiguousarray(frame)
+                src_t = torch_mod.from_numpy(contig)
+                if hasattr(gpu_u8[idx], "copy_"):
+                    gpu_u8[idx].copy_(src_t, non_blocking=is_cuda)
+                else:
+                    gpu_u8[idx] = src_t.to(device=target_device)
+
+            work_dtype = torch_mod.float16 if is_cuda else torch_mod.float32
+            t = gpu_u8.permute(0, 3, 1, 2).to(dtype=work_dtype)
             if (new_h, new_w) != (orig_h, orig_w):
                 t = F.interpolate(
                     t,
@@ -240,7 +340,9 @@ class TrtDetector(BaseDetector):
                     align_corners=False,
                     antialias=False,
                 )
-            batch_t[:, :, pad_y : pad_y + new_h, pad_x : pad_x + new_w] = t
+            batch_t[:, :, pad_y : pad_y + new_h, pad_x : pad_x + new_w] = (
+                t.flip(1).to(dtype=torch_mod.float32).mul_(1.0 / 255.0)
+            )
             return batch_t, geom_list
 
         for idx, (frame, (orig_h, orig_w)) in enumerate(zip(chunk, shapes, strict=True)):
@@ -290,8 +392,58 @@ class TrtDetector(BaseDetector):
                     coco_lookup[coco_id] = canonical_id
             self._coco_lookup_cache[cache_key] = coco_lookup
 
+        if hasattr(tv_ops, "batched_nms") and hasattr(preds, "nonzero"):
+            scores, coco_cls = preds[:, :, 4:].max(dim=2)
+            canonical_cls = coco_lookup[coco_cls]
+            valid_mask = (scores > self._conf_floor) & (canonical_cls >= 0)
+            nz = valid_mask.nonzero(as_tuple=False)
+            if int(nz.numel()) == 0:
+                return [empty_detection() for _ in geom_list]
+
+            b_idx = nz[:, 0]
+            n_idx = nz[:, 1]
+            boxes_xywh = preds[b_idx, n_idx, :4]
+            sel_scores = scores[b_idx, n_idx]
+            sel_cls = canonical_cls[b_idx, n_idx]
+
+            max_total = _MAX_NMS_BOXES * len(geom_list)
+            if int(sel_scores.numel()) > max_total:
+                top_idx = sel_scores.argsort(descending=True)[:max_total]
+                b_idx = b_idx[top_idx]
+                boxes_xywh = boxes_xywh[top_idx]
+                sel_scores = sel_scores[top_idx]
+                sel_cls = sel_cls[top_idx]
+
+            boxes_xyxy, sel_scores, sel_cls, b_idx = _xywh_to_finite_xyxy(
+                boxes_xywh, sel_scores, sel_cls, torch_mod, b_idx=b_idx
+            )
+            assert b_idx is not None
+            if boxes_xyxy.shape[0] == 0:
+                return [empty_detection() for _ in geom_list]
+
+            nms_idxs = b_idx if self._agnostic_nms else (b_idx * 1024 + sel_cls)
+            keep = tv_ops.batched_nms(boxes_xyxy, sel_scores, nms_idxs, self._iou)
+            if int(keep.numel()) == 0:
+                return [empty_detection() for _ in geom_list]
+
+            keep_b_np = b_idx[keep].detach().cpu().numpy()
+            keep_xyxy_np = boxes_xyxy[keep].detach().cpu().numpy().astype(np.float32, copy=False)
+            keep_conf_np = sel_scores[keep].detach().cpu().numpy().astype(np.float32, copy=False)
+            keep_cls_np = sel_cls[keep].detach().cpu().numpy().astype(np.int32, copy=False)
+
+            return [
+                _package_image_detection(
+                    keep_xyxy_np[sel],
+                    keep_conf_np[sel],
+                    keep_cls_np[sel],
+                    geom,
+                )
+                for idx, geom in enumerate(geom_list)
+                for sel in (np.flatnonzero(keep_b_np == idx)[: self._max_det],)
+            ]
+
         detections: list[Detection] = []
-        for idx, (orig_h, orig_w, pad_y, pad_x, gain_y, gain_x) in enumerate(geom_list):
+        for idx, geom in enumerate(geom_list):
             pred_i = preds[idx]
             scores, coco_cls = pred_i[:, 4:].max(dim=1)
             conf_mask = scores > self._conf_floor
@@ -317,34 +469,12 @@ class TrtDetector(BaseDetector):
                 scores = scores[top_idx]
                 canonical_cls = canonical_cls[top_idx]
 
-            boxes_xywh = boxes_xywh.to(dtype=torch_mod.float32)
-            scores = scores.to(dtype=torch_mod.float32)
-            half_w = boxes_xywh[:, 2] * 0.5
-            half_h = boxes_xywh[:, 3] * 0.5
-            boxes_xyxy = torch_mod.stack(
-                (
-                    boxes_xywh[:, 0] - half_w,
-                    boxes_xywh[:, 1] - half_h,
-                    boxes_xywh[:, 0] + half_w,
-                    boxes_xywh[:, 1] + half_h,
-                ),
-                dim=1,
+            boxes_xyxy, scores, canonical_cls, _ = _xywh_to_finite_xyxy(
+                boxes_xywh, scores, canonical_cls, torch_mod
             )
-
-            finite_t = torch_mod.isfinite(boxes_xyxy).all(dim=1) & torch_mod.isfinite(scores)
-            if not bool(finite_t.all()):
-                dropped = int((~finite_t).sum().item())
-                logger.warning(
-                    "%s: dropped %d non-finite detection box(es) before NMS",
-                    ErrorCode.CV_MODEL_005.value,
-                    dropped,
-                )
-                boxes_xyxy = boxes_xyxy[finite_t]
-                scores = scores[finite_t]
-                canonical_cls = canonical_cls[finite_t]
-                if boxes_xyxy.shape[0] == 0:
-                    detections.append(empty_detection())
-                    continue
+            if boxes_xyxy.shape[0] == 0:
+                detections.append(empty_detection())
+                continue
 
             if self._agnostic_nms:
                 keep = tv_ops.nms(boxes_xyxy, scores, self._iou)
@@ -352,39 +482,10 @@ class TrtDetector(BaseDetector):
                 keep = tv_ops.batched_nms(boxes_xyxy, scores, canonical_cls, self._iou)
             keep = keep[: self._max_det]
 
-            kept_boxes = boxes_xyxy[keep].clone()
-            kept_boxes[:, 0::2] = ((kept_boxes[:, 0::2] - pad_x) / gain_x).clamp(
-                0.0, float(orig_w)
-            )
-            kept_boxes[:, 1::2] = ((kept_boxes[:, 1::2] - pad_y) / gain_y).clamp(
-                0.0, float(orig_h)
-            )
-
-            xyxy_np = kept_boxes.detach().cpu().numpy().astype(np.float32, copy=False)
+            xyxy_np = boxes_xyxy[keep].detach().cpu().numpy().astype(np.float32, copy=False)
             conf_np = scores[keep].detach().cpu().numpy().astype(np.float32, copy=False)
             cls_np = canonical_cls[keep].detach().cpu().numpy().astype(np.int32, copy=False)
-
-            finite_np = np.isfinite(xyxy_np).all(axis=1) & np.isfinite(conf_np)
-            if not bool(np.all(finite_np)):
-                logger.warning(
-                    "%s: dropped %d non-finite scaled detection box(es)",
-                    ErrorCode.CV_MODEL_005.value,
-                    int((~finite_np).sum()),
-                )
-                xyxy_np = xyxy_np[finite_np]
-                conf_np = conf_np[finite_np]
-                cls_np = cls_np[finite_np]
-
-            if len(xyxy_np) == 0:
-                detections.append(empty_detection())
-            else:
-                detections.append(
-                    Detection(
-                        xyxy=np.ascontiguousarray(xyxy_np, dtype=np.float32),
-                        conf=np.ascontiguousarray(conf_np, dtype=np.float32),
-                        cls_id=np.ascontiguousarray(cls_np, dtype=np.int32),
-                    )
-                )
+            detections.append(_package_image_detection(xyxy_np, conf_np, cls_np, geom))
         return detections
 
     def predict_batch(self, frames: Sequence[np.ndarray]) -> list[Detection]:

@@ -15,7 +15,7 @@ from collections import deque
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import IO, Self
+from typing import IO, Any, Self
 from urllib.parse import urlsplit, urlunsplit
 
 # Must be set once at module import before FFmpeg capture initialization; never use stimeout.
@@ -304,6 +304,111 @@ def _read_exact_frame(stdout: IO[bytes], frame_bytes: int) -> bytes:
         chunks.append(chunk)
         remaining -= len(chunk)
     return b"".join(chunks)
+
+
+class _FrameRingBuffer:
+    """Fixed-slot ring buffer of uint8 BGR frame arrays, preferring pinned host memory on CUDA."""
+
+    def __init__(
+        self,
+        slots: int = 6,
+        height: int = 0,
+        width: int = 0,
+        *,
+        prefer_pinned: bool = True,
+    ) -> None:
+        if slots < 1:
+            raise ValueError(f"slots must be >= 1, got {slots}")
+        if height <= 0 or width <= 0:
+            raise ValueError(f"height and width must be positive, got {(height, width)}")
+        self._slots = int(slots)
+        self._height = int(height)
+        self._width = int(width)
+        self._idx = 0
+        self._tensors: list[Any] = []
+        self._buffers: list[np.ndarray] = []
+
+        if prefer_pinned:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    tensors = [
+                        torch.empty(
+                            (self._height, self._width, 3), dtype=torch.uint8, pin_memory=True
+                        )
+                        for _ in range(self._slots)
+                    ]
+                    self._tensors = tensors
+                    self._buffers = [t.numpy() for t in tensors]
+            except Exception:  # noqa: BLE001
+                self._tensors = []
+                self._buffers = []
+
+        if not self._buffers:
+            self._buffers = [
+                np.empty((self._height, self._width, 3), dtype=np.uint8)
+                for _ in range(self._slots)
+            ]
+
+    def next_buffer(self) -> np.ndarray:
+        """Return the next slot buffer in round-robin order."""
+        if not self._buffers:
+            raise RuntimeError("_FrameRingBuffer has been cleared")
+        buf = self._buffers[self._idx]
+        self._idx = (self._idx + 1) % self._slots
+        return buf
+
+    def clear(self) -> None:
+        """Release buffer and pinned tensor references."""
+        self._buffers = []
+        self._tensors = []
+        self._idx = 0
+
+
+def _read_exact_frame_into(
+    stdout: IO[bytes],
+    height: int,
+    width: int,
+    *,
+    out_buf: np.ndarray | None = None,
+) -> tuple[np.ndarray | None, int]:
+    """Read an exact BGR24 frame directly into out_buf or a preallocated uint8 ndarray."""
+    h = int(height)
+    w = int(width)
+    frame_bytes = h * w * 3
+    if out_buf is not None and (out_buf.shape != (h, w, 3) or out_buf.dtype != np.uint8):
+        raise ValueError(
+            f"out_buf must have shape {(h, w, 3)} and dtype uint8, "
+            f"got shape={out_buf.shape} dtype={out_buf.dtype}"
+        )
+
+    if hasattr(stdout, "readinto"):
+        arr = out_buf if out_buf is not None else np.empty((h, w, 3), dtype=np.uint8)
+        mv = memoryview(arr).cast("B")
+        offset = 0
+        while offset < frame_bytes:
+            try:
+                n = stdout.readinto(mv[offset:])
+            except BlockingIOError:
+                time.sleep(0.0005)
+                continue
+            if n is None:
+                time.sleep(0.0005)
+                continue
+            if n == 0:
+                return None, offset
+            offset += int(n)
+        return arr, offset
+
+    raw = _read_exact_frame(stdout, frame_bytes)
+    if len(raw) != frame_bytes:
+        return None, len(raw)
+    src = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3))
+    if out_buf is not None:
+        np.copyto(out_buf, src)
+        return out_buf, len(raw)
+    return src.copy(), len(raw)
 
 
 def _is_nvdec_hardware_error(stderr_lines: Sequence[str]) -> bool:
@@ -804,6 +909,7 @@ class FFmpegNVDECRTSPSource(FrameSource):
     """Thread-safe RTSP frame source decoded via FFmpeg NVDEC rawvideo pipe."""
 
     uses_monotonic_ts: bool = True
+    _FRAME_QUEUE_DEPTH: int = 2
 
     def __init__(
         self,
@@ -824,7 +930,8 @@ class FFmpegNVDECRTSPSource(FrameSource):
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._latest_frame: FramePacket | None = None
+        self._frame_queue: deque[FramePacket] = deque(maxlen=self._FRAME_QUEUE_DEPTH)
+        self._ring_buffer: _FrameRingBuffer | None = None
         self._frame_seq = 0
         self._corrupt_frames_count = 0
         self._reconnect_count = 0
@@ -838,6 +945,11 @@ class FFmpegNVDECRTSPSource(FrameSource):
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
         self._opencv_fallback: RTSPThreadedSource | None = None
         self._used_opencv_fallback = False
+
+    @property
+    def _latest_frame(self) -> FramePacket | None:
+        with self._lock:
+            return self._frame_queue[-1] if self._frame_queue else None
 
     @property
     def cam_id(self) -> str:
@@ -920,13 +1032,13 @@ class FFmpegNVDECRTSPSource(FrameSource):
         self._thread.start()
 
     def read(self) -> FramePacket | None:
-        """Atomically pop and clear the latest decoded frame, or return None."""
+        """Atomically pop the oldest queued decoded frame (FIFO up to depth 2), or return None."""
         with self._lock:
             fb = self._opencv_fallback
             if fb is None:
-                pkt = self._latest_frame
-                self._latest_frame = None
-                return pkt
+                if not self._frame_queue:
+                    return None
+                return self._frame_queue.popleft()
         return fb.read()
 
     def close(self) -> None:
@@ -949,14 +1061,18 @@ class FFmpegNVDECRTSPSource(FrameSource):
         with self._lock:
             fb = self._opencv_fallback
             self._opencv_fallback = None
+            ring = self._ring_buffer
+            self._ring_buffer = None
         if fb is not None:
             fb.close()
+        if ring is not None:
+            ring.clear()
         self._set_connected(False)
         self._clear_latest_frame()
 
     def _clear_latest_frame(self) -> None:
         with self._lock:
-            self._latest_frame = None
+            self._frame_queue.clear()
 
     def _set_connected(self, connected: bool) -> None:
         with self._lock:
@@ -1013,49 +1129,64 @@ class FFmpegNVDECRTSPSource(FrameSource):
             return False
         frame_bytes = width * height * 3
         received_valid_frame = False
+        ring = _FrameRingBuffer(slots=6, height=height, width=width, prefer_pinned=True)
+        with self._lock:
+            prev_ring = self._ring_buffer
+            self._ring_buffer = ring
+        if prev_ring is not None:
+            prev_ring.clear()
 
-        while not self._stop_event.is_set():
-            raw = _read_exact_frame(proc.stdout, frame_bytes)
-            if self._stop_event.is_set():
-                break
-            if not raw:
-                self._set_connected(False)
-                self._clear_latest_frame()
-                break
-            if len(raw) < frame_bytes:
-                with self._lock:
-                    self._corrupt_frames_count += 1
-                self._log.warning(
-                    f"Partial NVDEC rawvideo frame ({len(raw)}/{frame_bytes} bytes) on {self._safe_url}",
-                    cam_id=self._cam_id,
-                    error_code=ErrorCode.CV_INGEST_002,
+        try:
+            while not self._stop_event.is_set():
+                image, bytes_read = _read_exact_frame_into(
+                    proc.stdout, height, width, out_buf=ring.next_buffer()
                 )
-                self._set_connected(False)
-                self._clear_latest_frame()
-                break
+                if self._stop_event.is_set():
+                    break
+                if bytes_read == 0:
+                    self._set_connected(False)
+                    self._clear_latest_frame()
+                    break
+                if image is None or bytes_read < frame_bytes:
+                    with self._lock:
+                        self._corrupt_frames_count += 1
+                    self._log.warning(
+                        f"Partial NVDEC rawvideo frame ({bytes_read}/{frame_bytes} bytes) on {self._safe_url}",
+                        cam_id=self._cam_id,
+                        error_code=ErrorCode.CV_INGEST_002,
+                    )
+                    self._set_connected(False)
+                    self._clear_latest_frame()
+                    break
 
-            image = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
-            if not _is_valid_frame(image):
+                if not _is_valid_frame(image):
+                    with self._lock:
+                        self._corrupt_frames_count += 1
+                    self._log.warning(
+                        "Dropped invalid NVDEC frame",
+                        cam_id=self._cam_id,
+                        error_code=ErrorCode.CV_INGEST_002,
+                    )
+                    continue
+
+                received_valid_frame = True
+                ts_ms = time.monotonic_ns() // 1_000_000
                 with self._lock:
-                    self._corrupt_frames_count += 1
-                self._log.warning(
-                    "Dropped invalid NVDEC frame",
-                    cam_id=self._cam_id,
-                    error_code=ErrorCode.CV_INGEST_002,
-                )
-                continue
-
-            received_valid_frame = True
-            ts_ms = time.monotonic_ns() // 1_000_000
+                    self._frame_seq += 1
+                    self._frame_queue.append(
+                        FramePacket(
+                            cam_id=self._cam_id,
+                            frame_id=self._frame_seq,
+                            ts_ms=ts_ms,
+                            fps=fps,
+                            image_bgr=image,
+                        )
+                    )
+        finally:
             with self._lock:
-                self._frame_seq += 1
-                self._latest_frame = FramePacket(
-                    cam_id=self._cam_id,
-                    frame_id=self._frame_seq,
-                    ts_ms=ts_ms,
-                    fps=fps,
-                    image_bgr=image,
-                )
+                if self._ring_buffer is ring:
+                    self._ring_buffer = None
+            ring.clear()
 
         return received_valid_frame
 
@@ -1105,11 +1236,13 @@ class FFmpegNVDECRTSPSource(FrameSource):
                     is_rtsp=True,
                     timeout_us=timeout_us,
                 )
+                frame_bytes = width * height * 3
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    bufsize=max(1024 * 1024, frame_bytes),
                 )
                 drain_thread, tail = _start_stderr_drain(
                     proc.stderr,
@@ -1223,6 +1356,7 @@ class FFmpegNVDECVideoSource(FrameSource):
         self._opened = False
         self._frame_idx = 0
         self._corrupt_frames_count = 0
+        self._ring_buffer: _FrameRingBuffer | None = None
 
     @property
     def cam_id(self) -> str:
@@ -1319,11 +1453,13 @@ class FFmpegNVDECVideoSource(FrameSource):
                 height=height,
                 is_rtsp=False,
             )
+            frame_bytes = width * height * 3
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                bufsize=max(1024 * 1024, frame_bytes),
             )
             drain_thread, tail = _start_stderr_drain(
                 proc.stderr,
@@ -1332,6 +1468,9 @@ class FFmpegNVDECVideoSource(FrameSource):
             )
             self._proc = proc
             self._stderr_thread = drain_thread
+            self._ring_buffer = _FrameRingBuffer(
+                slots=6, height=height, width=width, prefer_pinned=True
+            )
             with self._lock:
                 self._stderr_tail = tail
             self._opened = True
@@ -1350,12 +1489,18 @@ class FFmpegNVDECVideoSource(FrameSource):
 
         frame_bytes = self._width * self._height * 3
         while True:
-            raw = _read_exact_frame(self._proc.stdout, frame_bytes)
-            if not raw:
+            out_buf = self._ring_buffer.next_buffer() if self._ring_buffer is not None else None
+            image, bytes_read = _read_exact_frame_into(
+                self._proc.stdout, self._height, self._width, out_buf=out_buf
+            )
+            if bytes_read == 0:
                 proc = self._proc
                 drain_thread = self._stderr_thread
                 self._proc = None
                 self._stderr_thread = None
+                if self._ring_buffer is not None:
+                    self._ring_buffer.clear()
+                    self._ring_buffer = None
                 _terminate_process(proc, drain_thread, timeout_sec=_JOIN_TIMEOUT_SEC)
                 rc = proc.returncode if proc is not None else 0
                 if self._frame_idx == 0 and rc not in (None, 0):
@@ -1372,17 +1517,16 @@ class FFmpegNVDECVideoSource(FrameSource):
                     )
                 return None
 
-            if len(raw) < frame_bytes:
+            if image is None or bytes_read < frame_bytes:
                 self._corrupt_frames_count += 1
                 self._log.warning(
-                    f"Skipping partial NVDEC video frame ({len(raw)}/{frame_bytes} bytes)",
+                    f"Skipping partial NVDEC video frame ({bytes_read}/{frame_bytes} bytes)",
                     cam_id=self._cam_id,
                     frame_id=self._frame_idx + 1,
                     error_code=ErrorCode.CV_INGEST_002,
                 )
                 continue
 
-            image = np.frombuffer(raw, dtype=np.uint8).reshape((self._height, self._width, 3)).copy()
             if not _is_valid_frame(image):
                 self._corrupt_frames_count += 1
                 self._log.warning(
@@ -1411,6 +1555,9 @@ class FFmpegNVDECVideoSource(FrameSource):
         drain_thread = self._stderr_thread
         self._proc = None
         self._stderr_thread = None
+        if self._ring_buffer is not None:
+            self._ring_buffer.clear()
+            self._ring_buffer = None
         _terminate_process(proc, drain_thread, timeout_sec=_JOIN_TIMEOUT_SEC)
         if self._opencv_fallback is not None:
             self._opencv_fallback.close()

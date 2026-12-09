@@ -174,6 +174,18 @@ def _validate_positive_float(value: Any, name: str) -> float:
     return val
 
 
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    """Validate a non-boolean finite float >= 0.0."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return val
+
+
 def _validate_non_bool_int(value: Any, name: str) -> int:
     """Validate a non-boolean integer scalar."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
@@ -231,6 +243,7 @@ class EdgeWorker:
         lazy_gate_factory: Callable[[str], LazyQualityGate] | None = None,
         topology: CameraTopology | None = None,
         decoder_backend: str = "opencv",
+        batch_coalesce_ms: float | None = None,
     ) -> None:
         self._cameras = _normalize_cameras(cameras)
         self._cam_ids = [cam.cam_id for cam in self._cameras]
@@ -315,6 +328,12 @@ class EdgeWorker:
             cam.cam_id: make_source(cam.cam_id, cam.rtsp_url, self._read_timeout_ms, self._log)
             for cam in self._cameras
         }
+        if batch_coalesce_ms is not None:
+            self._batch_coalesce_sec = (
+                _validate_non_negative_float(batch_coalesce_ms, "batch_coalesce_ms") / 1000.0
+            )
+        else:
+            self._batch_coalesce_sec = 0.0
 
         self.registry = CollectorRegistry()
         self._edge_fps_gauge = Gauge(
@@ -565,6 +584,7 @@ class EdgeWorker:
             read_timeout_ms=read_timeout_ms,
             metrics_port=metrics_port,
             decoder_backend=decoder_backend,
+            batch_coalesce_ms=worker_cfg.get("batch_coalesce_ms"),
         )
 
     @property
@@ -1183,6 +1203,17 @@ class EdgeWorker:
             finally:
                 self._started = False
 
+    def _poll_source(self, cam_id: str, src: FrameSource) -> FramePacket | None:
+        try:
+            return src.read()
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning(
+                f"Frame read failed for {cam_id}: {exc}",
+                cam_id=cam_id,
+                error_code=ErrorCode.CV_INGEST_001,
+            )
+            return None
+
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         """Execute the batched worker loop until stop_event is set."""
         self._stop_event = stop_event if stop_event is not None else asyncio.Event()
@@ -1195,6 +1226,10 @@ class EdgeWorker:
         next_tick = time.monotonic()
         next_flush = next_tick + flush_interval
         next_heartbeat = next_tick
+        has_received_packet = False
+        all_live_rtsp = bool(self._sources) and all(
+            bool(getattr(src, "uses_monotonic_ts", False)) for src in self._sources.values()
+        )
 
         def _advance_deadline(deadline: float, interval: float, current: float) -> float:
             missed = int((current - deadline) // interval) + 1
@@ -1208,21 +1243,44 @@ class EdgeWorker:
                 avg_fps = 0.0
 
                 if now >= next_tick:
-                    packets: list[FramePacket] = []
+                    pending: dict[str, FramePacket] = {}
                     for cam_id, src in self._sources.items():
-                        try:
-                            pkt = src.read()
-                        except Exception as exc:  # noqa: BLE001
-                            self._log.warning(
-                                f"Frame read failed for {cam_id}: {exc}",
-                                cam_id=cam_id,
-                                error_code=ErrorCode.CV_INGEST_001,
-                            )
-                            continue
+                        pkt = self._poll_source(cam_id, src)
                         if pkt is not None:
-                            packets.append(pkt)
+                            pending[cam_id] = pkt
+
+                    if self._batch_coalesce_sec > 0.0 and pending:
+                        active_cams = max(
+                            1,
+                            sum(1 for s in self._sources.values() if getattr(s, "is_connected", True)),
+                        )
+                        if len(pending) < active_cams:
+                            coalesce_deadline = now + self._batch_coalesce_sec
+                            while (
+                                len(pending) < active_cams
+                                and not self._stop_event.is_set()
+                                and time.monotonic() < coalesce_deadline
+                            ):
+                                await asyncio.sleep(0.001)
+                                for cam_id, src in self._sources.items():
+                                    if cam_id in pending or not getattr(src, "is_connected", True):
+                                        continue
+                                    pkt = self._poll_source(cam_id, src)
+                                    if pkt is not None:
+                                        pending[cam_id] = pkt
+                                active_cams = max(
+                                    1,
+                                    sum(
+                                        1
+                                        for s in self._sources.values()
+                                        if getattr(s, "is_connected", True)
+                                    ),
+                                )
+
+                    packets = [pending[cid] for cid in self._cam_ids if cid in pending]
 
                     if packets:
+                        has_received_packet = True
                         outputs = await loop.run_in_executor(
                             self._gpu_executor,
                             self._process_batch_sync,
@@ -1233,10 +1291,19 @@ class EdgeWorker:
                             self._frame_times[pkt.cam_id].append(now)
                         avg_fps, per_cam_fps = self._sync_ingest_metrics(now)
                         self._stage_batch_outputs(outputs, per_cam_fps)
+                        if all_live_rtsp:
+                            next_tick = now
+                        else:
+                            next_tick = max(now, next_tick + tick_interval)
                     else:
                         avg_fps, _ = self._sync_ingest_metrics(now)
+                        if all_live_rtsp:
+                            next_tick = now + min(0.002, tick_interval)
+                        elif has_received_packet:
+                            next_tick = max(now, next_tick + tick_interval)
+                        else:
+                            next_tick = now + min(0.002, tick_interval)
                     did_sync_metrics = True
-                    next_tick = _advance_deadline(next_tick, tick_interval, now)
 
                 if now >= next_heartbeat:
                     if not did_sync_metrics:
@@ -1261,12 +1328,12 @@ class EdgeWorker:
                     await self._publisher.flush_updates()
                     next_flush = _advance_deadline(next_flush, flush_interval, now)
 
-                sleep_for = max(
-                    0.001,
-                    min(next_tick, next_flush, next_heartbeat) - time.monotonic(),
-                )
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_for)
+                sleep_for = min(next_tick, next_flush, next_heartbeat) - time.monotonic()
+                if sleep_for <= 0.0:
+                    await asyncio.sleep(0)
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_for)
         finally:
             await self.stop()
 

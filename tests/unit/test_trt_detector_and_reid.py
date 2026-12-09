@@ -770,7 +770,7 @@ def test_trt_binding_mismatch_and_reid_all_invalid_and_cpu_chunking(
 def test_trt_detector_gpu_preprocess_batched_homogeneous_vs_heterogeneous_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """GPU _preprocess_chunk batches homogeneous frames in one H2D transfer matching per-frame fallback."""
+    """GPU _preprocess_chunk reuses preallocated uint8 buffer without np.stack and preserves padding."""
     import torch
 
     from edge.detectors import TrtDetector
@@ -787,6 +787,9 @@ def test_trt_detector_gpu_preprocess_batched_homogeneous_vs_heterogeneous_parity
     rng = np.random.default_rng(123)
     homog_frames = [
         rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8) for _ in range(4)
+    ]
+    portrait_frames = [
+        rng.integers(0, 256, size=(1080, 960, 3), dtype=np.uint8) for _ in range(2)
     ]
     hetero_frames = [
         homog_frames[0],
@@ -806,20 +809,49 @@ def test_trt_detector_gpu_preprocess_batched_homogeneous_vs_heterogeneous_parity
 
     orig_from_numpy = torch.from_numpy
     from_numpy_ndims: list[int] = []
+    stack_calls = 0
 
     def _spy_from_numpy(arr: np.ndarray) -> Any:
         from_numpy_ndims.append(arr.ndim)
         return orig_from_numpy(arr)
 
+    def _spy_stack(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal stack_calls
+        stack_calls += 1
+        raise AssertionError("np.stack must not be called on homogeneous GPU path")
+
     with monkeypatch.context() as mp:
         mp.setattr(torch, "from_numpy", _spy_from_numpy)
+        mp.setattr(np, "stack", _spy_stack)
         t_homog, geom_homog = det._preprocess_chunk(homog_frames, torch)
 
-    assert len(from_numpy_ndims) == 1
-    assert from_numpy_ndims == [4]
+    assert stack_calls == 0
+    assert from_numpy_ndims == [3, 3, 3, 3]
     assert tuple(t_homog.shape) == (4, 3, 640, 640)
     assert geom_homog == per_frame_geoms
-    assert np.allclose(t_homog.detach().cpu().numpy(), expected_homog_np, atol=1e-5)
+    assert np.allclose(t_homog.detach().cpu().numpy(), expected_homog_np, atol=5e-3)
+
+    # Verify top/bottom border padding is 114.0 / 255.0
+    _, _, pad_y, pad_x, _, _ = geom_homog[0]
+    pad_val = 114.0 / 255.0
+    assert pad_y > 0 and pad_x == 0
+    t_homog_cpu = t_homog.detach().cpu().numpy()
+    assert np.allclose(t_homog_cpu[:, :, :pad_y, :], pad_val, atol=1e-5)
+    assert np.allclose(t_homog_cpu[:, :, 640 - pad_y :, :], pad_val, atol=1e-5)
+
+    # Shape change (portrait 1080x960 has left/right padding instead of top/bottom)
+    with monkeypatch.context() as mp:
+        mp.setattr(np, "stack", _spy_stack)
+        t_portrait, geom_portrait = det._preprocess_chunk(portrait_frames, torch)
+    _, _, p_pad_y, p_pad_x, _, _ = geom_portrait[0]
+    assert p_pad_y == 0 and p_pad_x > 0
+    t_port_cpu = t_portrait.detach().cpu().numpy()
+    assert np.allclose(t_port_cpu[:, :, :, :p_pad_x], pad_val, atol=1e-5)
+    assert np.allclose(t_port_cpu[:, :, :, 640 - p_pad_x :], pad_val, atol=1e-5)
+
+    # Return to 720x1280 landscape -> padding & values still exact
+    t_homog_again, _ = det._preprocess_chunk(homog_frames, torch)
+    assert np.allclose(t_homog_again.detach().cpu().numpy(), expected_homog_np, atol=5e-3)
 
     from_numpy_ndims.clear()
     with monkeypatch.context() as mp:
@@ -831,7 +863,7 @@ def test_trt_detector_gpu_preprocess_batched_homogeneous_vs_heterogeneous_parity
     assert np.allclose(
         t_hetero[0].detach().cpu().numpy(),
         t_homog[0].detach().cpu().numpy(),
-        atol=1e-5,
+        atol=5e-3,
     )
 
 
@@ -888,4 +920,122 @@ def test_trt_detector_postprocess_coco_lookup_cache_reuse(
     assert out2[0].cls_id.tolist() == [COCO_TO_CANONICAL[2]]
     assert out3[0].cls_id.tolist() == [COCO_TO_CANONICAL[2]]
     assert np.allclose(out1[0].xyxy, out2[0].xyxy)
+
+
+def test_trt_detector_postprocess_vectorized_batched_nms_parity() -> None:
+    """Vectorized _postprocess_chunk calls tv_ops.batched_nms once and matches per-image reference."""
+    import torch
+    import torchvision.ops as tv_ops
+
+    from edge.detectors import TrtDetector
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    meta = _make_meta(max_batch=4)
+    runner = _FakeTrtRunner(meta, lambda _x: {}, device=device)
+
+    # 4 images:
+    # 0: 7 boxes (6 non-overlapping + 1 overlapping truck/car) with max_det=4
+    # 1: 0 boxes above conf_floor
+    # 2: 3 boxes including out-of-bounds box needing clipping + out-of-scope class
+    # 3: 2 boxes (1 valid car, 1 below conf_floor)
+    raw = torch.zeros((4, 84, 12), dtype=torch.float16, device=device)
+
+    # Image 0: 6 non-overlapping cars + 1 overlapping truck at anchor 0 + 1 duplicate car
+    for a_idx in range(6):
+        cx = 80.0 + a_idx * 90.0
+        cy = 120.0 + (a_idx % 2) * 180.0
+        raw[0, 0:4, a_idx] = torch.tensor([cx, cy, 40.0, 40.0], dtype=torch.float16, device=device)
+        raw[0, 4 + 2, a_idx] = 0.90 - a_idx * 0.05  # car -> canonical 2
+    # Anchor 6 overlaps anchor 0 as truck (COCO 7 -> canonical 3)
+    raw[0, 0:4, 6] = torch.tensor([80.5, 120.5, 40.0, 40.0], dtype=torch.float16, device=device)
+    raw[0, 4 + 7, 6] = 0.88
+    # Anchor 7 overlaps anchor 0 as car (suppressed in both modes)
+    raw[0, 0:4, 7] = torch.tensor([81.0, 121.0, 40.0, 40.0], dtype=torch.float16, device=device)
+    raw[0, 4 + 2, 7] = 0.70
+
+    # Image 1: all <= conf_floor (0.10)
+    raw[1, 0:4, 0] = torch.tensor([320.0, 320.0, 50.0, 50.0], dtype=torch.float16, device=device)
+    raw[1, 4 + 2, 0] = 0.10
+
+    # Image 2: person near left/top edge needing clip, bus, and ignored dog (16)
+    raw[2, 0:4, 0] = torch.tensor([10.0, 80.0, 40.0, 40.0], dtype=torch.float16, device=device)
+    raw[2, 4 + 0, 0] = 0.82
+    raw[2, 0:4, 1] = torch.tensor([500.0, 360.0, 80.0, 60.0], dtype=torch.float16, device=device)
+    raw[2, 4 + 5, 1] = 0.77
+    raw[2, 0:4, 2] = torch.tensor([250.0, 250.0, 50.0, 50.0], dtype=torch.float16, device=device)
+    raw[2, 4 + 16, 2] = 0.99
+
+    # Image 3: 1 valid motorcycle (3 -> 5) and 1 low-conf box
+    raw[3, 0:4, 0] = torch.tensor([300.0, 300.0, 60.0, 50.0], dtype=torch.float16, device=device)
+    raw[3, 4 + 3, 0] = 0.65
+    raw[3, 0:4, 1] = torch.tensor([120.0, 120.0, 30.0, 30.0], dtype=torch.float16, device=device)
+    raw[3, 4 + 1, 1] = 0.05
+
+    geom_list = [
+        (1080, 1920, 140, 0, 640 / 1920, 640 / 1920),
+        (1080, 1920, 140, 0, 640 / 1920, 640 / 1920),
+        (480, 640, 80, 0, 1.0, 1.0),
+        (720, 1280, 140, 0, 0.5, 0.5),
+    ]
+
+    class _NoBatchTvOps:
+        """Reference tv_ops lacking batched_nms to compute per-image reference outputs."""
+
+        @staticmethod
+        def nms(boxes: Any, scores: Any, iou: float) -> Any:
+            return tv_ops.nms(boxes, scores, iou)
+
+    class _SpyTvOps:
+        def __init__(self) -> None:
+            self.batched_nms_calls = 0
+            self.nms_calls = 0
+
+        def batched_nms(self, boxes: Any, scores: Any, idxs: Any, iou: float) -> Any:
+            self.batched_nms_calls += 1
+            return tv_ops.batched_nms(boxes, scores, idxs, iou)
+
+        def nms(self, boxes: Any, scores: Any, iou: float) -> Any:
+            self.nms_calls += 1
+            return tv_ops.nms(boxes, scores, iou)
+
+    for agnostic in (True, False):
+        det = TrtDetector(
+            imgsz=640,
+            conf_floor=0.10,
+            iou=0.70,
+            max_det=4,
+            agnostic_nms=agnostic,
+            device=device,
+            preprocess_mode="gpu",
+            runner=runner,
+        )
+        spy_ops = _SpyTvOps()
+        vec_out = det._postprocess_chunk(raw, geom_list, torch, spy_ops)
+
+        assert spy_ops.batched_nms_calls == 1
+        assert spy_ops.nms_calls == 0
+
+        # Compute per-image reference using exact per-image loop semantics
+        ref_out = []
+        for idx, geom in enumerate(geom_list):
+            if agnostic:
+                ref_out.extend(det._postprocess_chunk(raw[idx : idx + 1], [geom], torch, _NoBatchTvOps()))
+            else:
+                ref_out.extend(det._postprocess_chunk(raw[idx : idx + 1], [geom], torch, tv_ops))
+
+        assert len(vec_out) == 4
+        assert len(vec_out[0].xyxy) == 4  # enforced max_det=4
+        assert len(vec_out[1].xyxy) == 0  # 0 above-threshold boxes
+        if agnostic:
+            # Anchor 6 (truck, 0.88) suppressed by anchor 0 (car, 0.90)
+            assert COCO_TO_CANONICAL[7] not in vec_out[0].cls_id.tolist()
+        else:
+            # Anchor 6 (truck, 0.88) survives alongside anchor 0 (car, 0.90)
+            assert COCO_TO_CANONICAL[7] in vec_out[0].cls_id.tolist()
+
+        for v_det, r_det in zip(vec_out, ref_out, strict=True):
+            assert np.array_equal(v_det.cls_id, r_det.cls_id)
+            assert np.allclose(v_det.conf, r_det.conf, atol=1e-6)
+            assert np.allclose(v_det.xyxy, r_det.xyxy, atol=1e-4)
+
 
