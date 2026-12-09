@@ -1,0 +1,286 @@
+schema_version: "1.0"
+dataset: synthehicle_town01
+fps: 10.0
+
+persistence:
+  min_persist_frames: 10
+  min_persist_ms: 800
+
+hysteresis:
+  enter_hysteresis: 2
+  exit_hysteresis: 3
+  cooldown_sec: 30.0
+
+dedup_and_storm:
+  dedup_cross_cam: true
+  max_alerts_per_min_per_cam: 20
+  auto_mute_cooldown_sec: 60.0
+  rebound_alias_ttl_sec: 600.0
+
+rules:
+  illegal_parking:
+    confirm_sec: 30.0
+    displacement_window_sec: 5.0
+    max_displacement_m: 0.8
+    max_displacement_px: 15.0
+    max_anchor_drift_m: 2.0
+    max_anchor_drift_px: 40.0
+    ambient_radius_m: 25.0
+    ambient_radius_px: 350.0
+    stopped_neighbor_radius_m: 20.0
+    stopped_neighbor_radius_px: 280.0
+    min_ambient_tracks: 2
+    min_stopped_neighbors: 2
+    congestion_speed_mps: 1.0
+    congestion_speed_pxps: 12.0
+    stopped_speed_mps: 0.5
+    stopped_speed_pxps: 6.0
+    neighbor_min_history_ms: 1000
+    target_classes: ["car", "truck", "bus", "motorcycle"]
+
+  intrusion:
+    confirm_sec: 1.5
+    target_classes: ["person"]
+
+  loitering:
+    confirm_sec: 45.0
+    max_gap_sec: 5.0
+    max_step_dt_ms: 2000
+    target_classes: ["person"]
+
+  abandoned_object:
+    confirm_sec: 20.0
+    min_separation_m: 3.0
+    min_separation_px: 60.0
+    owner_attach_dist_m: 2.5
+    owner_attach_dist_px: 90.0
+    owner_history_window_sec: 10.0
+    require_prior_owner: true
+    owner_classes: ["person"]
+    target_classes: ["suitcase", "backpack", "handbag", "box", "package"]
+    cross_cam_dedup_radius_m: 2.5
+    candidate_stale_ms: 5000
+
+cameras:
+  # Town01-O-day world bounds: x in [-8.99, 174.55], y in [101.58, 284.66]
+  C01:
+    - zone_id: np_north_approach
+      zone_type: no_parking
+      coord_space: world
+      vertices:
+        - [89.0, 212.0]
+        - [96.5, 212.0]
+        - [96.5, 245.0]
+        - [89.0, 245.0]
+      target_classes: ["car", "truck", "bus", "motorcycle"]
+      enabled: true
+      params:
+        confirm_sec: 30.0
+    - zone_id: rz_north_median
+      zone_type: restricted_zone
+      coord_space: world
+      vertices:
+        - [98.0, 207.0]
+        - [107.0, 207.0]
+        - [107.0, 217.0]
+        - [98.0, 217.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        confirm_sec: 1.5
+    - zone_id: sz_junction_corner
+      zone_type: sensitive_zone
+      coord_space: world
+      vertices:
+        - [87.5, 191.0]
+        - [96.5, 191.0]
+        - [96.5, 202.0]
+        - [87.5, 202.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        confirm_sec: 45.0
+        max_gap_sec: 5.0
+    - zone_id: az_bus_bay
+      zone_type: abandon_zone
+      coord_space: world
+      vertices:
+        - [100.0, 193.0]
+        - [110.0, 193.0]
+        - [110.0, 204.0]
+        - [100.0, 204.0]
+      enabled: true
+      params:
+        confirm_sec: 20.0
+
+  C02:
+    - zone_id: np_south_curb
+      zone_type: no_parking
+      coord_space: world
+      vertices:
+        - [87.5, 160.0]
+        - [95.0, 160.0]
+        - [95.0, 188.0]
+        - [87.5, 188.0]
+      target_classes: ["car", "truck", "bus", "motorcycle"]
+      enabled: true
+      params:
+        confirm_sec: 30.0
+    - zone_id: vf_east_gate
+      zone_type: virtual_fence
+      coord_space: world
+      vertices:
+        - [120.0, 188.0]
+        - [140.0, 188.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        direction: right_to_left
+        confirm_sec: 1.5
+    - zone_id: sz_junction_corner
+      zone_type: sensitive_zone
+      coord_space: world
+      vertices:
+        - [87.5, 191.0]
+        - [96.5, 191.0]
+        - [96.5, 202.0]
+        - [87.5, 202.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        confirm_sec: 45.0
+        max_gap_sec: 5.0
+    - zone_id: az_bus_bay
+      zone_type: abandon_zone
+      coord_space: world
+      vertices:
+        - [100.0, 193.0]
+        - [110.0, 193.0]
+        - [110.0, 204.0]
+        - [100.0, 204.0]
+      enabled: true
+      params:
+        confirm_sec: 20.0
+
+  C03:
+    - zone_id: np_north_approach
+      zone_type: no_parking
+      coord_space: world
+      vertices:
+        - [89.0, 212.0]
+        - [96.5, 212.0]
+        - [96.5, 245.0]
+        - [89.0, 245.0]
+      target_classes: ["car", "truck", "bus", "motorcycle"]
+      enabled: true
+      params:
+        confirm_sec: 30.0
+    - zone_id: np_south_curb
+      zone_type: no_parking
+      coord_space: world
+      vertices:
+        - [87.5, 160.0]
+        - [95.0, 160.0]
+        - [95.0, 188.0]
+        - [87.5, 188.0]
+      target_classes: ["car", "truck", "bus", "motorcycle"]
+      enabled: true
+      params:
+        confirm_sec: 30.0
+    - zone_id: vf_east_gate
+      zone_type: virtual_fence
+      coord_space: world
+      vertices:
+        - [120.0, 188.0]
+        - [140.0, 188.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        direction: right_to_left
+        confirm_sec: 1.5
+    - zone_id: sz_junction_corner
+      zone_type: sensitive_zone
+      coord_space: world
+      vertices:
+        - [87.5, 191.0]
+        - [96.5, 191.0]
+        - [96.5, 202.0]
+        - [87.5, 202.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        confirm_sec: 45.0
+        max_gap_sec: 5.0
+    - zone_id: az_bus_bay
+      zone_type: abandon_zone
+      coord_space: world
+      vertices:
+        - [100.0, 193.0]
+        - [110.0, 193.0]
+        - [110.0, 204.0]
+        - [100.0, 204.0]
+      enabled: true
+      params:
+        confirm_sec: 20.0
+
+  C04:
+    - zone_id: np_north_approach
+      zone_type: no_parking
+      coord_space: world
+      vertices:
+        - [89.0, 212.0]
+        - [96.5, 212.0]
+        - [96.5, 245.0]
+        - [89.0, 245.0]
+      target_classes: ["car", "truck", "bus", "motorcycle"]
+      enabled: true
+      params:
+        confirm_sec: 30.0
+    - zone_id: np_south_curb
+      zone_type: no_parking
+      coord_space: world
+      vertices:
+        - [87.5, 160.0]
+        - [95.0, 160.0]
+        - [95.0, 188.0]
+        - [87.5, 188.0]
+      target_classes: ["car", "truck", "bus", "motorcycle"]
+      enabled: true
+      params:
+        confirm_sec: 30.0
+    - zone_id: rz_north_median
+      zone_type: restricted_zone
+      coord_space: world
+      vertices:
+        - [98.0, 207.0]
+        - [107.0, 207.0]
+        - [107.0, 217.0]
+        - [98.0, 217.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        confirm_sec: 1.5
+    - zone_id: sz_junction_corner
+      zone_type: sensitive_zone
+      coord_space: world
+      vertices:
+        - [87.5, 191.0]
+        - [96.5, 191.0]
+        - [96.5, 202.0]
+        - [87.5, 202.0]
+      target_classes: ["person"]
+      enabled: true
+      params:
+        confirm_sec: 45.0
+        max_gap_sec: 5.0
+    - zone_id: az_bus_bay
+      zone_type: abandon_zone
+      coord_space: world
+      vertices:
+        - [100.0, 193.0]
+        - [110.0, 193.0]
+        - [110.0, 204.0]
+        - [100.0, 204.0]
+      enabled: true
+      params:
+        confirm_sec: 20.0
