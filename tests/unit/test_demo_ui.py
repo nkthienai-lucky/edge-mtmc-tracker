@@ -237,6 +237,66 @@ def test_demo_ui_m6_config_and_go2rtc_live_cameras_panel() -> None:
     for token in required_m6_tokens:
         assert token in script_src or token in html, f"Missing M6 Live Cameras UI token: {token}"
 
+    # Verify MSE flushQueue trims buffer with early return BEFORE sb.appendBuffer
+    flush_match = re.search(
+        r"const\s+flushQueue\s*=\s*\(\)\s*=>\s*\{.*?\n\s{8}\};",
+        script_src,
+        re.DOTALL,
+    )
+    assert flush_match is not None, "Expected flushQueue definition inside startMseCameraStream"
+    flush_body = flush_match.group(0)
+    assert "session.disposed" in flush_body
+    assert 'session.mode !== "mse"' in flush_body
+    assert "sb.updating" in flush_body
+
+    remove_match = re.search(r"sb\.remove\([^;]+\);\s*return;", flush_body, re.DOTALL)
+    append_match = re.search(r"sb\.appendBuffer\(", flush_body)
+    assert remove_match is not None, "Expected sb.remove(...); return; in flushQueue"
+    assert append_match is not None, "Expected sb.appendBuffer(...) in flushQueue"
+    assert remove_match.end() < append_match.start(), (
+        "sb.remove(...) + early return must execute before sb.appendBuffer(...)"
+    )
+
+    # Verify sourceopen guards against disposed or non-mse session
+    sourceopen_match = re.search(
+        r'ms\.addEventListener\(\s*"sourceopen"\s*,\s*\(\)\s*=>\s*\{.*?\n\s{8}\}\);',
+        script_src,
+        re.DOTALL,
+    )
+    assert sourceopen_match is not None
+    sourceopen_head = sourceopen_match.group(0)[:200]
+    assert "session.disposed" in sourceopen_head
+    assert 'session.mode !== "mse"' in sourceopen_head
+
+    # Verify startJpegFallback pauses/clears video via releaseMseMedia before revoking objectUrl
+    release_match = re.search(
+        r"function\s+releaseMseMedia\s*\([^)]*\)\s*\{.*?\n\s{6}\}",
+        script_src,
+        re.DOTALL,
+    )
+    assert release_match is not None
+    release_body = release_match.group(0)
+    pause_idx = release_body.find("session.video.pause()")
+    revoke_idx = release_body.find("URL.revokeObjectURL")
+    assert pause_idx != -1 and revoke_idx != -1 and pause_idx < revoke_idx
+
+    jpeg_fallback_match = re.search(
+        r"function\s+startJpegFallback\s*\([^)]*\)\s*\{.*?\n\s{6}\}",
+        script_src,
+        re.DOTALL,
+    )
+    assert jpeg_fallback_match is not None
+    assert "releaseMseMedia(session)" in jpeg_fallback_match.group(0)
+
+    # Verify fetchTopology sorts camera IDs consistently before comparing liveCameraIdsKey
+    topo_match = re.search(
+        r"async\s+function\s+fetchTopology\s*\([^)]*\)\s*\{.*?\n\s{6}\}",
+        script_src,
+        re.DOTALL,
+    )
+    assert topo_match is not None
+    assert ".sort(" in topo_match.group(0)
+
 
 def test_demo_ui_m6_tier2_verdict_and_merged_events() -> None:
     html = _fetch_ui_html()

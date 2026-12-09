@@ -486,6 +486,7 @@ class EdgeWorker:
         metrics_port_override: int | None | object = _UNSET,
         crop_http_port_override: int | None | object = _UNSET,
         crop_http_host_override: str | None = None,
+        crop_auth_token_override: str | None = None,
         tracker_backend_override: str | None = None,
     ) -> EdgeWorker:
         """Construct an EdgeWorker from a YAML configuration file."""
@@ -658,7 +659,20 @@ class EdgeWorker:
         raw_crop_max_items = worker_cfg.get("crop_max_items")
         raw_crop_cache_hz = worker_cfg.get("crop_cache_hz")
         raw_crop_redact = worker_cfg.get("crop_redact_faces")
-        raw_crop_token = worker_cfg.get("crop_auth_token")
+        yaml_crop_token = worker_cfg.get("crop_auth_token")
+        if crop_auth_token_override is not None and not isinstance(crop_auth_token_override, str):
+            raise TypeError(
+                f"crop_auth_token_override must be a str or None, got {type(crop_auth_token_override).__name__}"
+            )
+        if yaml_crop_token is not None and not isinstance(yaml_crop_token, str):
+            raise TypeError(
+                f"crop_auth_token must be a str or None, got {type(yaml_crop_token).__name__}"
+            )
+        raw_crop_token = (
+            crop_auth_token_override
+            if crop_auth_token_override
+            else (yaml_crop_token if yaml_crop_token else (os.environ.get("EDGE_CROP_TOKEN") or None))
+        )
 
         raw_edge_node_id = cfg.get("edge_node_id")
         raw_nats_url = nats_cfg.get("url")

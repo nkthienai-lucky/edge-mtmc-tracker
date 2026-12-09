@@ -1604,7 +1604,10 @@
           renderRoisList();
           updateSpaceHudNote();
           if (state.liveCamerasOpen) {
-            const camKey = (data.cameras || []).map((c) => c.cam_id).join(",");
+            const camKey = (data.cameras || [])
+              .map((c) => String(c.cam_id))
+              .sort((a, b) => a.localeCompare(b))
+              .join(",");
             if (camKey !== state.liveCameraIdsKey) {
               startLiveCameras();
             }
@@ -1669,15 +1672,7 @@
         }
       }
 
-      function teardownCameraSession(session) {
-        if (!session) {
-          return;
-        }
-        session.disposed = true;
-        if (session.snapshotTimer !== null) {
-          window.clearTimeout(session.snapshotTimer);
-          session.snapshotTimer = null;
-        }
+      function releaseMseMedia(session) {
         if (session.mseWatchdog !== null) {
           window.clearTimeout(session.mseWatchdog);
           session.mseWatchdog = null;
@@ -1711,6 +1706,18 @@
           }
           session.objectUrl = null;
         }
+      }
+
+      function teardownCameraSession(session) {
+        if (!session) {
+          return;
+        }
+        session.disposed = true;
+        if (session.snapshotTimer !== null) {
+          window.clearTimeout(session.snapshotTimer);
+          session.snapshotTimer = null;
+        }
+        releaseMseMedia(session);
         if (session.img) {
           session.img.onload = null;
           session.img.onerror = null;
@@ -1734,30 +1741,7 @@
           return;
         }
         session.mode = "jpeg";
-        if (session.mseWatchdog !== null) {
-          window.clearTimeout(session.mseWatchdog);
-          session.mseWatchdog = null;
-        }
-        if (session.ws) {
-          try {
-            session.ws.onopen = null;
-            session.ws.onmessage = null;
-            session.ws.onerror = null;
-            session.ws.onclose = null;
-            session.ws.close();
-          } catch (_err) {
-            // Ignore WS close errors
-          }
-          session.ws = null;
-        }
-        if (session.objectUrl) {
-          try {
-            URL.revokeObjectURL(session.objectUrl);
-          } catch (_err) {
-            // Ignore revoke errors
-          }
-          session.objectUrl = null;
-        }
+        releaseMseMedia(session);
         session.video.classList.add("is-hidden");
         session.img.classList.remove("is-hidden");
         session.placeholder.classList.add("is-hidden");
@@ -1827,17 +1811,26 @@
         }, 4500);
 
         const flushQueue = () => {
-          if (!sb || sb.updating || queue.length === 0 || ms.readyState !== "open") {
+          if (session.disposed || session.mode !== "mse" || !sb || sb.updating || ms.readyState !== "open") {
             return;
           }
           try {
-            const chunk = queue.shift();
-            sb.appendBuffer(chunk);
-            if (session.video.buffered.length > 0 && session.video.currentTime > 8) {
+            if (
+              !sb.updating &&
+              session.video.currentTime > 8 &&
+              session.video.buffered &&
+              session.video.buffered.length > 0
+            ) {
+              const start0 = session.video.buffered.start(0);
               const trimEnd = session.video.currentTime - 4;
-              if (trimEnd > session.video.buffered.start(0)) {
-                sb.remove(session.video.buffered.start(0), trimEnd);
+              if (trimEnd > start0 + 1) {
+                sb.remove(start0, trimEnd);
+                return;
               }
+            }
+            if (!sb.updating && queue.length > 0) {
+              const chunk = queue.shift();
+              sb.appendBuffer(chunk);
             }
           } catch (_err) {
             startJpegFallback(session);
@@ -1845,7 +1838,7 @@
         };
 
         ms.addEventListener("sourceopen", () => {
-          if (session.disposed) {
+          if (session.disposed || session.mode !== "mse") {
             return;
           }
           let ws;
@@ -1859,7 +1852,7 @@
           session.ws = ws;
 
           ws.onopen = () => {
-            if (session.disposed) {
+            if (session.disposed || session.mode !== "mse") {
               ws.close();
               return;
             }
@@ -1867,7 +1860,7 @@
           };
 
           ws.onmessage = (ev) => {
-            if (session.disposed) {
+            if (session.disposed || session.mode !== "mse") {
               return;
             }
             if (typeof ev.data === "string") {

@@ -21,7 +21,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMPOSE_FILE="${ROOT_DIR}/ops/docker-compose.yml"
 COMPOSE_CMD=(docker compose -p ops -f "${COMPOSE_FILE}" --profile central --profile live)
-PID_FILE="/tmp/edge_mtmc_live_demo.pids"
+STATE_USER="${USER:-$(id -un 2>/dev/null || id -u)}"
+RUNTIME_STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/edge-mtmc-live-demo-${STATE_USER}"
+PID_FILE="${RUNTIME_STATE_DIR}/live_demo.pids"
 
 CAMS=4
 RUST_SCT=0
@@ -153,8 +155,23 @@ probe_http() {
   fi
 }
 
+ensure_runtime_state_dir() {
+  if [[ -L "${RUNTIME_STATE_DIR}" ]]; then
+    echo "Error: unsafe symlink at runtime state dir ${RUNTIME_STATE_DIR}" >&2
+    exit 1
+  fi
+  if [[ ! -d "${RUNTIME_STATE_DIR}" ]]; then
+    mkdir -p -m 700 "${RUNTIME_STATE_DIR}"
+  fi
+  if [[ ! -O "${RUNTIME_STATE_DIR}" ]]; then
+    echo "Error: runtime state dir ${RUNTIME_STATE_DIR} is not owned by current user" >&2
+    exit 1
+  fi
+  chmod 700 "${RUNTIME_STATE_DIR}"
+}
+
 stop_recorded_pids() {
-  if [[ -f "${PID_FILE}" ]]; then
+  if [[ -d "${RUNTIME_STATE_DIR}" && ! -L "${RUNTIME_STATE_DIR}" && -O "${RUNTIME_STATE_DIR}" && -f "${PID_FILE}" && ! -L "${PID_FILE}" ]]; then
     while IFS= read -r pid; do
       [[ -n "${pid}" ]] || continue
       if kill -0 "${pid}" 2>/dev/null; then
@@ -232,27 +249,11 @@ if [[ ! -f "${BASE_EDGE_CFG}" ]]; then
   exit 1
 fi
 
-TEMP_CFG="$(mktemp /tmp/edge_mtmc_live_XXXXXX.yaml)"
-chmod 600 "${TEMP_CFG}"
-
-"${PYTHON_BIN}" - "${BASE_EDGE_CFG}" "${TEMP_CFG}" <<'PY'
-import sys
-from pathlib import Path
-import yaml
-
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
-cfg = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
-worker = cfg.setdefault("worker", {})
-worker["crop_http_port"] = 9102
-worker["crop_http_host"] = "0.0.0.0"
-worker.pop("crop_auth_token", None)
-dst.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-PY
-
+TEMP_CFG=""
 STREAM_PID=""
 EDGE_PID=""
 CLEANED_UP=0
+INTERRUPTED=0
 
 terminate_pid() {
   local pid="$1"
@@ -283,7 +284,12 @@ cleanup() {
 
   terminate_pid "${EDGE_PID}"
   terminate_pid "${STREAM_PID}"
-  rm -f "${TEMP_CFG}" "${PID_FILE}"
+  if [[ -n "${TEMP_CFG}" ]]; then
+    rm -f "${TEMP_CFG}"
+  fi
+  if [[ -d "${RUNTIME_STATE_DIR}" && ! -L "${RUNTIME_STATE_DIR}" && -O "${RUNTIME_STATE_DIR}" ]]; then
+    rm -f "${PID_FILE}"
+  fi
 
   if [[ "${KEEP_INFRA}" -eq 0 ]]; then
     echo "Shutting down Docker Compose services (preserving persistent volumes)..."
@@ -292,7 +298,48 @@ cleanup() {
     echo "Keeping Docker Compose services running (--keep-infra)."
   fi
 }
-trap cleanup EXIT INT TERM
+
+on_signal() {
+  local exit_code="${1:-130}"
+  INTERRUPTED=1
+  cleanup
+  exit "${exit_code}"
+}
+
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+ensure_runtime_state_dir
+TEMP_CFG="$(mktemp "${RUNTIME_STATE_DIR}/edge_mtmc_live_XXXXXX.yaml")"
+chmod 600 "${TEMP_CFG}"
+
+PYTHONPATH="${ROOT_DIR}${PYTHONPATH:+:${PYTHONPATH}}" "${PYTHON_BIN}" - "${BASE_EDGE_CFG}" "${TEMP_CFG}" "${RUST_SCT}" <<'PY'
+import sys
+from pathlib import Path
+import yaml
+
+from tracking.sct.factory import _IMPROVED_ALLOWED_KEYS
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+rust_sct = sys.argv[3] == "1"
+cfg = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+worker = cfg.setdefault("worker", {})
+worker["crop_http_port"] = 9102
+worker["crop_http_host"] = "0.0.0.0"
+
+if rust_sct:
+    tracker = dict(cfg.get("tracker") or {})
+    if "minimum_iou_threshold" in tracker:
+        min_iou = tracker.pop("minimum_iou_threshold")
+        tracker.setdefault("stage1_iou_threshold", min_iou)
+    tracker["type"] = "improved"
+    tracker["backend"] = "rust"
+    cfg["tracker"] = {k: v for k, v in tracker.items() if k in _IMPROVED_ALLOWED_KEYS}
+
+dst.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+PY
 
 UP_ARGS=(-d)
 if [[ "${NO_BUILD}" -eq 1 ]]; then
@@ -305,12 +352,17 @@ echo "Starting MediaMTX, NATS, Qdrant, go2rtc, and central-mtmc..."
 "${COMPOSE_CMD[@]}" up "${UP_ARGS[@]}" mediamtx nats qdrant go2rtc central-mtmc
 
 echo "Waiting for Central Server health endpoint..."
+CENTRAL_READY=0
 for _attempt in $(seq 1 30); do
   if "${PYTHON_BIN}" -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)" >/dev/null 2>&1; then
+    CENTRAL_READY=1
     break
   fi
   sleep 1
 done
+if [[ "${CENTRAL_READY}" -ne 1 ]]; then
+  echo "Warning: Central Server /health did not become ready after 30 checks; continuing startup." >&2
+fi
 
 echo "Starting ${CAMS}-camera RTSP feeder (readrate=${READRATE})..."
 STREAM_READRATE="${READRATE}" "${ROOT_DIR}/ops/stream_demo.sh" --cams "${CAMS}" &
@@ -328,7 +380,9 @@ cd "${ROOT_DIR}"
 "${PYTHON_BIN}" "${EDGE_ARGS[@]}" &
 EDGE_PID="$!"
 
-printf '%s\n%s\n' "${STREAM_PID}" "${EDGE_PID}" > "${PID_FILE}"
+TMP_PID_FILE="$(mktemp "${RUNTIME_STATE_DIR}/live_demo.pids.XXXXXX")"
+printf '%s\n%s\n' "${STREAM_PID}" "${EDGE_PID}" > "${TMP_PID_FILE}"
+mv -f "${TMP_PID_FILE}" "${PID_FILE}"
 
 echo ""
 echo "Live Demo Stack Running:"
@@ -339,7 +393,7 @@ echo "Press Ctrl+C to stop."
 
 STATUS=0
 wait -n "${STREAM_PID}" "${EDGE_PID}" || STATUS=$?
-if [[ "${STATUS}" -ne 0 ]]; then
+if [[ "${INTERRUPTED}" -eq 0 && "${STATUS}" -ne 0 && "${STATUS}" -ne 130 && "${STATUS}" -ne 143 ]]; then
   echo "Error: a live demo subprocess exited with status ${STATUS}" >&2
 fi
 exit "${STATUS}"

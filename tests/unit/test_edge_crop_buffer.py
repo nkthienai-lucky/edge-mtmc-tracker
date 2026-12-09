@@ -790,3 +790,70 @@ def test_edge_crop_security_monotonic_redact_nonascii_token_stop_and_overflow_gu
     from contextlib import suppress
 
     asyncio.run(_run_http_checks())
+
+
+def test_edge_worker_from_config_reads_edge_crop_token_env_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EdgeWorker.from_config and _run_cli fall back to EDGE_CROP_TOKEN when YAML crop_auth_token is unset/empty."""
+    _patch_fake_nats(monkeypatch)
+    monkeypatch.setattr(edge_main, "read_process_vram_mb", lambda: 100.0)
+
+    def _write_cfg(name: str, crop_auth_token: Any = None, *, include_key: bool = False) -> Path:
+        worker_dict: dict[str, Any] = {
+            "target_fps": 30.0,
+            "metrics_port": None,
+            "crop_http_host": "127.0.0.1",
+            "crop_http_port": 0,
+        }
+        if include_key:
+            worker_dict["crop_auth_token"] = crop_auth_token
+        cfg = {
+            "edge_node_id": "edge-token-test",
+            "nats": {"url": "nats://localhost:4222", "stream_name": "MTMC", "subject_prefix": "mtmc"},
+            "worker": worker_dict,
+            "detector": {"type": "color_box"},
+            "tracker": {"type": "improved", "minimum_consecutive_frames": 2},
+            "cameras": [{"cam_id": "C01", "rtsp_url": "rtsp://unused/C01"}],
+        }
+        p = tmp_path / name
+        p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        return p
+
+    cfg_absent = _write_cfg("absent.yaml", include_key=False)
+    cfg_empty = _write_cfg("empty.yaml", crop_auth_token="", include_key=True)
+    cfg_explicit = _write_cfg("explicit.yaml", crop_auth_token="yaml-secret", include_key=True)
+
+    # 1. Absent in YAML + EDGE_CROP_TOKEN set -> uses env token
+    monkeypatch.setenv("EDGE_CROP_TOKEN", "env-secret-token")
+    w_absent = EdgeWorker.from_config(cfg_absent)
+    assert w_absent._crop_server is not None
+    assert w_absent._crop_server._auth_token == "env-secret-token"
+
+    # 2. Empty string in YAML + EDGE_CROP_TOKEN set -> falls back to env token
+    w_empty = EdgeWorker.from_config(cfg_empty)
+    assert w_empty._crop_server is not None
+    assert w_empty._crop_server._auth_token == "env-secret-token"
+
+    # 3. Explicit non-empty YAML token wins over env
+    w_explicit = EdgeWorker.from_config(cfg_explicit)
+    assert w_explicit._crop_server is not None
+    assert w_explicit._crop_server._auth_token == "yaml-secret"
+
+    # 4. _run_cli inherits EDGE_CROP_TOKEN when absent in YAML
+    captured: dict[str, EdgeWorker] = {}
+
+    async def _spy_run(self: EdgeWorker, stop_event: Any = None) -> None:
+        captured["worker"] = self
+
+    monkeypatch.setattr(EdgeWorker, "run", _spy_run)
+    asyncio.run(_run_cli(_parse_args(["--config", str(cfg_absent)])))
+    assert captured["worker"]._crop_server is not None
+    assert captured["worker"]._crop_server._auth_token == "env-secret-token"
+
+    # 5. Empty/unset EDGE_CROP_TOKEN + absent YAML -> auth disabled (None)
+    monkeypatch.setenv("EDGE_CROP_TOKEN", "")
+    w_none = EdgeWorker.from_config(cfg_absent)
+    assert w_none._crop_server is not None
+    assert w_none._crop_server._auth_token is None
