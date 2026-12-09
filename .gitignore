@@ -46,6 +46,9 @@ models/*.onnx
 models/*.engine
 models/*.trt
 models/*.calib
+models/*.meta.json
+*.calib
+*.engine.meta.json
 *.pt
 *.pth
 *.onnx

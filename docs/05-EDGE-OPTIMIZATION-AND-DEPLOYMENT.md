@@ -57,7 +57,7 @@ flowchart LR
 
 1. **Dynamic Batch Axes cho Re-ID (`1..32`):**  
    Vì số lượng keyframe vượt qua `Lazy Quality Gate` ở mỗi batch thay đổi động, model Re-ID bắt buộc export với `dynamic_axes={"images": {0: "batch"}}` và build Optimization Profile khớp với `docs/11`:
-   `minShapes=images:1x3x256x128`, `optShapes=images:8x3x256x128`, `maxShapes=images:32x3x256x128`. *(Bỏ `onnxsim` vì không còn bảo trì trên Python 3.12+; dùng `onnxslim` hoặc graph folding tích hợp sẵn của TRT `10.8+`.)*
+   `minShapes=images:1x3x256x256`, `optShapes=images:8x3x256x256`, `maxShapes=images:32x3x256x256` (khớp `ops/export_trt.py` cho `ResNet34-VeRi776`). *(Bỏ `onnxsim` vì không còn bảo trì trên Python 3.12+; dùng `onnxslim` hoặc graph folding tích hợp sẵn của TRT `10.8+`.)*
 2. **Dùng Python `tensorrt` API (`ops/export_trt.py`) thay `trtexec` CLI:**  
    Vì máy WSL2 không cài CUDA Toolkit system-wide (`trtexec` vắng mặt), toàn bộ engine `.engine` được biên dịch trực tiếp qua Python `tensorrt.Builder` + wheel `nvidia-cudnn-cu12`/`nvidia-cuda-nvrtc-cu12` do `uv` quản lý.
 3. **Bảo vệ lớp đầu ra khi chạy `INT8` PTQ (Mixed-Precision Fallback):**  
@@ -76,7 +76,7 @@ So sánh băng thông cho **1 camera 1080p @ 15 FPS**:
 - **Edge-MTMC Metadata Stream:**
   - `15 frames/s` × trung bình `8 objects/frame` → gom batch `5 Hz` (`200 ms/tin`) ≈ `~1.8 KB/s` cho `tracklet.update`.
   - `Lazy Re-ID` (`~0.5–1.5` keyframe/giây toàn cảnh, vector **`512-dim` `float16` = `1,024 bytes` ≈ `1,368 bytes` Base64**) ≈ `~1.4–2.5 KB/s` cho `mtmc.keyframes`.
-  - **Tổng băng thông Edge → Central:** **`~3.2 – 5.5 KB/s`** (`~26–44 Kbps`) → **tiết kiệm ~98.9% – 99.4% băng thông** so với video thô (`500 KB/s`).
+  - **Tổng băng thông Edge → Central:** **`~8.3 KB/s/cam`** đo thực tế ở M4 soak (`~66 Kbps`, mức tiết kiệm **`~98.3%`** so với RTSP thô `500 KB/s`, đạt ngưỡng `<= 10 KB/s/cam`).
 
 ### 4.2. MOD Motion Gating & Frame-Skipping thích nghi
 

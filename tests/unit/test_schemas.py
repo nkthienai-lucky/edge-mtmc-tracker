@@ -652,3 +652,18 @@ def test_reid_search_and_m3_rest_response_schemas() -> None:
     )
     assert topo_pop.cameras[0].cam_id == "C01"
     assert topo_pop.transition_edges[0].t_max_ms == 15000
+
+
+def test_health_response_central_rss_mb_optional_and_finite() -> None:
+    h_default = HealthResponse(status="ok")
+    assert h_default.central_rss_mb is None
+
+    h_val = HealthResponse(status="ok", central_rss_mb=128.5)
+    assert h_val.central_rss_mb == pytest.approx(128.5)
+
+    h_zero = HealthResponse(status="ok", central_rss_mb=0)
+    assert isinstance(h_zero.central_rss_mb, float) and h_zero.central_rss_mb == 0.0
+
+    for bad_rss in (float("nan"), float("inf"), float("-inf"), -0.1, True, False):
+        with pytest.raises(ValidationError):
+            HealthResponse(status="ok", central_rss_mb=bad_rss)  # type: ignore[arg-type]

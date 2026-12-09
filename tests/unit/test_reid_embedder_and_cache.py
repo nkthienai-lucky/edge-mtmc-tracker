@@ -418,6 +418,7 @@ def test_reid_embedder_has_no_eager_heavy_imports() -> None:
         "cv2",
         "torch",
         "torchvision",
+        "tensorrt",
         "onnxruntime",
         "onnx",
         "torchreid",
@@ -446,7 +447,8 @@ def test_reid_embedder_has_no_eager_heavy_imports() -> None:
                 "import tracking.reid; "
                 "from tracking.reid.embedder import decode_embedding_f16_b64, encode_embedding_f16_b64; "
                 "from tracking.reid.cache import ReIDEmbeddingCache, compute_reid_cache_key; "
-                "bad = [m for m in ('cv2', 'torch', 'onnxruntime', 'onnx') if m in sys.modules]; "
+                "bad = [m for m in ('cv2', 'torch', 'torchvision', 'tensorrt', 'onnxruntime', 'onnx') "
+                "if m in sys.modules]; "
                 "assert not bad, f'Heavy modules eagerly imported: {bad}'"
             ),
         ],
@@ -456,3 +458,95 @@ def test_reid_embedder_has_no_eager_heavy_imports() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"Subprocess failed: {proc.stderr or proc.stdout}"
+
+
+def test_torch_reid_embedder_loads_state_dict_deploy_checkpoint(tmp_path: Path) -> None:
+    """Verify TorchReIDEmbedder reconstructs torchvision ResNet state_dict deploy checkpoints."""
+    torch = pytest.importorskip("torch")
+    tv_models = pytest.importorskip("torchvision.models")
+
+    from tracking.reid.embedder import TorchReIDEmbedder
+
+    backbone = tv_models.resnet34(weights=None)
+    backbone.fc = torch.nn.Identity()
+    ckpt_path = tmp_path / "resnet34_deploy.pt"
+    torch.save(
+        {
+            "model_name": "resnet34",
+            "feat_dim": 512,
+            "state_dict": backbone.state_dict(),
+        },
+        ckpt_path,
+    )
+
+    emb = TorchReIDEmbedder(
+        model_path=ckpt_path,
+        embedding_dim=512,
+        input_size_hw=(256, 256),
+        device="cpu",
+        use_fp16=False,
+        to_rgb=False,
+    )
+    emb.warmup()
+    crop = np.full((64, 48, 3), 127, dtype=np.uint8)
+    out = emb.extract_batch([crop])
+    assert out.shape == (1, 512)
+    assert out.dtype == np.float32
+    assert np.isclose(np.linalg.norm(out[0]), 1.0, atol=1e-5)
+
+    bad_path = tmp_path / "bad_dict.pt"
+    torch.save({"foo": "bar"}, bad_path)
+    with pytest.raises(TypeError, match="Unsupported PyTorch checkpoint"):
+        TorchReIDEmbedder(model_path=bad_path, device="cpu", use_fp16=False)
+
+
+def test_build_torch_model_from_state_dict_ddp_validation_and_strict(tmp_path: Path) -> None:
+    """_build_torch_model_from_state_dict strips module., validates feat_dim/fc.in_features, enforces strict=True, and reports state_dict."""
+    torch = pytest.importorskip("torch")
+    tv_models = pytest.importorskip("torchvision.models")
+
+    from tracking.reid.embedder import TorchReIDEmbedder
+
+    backbone = tv_models.resnet34(weights=None)
+    backbone.fc = torch.nn.Identity()
+    ddp_sd = {f"module.{k}": v for k, v in backbone.state_dict().items()}
+
+    ddp_path = tmp_path / "ddp_resnet34.pt"
+    torch.save({"model_name": "resnet34", "feat_dim": 512, "state_dict": ddp_sd}, ddp_path)
+    emb = TorchReIDEmbedder(model_path=ddp_path, embedding_dim=512, device="cpu", use_fp16=False)
+    out = emb.extract_batch([np.full((32, 32, 3), 100, dtype=np.uint8)])
+    assert out.shape == (1, 512)
+
+    # Invalid feat_dim values: bool, str, non-positive, mismatch
+    for bad_feat_dim, exc_cls in (
+        (True, TypeError),
+        ("abc", TypeError),
+        (0, ValueError),
+        (256, ValueError),
+    ):
+        p = tmp_path / f"bad_feat_{bad_feat_dim}.pt"
+        torch.save({"model_name": "resnet34", "feat_dim": bad_feat_dim, "state_dict": ddp_sd}, p)
+        with pytest.raises(exc_cls):
+            TorchReIDEmbedder(model_path=p, embedding_dim=512, device="cpu", use_fp16=False)
+
+    # resnet50 has fc.in_features == 2048 != embedding_dim == 512 even when feat_dim is omitted
+    r50 = tv_models.resnet50(weights=None)
+    r50.fc = torch.nn.Identity()
+    r50_path = tmp_path / "r50_omit_feat.pt"
+    torch.save({"model_name": "resnet50", "state_dict": r50.state_dict()}, r50_path)
+    with pytest.raises(ValueError, match="2048"):
+        TorchReIDEmbedder(model_path=r50_path, embedding_dim=512, device="cpu", use_fp16=False)
+
+    # strict=True rejects missing/mismatched state_dict keys with RuntimeError
+    incomplete_sd = dict(backbone.state_dict())
+    incomplete_sd.pop("conv1.weight")
+    strict_path = tmp_path / "incomplete_sd.pt"
+    torch.save({"model_name": "resnet34", "feat_dim": 512, "state_dict": incomplete_sd}, strict_path)
+    with pytest.raises(RuntimeError):
+        TorchReIDEmbedder(model_path=strict_path, embedding_dim=512, device="cpu", use_fp16=False)
+
+    # Non-module/non-dict checkpoint error mentions state_dict
+    non_dict_path = tmp_path / "string_ckpt.pt"
+    torch.save("just-a-string", non_dict_path)
+    with pytest.raises(TypeError, match="state_dict"):
+        TorchReIDEmbedder(model_path=non_dict_path, device="cpu", use_fp16=False)

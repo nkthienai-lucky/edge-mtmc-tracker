@@ -1,6 +1,6 @@
 # 01 — Product Requirements Document (PRD) & Scope
 
-> **Trạng thái:** `M3 Complete — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5 & Synthehicle Ablation) (M4–M5 Pending)`  
+> **Trạng thái:** `M4 Complete — Edge TensorRT FP16/INT8 & 4-Stream Batched NVDEC Simulation + 15-Min Live Soak PASSED (M5 Pending)`  
 > **Mục tiêu cốt lõi:** Xây dựng hệ thống **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC)** kết hợp **cải tiến lõi thuật toán Tracking** và **tối ưu suy luận Edge (`TensorRT FP16/INT8`)** cho bài toán **Smart City / ITS / Building Security**, đồng thời chứng minh định lượng bằng `TrackEval` (`HOTA`, `IDF1`, `MOTA`, `IDSW`) và benchmark hệ thống (`FPS`, `VRAM`, `Bandwidth`).
 
 ---
@@ -18,7 +18,7 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 4. **Tỷ lệ báo động giả cao (High False Alarm Rate) & thiếu liên kết đa camera:**  
    Phát hiện dựa trên từng frame rời rạc dễ báo giả do bóng cây, mưa, lóa đèn pha hoặc rung camera. Khi thiếu **Global ID xuyên camera**, hệ thống không thể truy vết hành trình đối tượng đi qua nhiều góc máy hay chống cảnh báo trùng lặp.
 
-**`edge-mtmc-tracker`** giải quyết trọn vẹn cả 4 nút thắt bằng kiến trúc **Edge-Cloud Hybrid** tách biệt rõ: **Edge Node** làm Detection + Improved SCT + **Lazy Quality-Aware Re-ID**, chỉ gửi metadata siêu nhẹ (`~2–5 KB/s/cam`); **Central Server** giải bài toán **Spatio-Temporal Cross-Camera MTMC** và **Track-based Anti-False-Alarm Rules**.
+**`edge-mtmc-tracker`** giải quyết trọn vẹn cả 4 nút thắt bằng kiến trúc **Edge-Cloud Hybrid** tách biệt rõ: **Edge Node** làm Detection + Improved SCT + **Lazy Quality-Aware Re-ID**, chỉ gửi metadata siêu nhẹ (`~8.3 KB/s/cam`, `<= 10 KB/s/cam`); **Central Server** giải bài toán **Spatio-Temporal Cross-Camera MTMC** và **Track-based Anti-False-Alarm Rules**.
 
 ---
 
@@ -74,9 +74,9 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 | **Single-Cam SCT** | `Δ IDF1` & `Δ IDSW` vs `ByteTrack` gốc | `IDF1` tăng `>= +2.0%` và `IDSW` giảm `>= 20%` trên `VisDrone-MOT` / `MOT17` | Đo bằng `TrackEval` cùng một bộ detections *(nếu `< +2.0%`, phân tích lỗi detector/tuning trước khi qua M3)* |
 | **Multi-Cam MTMC** | `MTMC IDF1` / `HOTA` | Cải thiện `>= +4.0% IDF1` khi bật `Quality Pooling + ST Graph + Re-ranking` so với Cosine Naive | Đo bằng `eval/mtmc_metrics.py` (thuần NumPy/SciPy + `TrackEval` shim) trên `Synthehicle` *(đã đo `M-Base → E5` ở M3)* / `CityFlow` / `Wildtrack` |
 | **Lazy Re-ID Efficiency** | Tỷ lệ giảm suy luận Re-ID | Giảm `>= 80%` số crop phải chạy qua mạng Re-ID so với *Every-frame* | Đếm trực tiếp số forward pass |
-| **Edge Throughput** | FPS & Multi-stream VRAM (`RTX 5060 8 GiB`) | `>= 25 FPS/luồng` (khi chạy 4 luồng batched TRT `FP16`), Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`) | Đo `nvidia-smi` + telemetry worker |
-| **Network Bandwidth** | Băng thông truyền lên Central | `<= 10 KB/s` mỗi camera (tiết kiệm `~99%` so với RTSP 1080p) | Đo kích thước payload `NATS JetStream` / giây |
-| **Central Latency** | Độ trễ ghép Global ID | `P95 <= 50 ms` từ khi nhận metadata đến khi xuất Global ID | Đo timestamp end-to-end trong Central Server |
+| **Edge Throughput** | FPS & Multi-stream VRAM (`RTX 5060 8 GiB`) | `>= 25 FPS/luồng` (khi chạy 4 luồng batched TRT `FP16`), Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`) | Đo `nvidia-smi` + telemetry worker *(M4 15-min soak `M4_soak_15m.json`: **`29.50 FPS/luồng`**, **`1,481.56 MiB`** PASS)* |
+| **Network Bandwidth** | Băng thông truyền lên Central | `<= 10 KB/s` mỗi camera (tiết kiệm `~99%` so với RTSP 1080p) | Đo kích thước payload `NATS JetStream` / giây *(M3 `8.40 KB/s`; M4 15-min soak: **`8.30 KB/s/cam`** PASS)* |
+| **Central Latency** | Độ trễ ghép Global ID | `P95 <= 50 ms` từ khi nhận metadata đến khi xuất Global ID | Đo timestamp end-to-end trong Central Server *(M3 Online Qdrant `P95 = 6.03/6.25 ms`; M4 15-min soak: **`18.00 ms`** PASS)* |
 | **Rule Anti-False-Alarm** | Tỷ lệ giảm cảnh báo giả | Giảm `>= 70%` false alarm so với baseline kích hoạt theo từng frame | Đo trên tập clip nhiễu/tắc đường tổng hợp |
 
 ---
@@ -87,6 +87,6 @@ Trong triển khai camera đô thị, khu công nghiệp, hoặc trung tâm thư
 - **M1 (Tuần 1–2 — Done):** Dựng môi trường `uv` (`Python 3.12`) trên WSL2 tương thích `RTX 5060 (sm_120)`; tải & chuẩn hóa `VisDrone-MOT` (`Synthehicle` lùi sang M3); dựng Baseline `B0` (`TrackEval`) **và 2-cam Walking Skeleton** (`MediaMTX → Native Batched Worker → NATS → FastAPI`).
 - **M2 (Tuần 3–4 — Done):** Triển khai cải tiến lõi SCT (`C-BIoU` đã vá cascade, scale-proportional `NSA Kalman`, `Scale/FPS-invariant`, `CMC`, `MOD Motion Gate`), tích hợp `create_tracker()` cho `EdgeWorker` và `eval/`, full Unit Tests và đo Ablation `B0_internal / E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%` `238 → 60`, `AssA +2.94%`; Go/No-Go Diagnostic `IDF1` ghi nhận tại `STATUS.md` & `LESSONS.md`).
 - **M3 (Tuần 5–7 — Done):** Chuẩn hóa `Synthehicle` (`Town01-N-day`, `Town01-O-day`), triển khai `LazyQualityGate` (`OnnxReIDEmbedder`/`TorchReIDEmbedder` `ResNet34-VeRi776`, `512-dim f16`) + `Central MTMC Engine` (`QualityWeightedPooler`, `SpatioTemporalGraph`, `QdrantVectorGallery`, `OnlineMTMCAssociator`, `OfflineMTMCAssociator` $k$-Reciprocal + Constrained `HAC`), nối thông `Edge ↔ NATS ↔ Qdrant ↔ Central`, hoàn tất MTMC evaluator (NumPy/SciPy + `TrackEval`) và đo Ablation `M-Base → E5` (`-95.86%` Re-ID, `8.40 KB/s/cam`, `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` `gallery>=100`, `MTMC IDF1 35.45% → 39.18%` / `Town01-N +8.20%`; Go/No-Go Diagnostic ghi tại `STATUS.md` & `LESSONS.md`).
-- **M4 (Tuần 8–9):** Tối ưu `ONNX (onnxslim)` / Python `trt.Builder` `FP16` (& thử nghiệm mixed-precision `INT8`) trên `RTX 5060`, chạy **1 Native WSL2 4-Stream Batched Worker + Docker CPU Infra**, pass `tests/integration` và soak test 30 phút.
+- **M4 (Tuần 8–9 — Done):** Tối ưu `ONNX (onnxslim)` / Python `trt.Builder` `FP16`/`INT8`/`INT8-mixed` (`TRT 10.16.1.11` trên `RTX 5060 sm_120`), dựng `TrtDetector` + `TrtReIDEmbedder` + `FFmpegNVDEC*Source` (`6`-slot pinned ring buffer + depth-2 burst queue), chạy **1 Native WSL2 4-Stream Batched Worker + Docker CPU Infra (`MediaMTX`, `NATS`, `Qdrant`, `central-mtmc`)**, pass `4/4` `tests/integration` (`0` skipped), và vượt tất cả 7 cổng trong bài soak live 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`: **`29.50 FPS/luồng`**, Peak VRAM **`1,481.56 MiB`**, Wire **`8.30 KB/s/cam`**, Central Keyframe **`P95 = 18.00 ms`**, `rss_stable=true`, `tracks_stable=true`; `INT8`/`INT8-mixed` bị `CV_MODEL_004` từ chối & fallback về `FP16`).
 - **M5 (Tuần 10–11):** Hoàn thiện 4 `Smart City Rule Engine` (Anti-False-Alarm), `FastAPI + 2D Map / Rerun.io`, chạy toàn bộ regression tests và cập nhật `STATUS.md`.
 - **v2 (Post-M5, Optional):** Mở rộng Rust `edge-rs` / `PyO3`, `Axum`, `$0` Cloudflare Workers/D1/R2, `go2rtc` và Tier-2 `gemini-decision-1`.

@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from nats.js.api import DeliverPolicy, StorageType
 
-from central.api import create_app
+from central.api import create_app, create_app_from_env, read_process_rss_mb
 from central.consumer import CentralNATSConsumer
 from central.store import TrackStore
 from common.errors import AppError, ErrorCode
@@ -1485,3 +1485,199 @@ def test_store_apply_keyframe_restores_active_track_after_concurrent_evict(
     assert store.active_count == 1
     assert [t.global_id for t in store.query_tracks(status="active")] == [gid]
     assert store.get_global_track_detail(gid).status == "active"
+
+
+def test_create_app_from_env_defaults_empty_strings_and_invalid_topology(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    env_keys = (
+        "NATS_URL",
+        "QDRANT_URL",
+        "ENABLE_MTMC",
+        "ENABLE_NATS",
+        "TOPOLOGY_PATH",
+        "TRACK_TTL_MS",
+        "STREAM_NAME",
+        "SUBJECT_PREFIX",
+        "ST_D_MAX_NOMINAL_M",
+        "ST_D_MAX_OCCLUDED_M",
+        "MTMC_TAU_ONLINE",
+    )
+    for key in env_keys:
+        monkeypatch.delenv(key, raising=False)
+
+    # Preserve M1-M3 defaults on create_app()
+    app_default = create_app(enable_nats=False, enable_mtmc=True)
+    assert app_default.state.associator.st_graph.d_max_nominal_m == pytest.approx(2.5)
+    assert app_default.state.associator.st_graph.d_max_occluded_m == pytest.approx(4.5)
+    assert app_default.state.associator.config.tau_online == pytest.approx(0.45)
+
+    # Empty strings for QDRANT_URL and TOPOLOGY_PATH are ignored as None; env defaults 4.5 / 6.5 / 0.55
+    monkeypatch.setenv("ENABLE_MTMC", "true")
+    monkeypatch.setenv("ENABLE_NATS", "false")
+    monkeypatch.setenv("QDRANT_URL", "")
+    monkeypatch.setenv("TOPOLOGY_PATH", "")
+    app_env_defaults = create_app_from_env()
+    assert app_env_defaults.state.topology is None
+    assert app_env_defaults.state.associator is not None
+    assert isinstance(app_env_defaults.state.associator.gallery, InMemoryVectorGallery)
+    assert app_env_defaults.state.associator.st_graph.d_max_nominal_m == pytest.approx(4.5)
+    assert app_env_defaults.state.associator.st_graph.d_max_occluded_m == pytest.approx(6.5)
+    assert app_env_defaults.state.associator.config.tau_online == pytest.approx(0.55)
+
+    # Explicit overrides from env
+    topo_file = tmp_path / "topology.yaml"
+    topo_file.write_text(
+        """
+cameras:
+  C01:
+    homography_3x3: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+  C02:
+    homography_3x3: [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+overlap_pairs:
+  - [C01, C02]
+transition_edges: []
+""".strip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("NATS_URL", "nats://nats-env:4222")
+    monkeypatch.setenv("STREAM_NAME", "MTMC_ENV")
+    monkeypatch.setenv("SUBJECT_PREFIX", "mtmc_env")
+    monkeypatch.setenv("TRACK_TTL_MS", "30000")
+    monkeypatch.setenv("TOPOLOGY_PATH", str(topo_file))
+    monkeypatch.setenv("ST_D_MAX_NOMINAL_M", "3.0")
+    monkeypatch.setenv("ST_D_MAX_OCCLUDED_M", "5.0")
+    monkeypatch.setenv("MTMC_TAU_ONLINE", "0.6")
+
+    app_env_custom = create_app_from_env()
+    assert app_env_custom.state.topology is not None
+    assert app_env_custom.state.associator.st_graph.d_max_nominal_m == pytest.approx(3.0)
+    assert app_env_custom.state.associator.st_graph.d_max_occluded_m == pytest.approx(5.0)
+    assert app_env_custom.state.associator.config.tau_online == pytest.approx(0.6)
+    assert app_env_custom.state.store._track_ttl_ms == 30000
+    assert app_env_custom.state.consumer._nats_url == "nats://nats-env:4222"
+    assert app_env_custom.state.consumer._stream_name == "MTMC_ENV"
+    assert app_env_custom.state.consumer._subject_prefix == "mtmc_env"
+
+    # Non-empty nonexistent TOPOLOGY_PATH must fail closed with CV_MTMC_004
+    monkeypatch.setenv("TOPOLOGY_PATH", str(tmp_path / "does_not_exist.yaml"))
+    with pytest.raises(AppError) as exc_info:
+        create_app_from_env()
+    assert exc_info.value.code == ErrorCode.CV_MTMC_004
+
+
+def test_api_metrics_rss_mb_and_keyframe_process_duration_strict_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(enable_nats=False, enable_mtmc=True)
+    app.state.consumer._nc = SimpleNamespace(is_connected=True)
+
+    with TestClient(app) as client:
+        r_health = client.get("/health")
+        assert r_health.status_code == 200
+        health_body = r_health.json()
+        assert "central_rss_mb" in health_body
+        assert isinstance(health_body["central_rss_mb"], float)
+        assert health_body["central_rss_mb"] > 0.0
+
+        # Non-keyframe events must NOT increment mtmc_keyframe_process_duration_seconds
+        upd = _make_update(cam_id="C01", local_id=1, ts_ms=1000)
+        hb = EdgeHeartbeatEvent(
+            edge_node_id="edge-01", cam_ids=["C01"], ts_ms=1000, fps=30.0, vram_mb=200.0
+        )
+        closed = TrackletClosedEvent(
+            cam_id="C01", local_id=99, start_ts_ms=900, end_ts_ms=1000, total_frames=2
+        )
+        assert app.state.consumer.process_payload(upd.model_dump_json().encode("utf-8")) is True
+        assert app.state.consumer.process_payload(hb.model_dump_json().encode("utf-8")) is True
+        assert app.state.consumer.process_payload(closed.model_dump_json().encode("utf-8")) is True
+
+        r_metrics_before = client.get("/metrics")
+        assert r_metrics_before.status_code == 200
+        txt_before = r_metrics_before.text
+        assert "central_rss_mb " in txt_before
+        assert "active_global_tracks " in txt_before
+        assert 'central_match_latency_ms_bucket{le="50.0"}' in txt_before
+        assert 'central_match_latency_ms_bucket{le="100.0"}' in txt_before
+        assert "mtmc_keyframe_process_duration_seconds_count 0.0" in txt_before
+
+        # Keyframe event MUST increment mtmc_keyframe_process_duration_seconds strictly once
+        kf = _make_keyframe(cam_id="C01", local_id=1, ts_ms=1100)
+        assert app.state.consumer.process_payload(kf.model_dump_json().encode("utf-8")) is True
+
+        r_metrics_after = client.get("/metrics")
+        assert r_metrics_after.status_code == 200
+        txt_after = r_metrics_after.text
+        assert "mtmc_keyframe_process_duration_seconds_count 1.0" in txt_after
+        assert 'mtmc_keyframe_process_duration_seconds_bucket{le="0.05"}' in txt_after
+        assert 'mtmc_keyframe_process_duration_seconds_bucket{le="1.0"}' in txt_after
+
+    # Verify /proc/self/statm failure falls back cleanly to resource.getrusage
+    orig_read_text = Path.read_text
+
+    def _failing_statm_read_text(self: Path, *args, **kwargs) -> str:
+        if str(self) == "/proc/self/statm":
+            raise OSError("statm unavailable")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _failing_statm_read_text)
+    fallback_rss = read_process_rss_mb()
+    assert isinstance(fallback_rss, float) and fallback_rss > 0.0
+
+
+def test_create_app_from_env_mtmc_disabled_ignores_qdrant_and_rejects_invalid_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ENABLE_MTMC=false ignores QDRANT_URL in create_app_from_env() while preserving create_app(qdrant_url=...), and invalid env vars raise ValueError."""
+    for key in (
+        "NATS_URL",
+        "QDRANT_URL",
+        "ENABLE_MTMC",
+        "ENABLE_NATS",
+        "TOPOLOGY_PATH",
+        "TRACK_TTL_MS",
+        "STREAM_NAME",
+        "SUBJECT_PREFIX",
+        "ST_D_MAX_NOMINAL_M",
+        "ST_D_MAX_OCCLUDED_M",
+        "MTMC_TAU_ONLINE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("ENABLE_NATS", "false")
+    monkeypatch.setenv("ENABLE_MTMC", "false")
+    monkeypatch.setenv("QDRANT_URL", "http://127.0.0.1:6333")
+
+    qdrant_inits: list[str] = []
+
+    class _SpyQdrantGallery:
+        def __init__(self, *, url: str, **_kwargs) -> None:
+            qdrant_inits.append(url)
+
+    monkeypatch.setattr("central.api.QdrantVectorGallery", _SpyQdrantGallery)
+
+    app_disabled = create_app_from_env()
+    assert app_disabled.state.associator is None
+    assert qdrant_inits == []
+
+    # Direct create_app(qdrant_url=...) retains its existing auto-enable behavior
+    app_direct = create_app(enable_nats=False, qdrant_url="http://127.0.0.1:6333")
+    assert app_direct.state.associator is not None
+    assert qdrant_inits == ["http://127.0.0.1:6333"]
+
+    # Invalid bool / int / float / NaN / Inf env vars raise ValueError
+    monkeypatch.setenv("ENABLE_MTMC", "maybe")
+    with pytest.raises(ValueError, match="ENABLE_MTMC"):
+        create_app_from_env()
+    monkeypatch.setenv("ENABLE_MTMC", "false")
+
+    monkeypatch.setenv("TRACK_TTL_MS", "not-an-int")
+    with pytest.raises(ValueError):
+        create_app_from_env()
+    monkeypatch.delenv("TRACK_TTL_MS")
+
+    for bad_float in ("nan", "inf", "-inf", "not-a-float"):
+        monkeypatch.setenv("MTMC_TAU_ONLINE", bad_float)
+        with pytest.raises(ValueError):
+            create_app_from_env()

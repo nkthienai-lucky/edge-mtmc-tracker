@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
+import resource
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -40,12 +43,81 @@ from common.schemas import (
 from tracking.mtmc import (
     CameraTopology,
     InMemoryVectorGallery,
+    OnlineAssociatorConfig,
     OnlineMTMCAssociator,
     QdrantVectorGallery,
     SpatioTemporalGraph,
 )
 
 _WS_INTERVAL_SEC = 0.2
+_MATCH_LATENCY_MS_BUCKETS = (0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 35.0, 50.0, 75.0, 100.0, 250.0, 500.0)
+_KEYFRAME_PROCESS_DURATION_S_BUCKETS = (
+    0.001,
+    0.002,
+    0.005,
+    0.01,
+    0.02,
+    0.035,
+    0.05,
+    0.075,
+    0.1,
+    0.25,
+    0.5,
+    1.0,
+)
+
+
+def read_process_rss_mb() -> float:
+    """Measure process RSS in MiB via /proc/self/statm with resource.getrusage fallback."""
+    try:
+        parts = Path("/proc/self/statm").read_text(encoding="utf-8").strip().split()
+        if len(parts) >= 2:
+            rss_pages = int(parts[1])
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            return (rss_pages * page_size) / (1024.0 * 1024.0)
+    except (OSError, ValueError):
+        pass
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    if sys.platform == "darwin":
+        return float(usage.ru_maxrss) / (1024.0 * 1024.0)
+    return float(usage.ru_maxrss) / 1024.0
+
+
+def _env_str(name: str, default: str | None = None) -> str | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    stripped = raw.strip()
+    return stripped if stripped else default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    lowered = raw.lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean environment variable {name}={raw!r}")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    return int(raw)
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Invalid non-finite float environment variable {name}={raw!r}")
+    return val
 
 
 def _make_trace_id(request: Request) -> str:
@@ -87,6 +159,9 @@ def create_app(
     enable_mtmc: bool = False,
     associator: OnlineMTMCAssociator | None = None,
     offload_blocking: bool | None = None,
+    st_d_max_nominal_m: float = 2.5,
+    st_d_max_occluded_m: float = 4.5,
+    mtmc_tau_online: float = 0.45,
 ) -> FastAPI:
     """Create an isolated Central Server FastAPI instance with its own store, MTMC, and metrics."""
     if not math.isfinite(cleanup_interval_sec) or cleanup_interval_sec <= 0.0:
@@ -98,11 +173,23 @@ def create_app(
     match_latency_ms = Histogram(
         "central_match_latency_ms",
         "Latency in milliseconds to process central tracklet updates",
+        buckets=_MATCH_LATENCY_MS_BUCKETS,
+        registry=registry,
+    )
+    keyframe_process_duration_seconds = Histogram(
+        "mtmc_keyframe_process_duration_seconds",
+        "Processing duration in seconds for tracklet.keyframe events",
+        buckets=_KEYFRAME_PROCESS_DURATION_S_BUCKETS,
         registry=registry,
     )
     active_global_tracks = Gauge(
         "active_global_tracks",
         "Current count of active global tracks in TrackStore",
+        registry=registry,
+    )
+    central_rss_mb_gauge = Gauge(
+        "central_rss_mb",
+        "Current Central Server process resident set size (RSS) in MiB",
         registry=registry,
     )
     nats_messages_consumed_total = Counter(
@@ -120,7 +207,11 @@ def create_app(
     resolved_associator = associator
     owned_qdrant_gallery: QdrantVectorGallery | None = None
     if resolved_associator is None and (enable_mtmc or qdrant_url is not None):
-        st_graph = SpatioTemporalGraph(topology=topology)
+        st_graph = SpatioTemporalGraph(
+            topology=topology,
+            d_max_nominal_m=st_d_max_nominal_m,
+            d_max_occluded_m=st_d_max_occluded_m,
+        )
         if qdrant_url is not None:
             owned_qdrant_gallery = QdrantVectorGallery(
                 url=qdrant_url, logger=logger, auto_connect=True
@@ -131,6 +222,7 @@ def create_app(
         resolved_associator = OnlineMTMCAssociator(
             st_graph=st_graph,
             gallery=gallery,
+            config=OnlineAssociatorConfig(tau_online=mtmc_tau_online),
             logger=logger,
         )
 
@@ -155,6 +247,7 @@ def create_app(
         active_tracks_gauge=active_global_tracks,
         consumed_counter=nats_messages_consumed_total,
         offload_blocking=resolved_offload,
+        keyframe_process_duration_hist=keyframe_process_duration_seconds,
     )
 
     @asynccontextmanager
@@ -210,7 +303,9 @@ def create_app(
     app_instance.state.stop_event = None
     app_instance.state.metrics = {
         "central_match_latency_ms": match_latency_ms,
+        "mtmc_keyframe_process_duration_seconds": keyframe_process_duration_seconds,
         "active_global_tracks": active_global_tracks,
+        "central_rss_mb": central_rss_mb_gauge,
         "nats_messages_consumed_total": nats_messages_consumed_total,
     }
 
@@ -246,7 +341,9 @@ def create_app(
             gallery_size, gallery_healthy = await asyncio.to_thread(store.gallery_status)
         else:
             gallery_size, gallery_healthy = store.gallery_status()
+        rss_mb = read_process_rss_mb()
         active_global_tracks.set(active_count)
+        central_rss_mb_gauge.set(rss_mb)
         is_ok = nats_connected and gallery_healthy
         status_str: Literal["ok", "degraded"] = "ok" if is_ok else "degraded"
         http_status = 200 if is_ok else 503
@@ -255,12 +352,14 @@ def create_app(
             nats_connected=nats_connected,
             active_global_tracks=active_count,
             gallery_size=gallery_size,
+            central_rss_mb=rss_mb,
         )
         return JSONResponse(status_code=http_status, content=payload.model_dump(mode="json"))
 
     @app_instance.get("/metrics")
     async def metrics() -> Response:
         active_global_tracks.set(store.active_count)
+        central_rss_mb_gauge.set(read_process_rss_mb())
         return Response(content=generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
 
     @app_instance.get("/api/v1/tracks/global", response_model=GlobalTracksResponse)
@@ -306,6 +405,24 @@ def create_app(
             return
 
     return app_instance
+
+
+def create_app_from_env() -> FastAPI:
+    """Build a Central Server FastAPI instance configured from environment variables."""
+    enable_mtmc = _env_bool("ENABLE_MTMC", False)
+    return create_app(
+        nats_url=_env_str("NATS_URL", "nats://localhost:4222") or "nats://localhost:4222",
+        stream_name=_env_str("STREAM_NAME", "MTMC") or "MTMC",
+        subject_prefix=_env_str("SUBJECT_PREFIX", "mtmc") or "mtmc",
+        track_ttl_ms=_env_int("TRACK_TTL_MS", 60_000),
+        enable_nats=_env_bool("ENABLE_NATS", True),
+        topology_path=_env_str("TOPOLOGY_PATH", None),
+        qdrant_url=_env_str("QDRANT_URL", None) if enable_mtmc else None,
+        enable_mtmc=enable_mtmc,
+        st_d_max_nominal_m=_env_float("ST_D_MAX_NOMINAL_M", 4.5),
+        st_d_max_occluded_m=_env_float("ST_D_MAX_OCCLUDED_M", 6.5),
+        mtmc_tau_online=_env_float("MTMC_TAU_ONLINE", 0.55),
+    )
 
 
 app = create_app()

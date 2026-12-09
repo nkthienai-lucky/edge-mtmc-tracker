@@ -31,10 +31,11 @@ from common.schemas import (
     TrackletObject,
     TrackletUpdateEvent,
 )
-from edge.detectors.base import BaseDetector, empty_detection
+from edge.detectors.base import BaseDetector, empty_detection, extract_detector_common_kwargs
 from edge.detectors.color_box_detector import ColorBoxDetector
+from edge.detectors.trt_detector import TrtDetector
 from edge.detectors.ultralytics_detector import UltralyticsDetector
-from edge.ingest import FrameSource, RTSPThreadedSource
+from edge.ingest import FFmpegNVDECRTSPSource, FrameSource, RTSPThreadedSource
 from edge.publisher import EdgeNATSPublisher
 from tracking.mtmc.topology import CameraTopology
 from tracking.reid.embedder import (
@@ -138,6 +139,29 @@ def read_process_vram_mb(pid: int | None = None) -> float:
     return 0.0
 
 
+def read_gpu_device_vram_mb() -> float:
+    """Measure total GPU device VRAM currently in use (MiB) via torch.cuda.mem_get_info."""
+    if torch is not None and torch.cuda.is_available():
+        with suppress(RuntimeError, AttributeError):
+            free_bytes, total_bytes = torch.cuda.mem_get_info()
+            used_bytes = max(0, int(total_bytes) - int(free_bytes))
+            return used_bytes / (1024.0 * 1024.0)
+    return 0.0
+
+
+_VALID_DECODER_BACKENDS = ("opencv", "ffmpeg_nvdec")
+
+
+def _validate_decoder_backend(value: Any) -> str:
+    """Validate worker.decoder_backend as 'opencv' or 'ffmpeg_nvdec'."""
+    if not isinstance(value, str) or value not in _VALID_DECODER_BACKENDS:
+        raise ValueError(
+            f"Unsupported worker.decoder_backend: {value!r}. "
+            f"Expected one of {_VALID_DECODER_BACKENDS}."
+        )
+    return value
+
+
 def _validate_positive_float(value: Any, name: str) -> float:
     """Validate a non-boolean finite float > 0.0."""
     if isinstance(value, (bool, np.bool_)):
@@ -147,6 +171,18 @@ def _validate_positive_float(value: Any, name: str) -> float:
     val = float(value)
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be finite and > 0, got {value!r}")
+    return val
+
+
+def _validate_non_negative_float(value: Any, name: str) -> float:
+    """Validate a non-boolean finite float >= 0.0."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
+    if not isinstance(value, (int, float, np.integer, np.floating)):
+        raise TypeError(f"{name} must be a finite float, got {type(value).__name__} ({value!r})")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
     return val
 
 
@@ -206,6 +242,8 @@ class EdgeWorker:
         reid_embedder: BaseReIDEmbedder | None = None,
         lazy_gate_factory: Callable[[str], LazyQualityGate] | None = None,
         topology: CameraTopology | None = None,
+        decoder_backend: str = "opencv",
+        batch_coalesce_ms: float | None = None,
     ) -> None:
         self._cameras = _normalize_cameras(cameras)
         self._cam_ids = [cam.cam_id for cam in self._cameras]
@@ -255,6 +293,9 @@ class EdgeWorker:
         else:
             self._lazy_gates = None
         self._topology: CameraTopology | None = topology
+        self._decoder_backend = _validate_decoder_backend(decoder_backend)
+        self._initial_frame_wh: dict[str, tuple[int, int]] = {}
+        self._homography_disabled_cams: set[str] = set()
         self._max_fallback_crops = _MAX_FALLBACK_CROPS
         self._fallback_crops: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
         self._pending_batch_keyframes: dict[
@@ -262,20 +303,37 @@ class EdgeWorker:
         ] = {}
         self._pending_batch_world_xy: dict[tuple[int, int], list[float] | None] = {}
 
-        make_source = (
-            source_factory
-            if source_factory is not None
-            else lambda cid, url, timeout, log: RTSPThreadedSource(
-                cam_id=cid,
-                rtsp_url=url,
-                read_timeout_ms=timeout,
-                logger=log,
+        if source_factory is not None:
+            make_source = source_factory
+        else:
+            source_cls = (
+                FFmpegNVDECRTSPSource
+                if self._decoder_backend == "ffmpeg_nvdec"
+                else RTSPThreadedSource
             )
-        )
+
+            def make_source(
+                cid: str,
+                url: str,
+                timeout: int,
+                log: StructuredLogger,
+            ) -> FrameSource:
+                return source_cls(
+                    cam_id=cid,
+                    rtsp_url=url,
+                    read_timeout_ms=timeout,
+                    logger=log,
+                )
         self._sources: dict[str, FrameSource] = {
             cam.cam_id: make_source(cam.cam_id, cam.rtsp_url, self._read_timeout_ms, self._log)
             for cam in self._cameras
         }
+        if batch_coalesce_ms is not None:
+            self._batch_coalesce_sec = (
+                _validate_non_negative_float(batch_coalesce_ms, "batch_coalesce_ms") / 1000.0
+            )
+        else:
+            self._batch_coalesce_sec = 0.0
 
         self.registry = CollectorRegistry()
         self._edge_fps_gauge = Gauge(
@@ -379,10 +437,11 @@ class EdgeWorker:
         lazy_reid_cfg = cfg.get("lazy_reid")
         topology_path_raw = cfg.get("topology_path")
 
+        raw_type = det_cfg.get("type")
         detector_type = (
             detector_type_override
             if detector_type_override is not None
-            else str(det_cfg.get("type", "ultralytics"))
+            else str("ultralytics" if raw_type is None else raw_type).strip().lower()
         )
 
         detector: BaseDetector
@@ -390,18 +449,24 @@ class EdgeWorker:
             detector = detector_override
         elif detector_type == "color_box":
             detector = ColorBoxDetector()
-        elif detector_type == "ultralytics":
-            conf_floor = float(det_cfg.get("conf_floor", det_cfg.get("conf_thres", 0.10)))
-            detector = UltralyticsDetector(
-                model_path=det_cfg.get("model_path", "models/yolo11s.pt"),
-                imgsz=int(det_cfg.get("imgsz", 640)),
-                conf_floor=conf_floor,
-                iou=float(det_cfg.get("iou", 0.70)),
-                max_det=int(det_cfg.get("max_det", 500)),
-                agnostic_nms=bool(det_cfg.get("agnostic_nms", True)),
-                device=str(det_cfg.get("device", "cuda:0")),
-                use_half=bool(det_cfg.get("use_half", True)),
-            )
+        elif detector_type in ("ultralytics", "trt"):
+            common_det_kwargs = extract_detector_common_kwargs(det_cfg)
+            if detector_type == "ultralytics":
+                raw_model = det_cfg.get("model_path")
+                raw_half = det_cfg.get("use_half")
+                detector = UltralyticsDetector(
+                    model_path="models/yolo11s.pt" if raw_model is None else raw_model,
+                    **common_det_kwargs,
+                    use_half=bool(True if raw_half is None else raw_half),
+                )
+            else:
+                raw_preprocess = det_cfg.get("preprocess_mode")
+                detector = TrtDetector(
+                    model_path=det_cfg.get("model_path"),
+                    engine_path=det_cfg.get("engine_path"),
+                    **common_det_kwargs,
+                    preprocess_mode="cpu" if raw_preprocess is None else raw_preprocess,
+                )
         else:
             raise ValueError(f"Unsupported detector type: {detector_type!r}")
 
@@ -499,6 +564,12 @@ class EdgeWorker:
             worker_cfg.get("read_timeout_ms", 5000), "read_timeout_ms"
         )
         metrics_port = _validate_metrics_port(metrics_port_raw)
+        decoder_backend = _validate_decoder_backend(worker_cfg.get("decoder_backend", "opencv"))
+
+        raw_edge_node_id = cfg.get("edge_node_id")
+        raw_nats_url = nats_cfg.get("url")
+        raw_stream_name = nats_cfg.get("stream_name")
+        raw_subject_prefix = nats_cfg.get("subject_prefix")
 
         return cls(
             cameras=cfg["cameras"],
@@ -508,15 +579,17 @@ class EdgeWorker:
             reid_embedder=reid_embedder,
             lazy_gate_factory=lazy_gate_factory,
             topology=topology,
-            edge_node_id=str(cfg.get("edge_node_id", "edge-box-01")),
-            nats_url=str(nats_cfg.get("url", "nats://localhost:4222")),
-            stream_name=str(nats_cfg.get("stream_name", "MTMC")),
-            subject_prefix=str(nats_cfg.get("subject_prefix", "mtmc")),
+            edge_node_id=str("edge-box-01" if raw_edge_node_id is None else raw_edge_node_id),
+            nats_url=str("nats://localhost:4222" if raw_nats_url is None else raw_nats_url),
+            stream_name=str("MTMC" if raw_stream_name is None else raw_stream_name),
+            subject_prefix=str("mtmc" if raw_subject_prefix is None else raw_subject_prefix),
             target_fps=target_fps,
             publish_hz=publish_hz,
             heartbeat_interval_sec=heartbeat_interval_sec,
             read_timeout_ms=read_timeout_ms,
             metrics_port=metrics_port,
+            decoder_backend=decoder_backend,
+            batch_coalesce_ms=worker_cfg.get("batch_coalesce_ms"),
         )
 
     @property
@@ -528,7 +601,11 @@ class EdgeWorker:
 
     def _event_ts_ms(self, pkt: FramePacket) -> int:
         src = self._sources[pkt.cam_id]
-        raw_ts = pkt.ts_ms + self._mono_to_epoch_ms if isinstance(src, RTSPThreadedSource) else pkt.ts_ms
+        raw_ts = (
+            pkt.ts_ms + self._mono_to_epoch_ms
+            if getattr(src, "uses_monotonic_ts", False)
+            else pkt.ts_ms
+        )
         prev = self._last_event_ts_ms.get(pkt.cam_id)
         ts_ms = raw_ts if prev is None else max(prev, raw_ts)
         self._last_event_ts_ms[pkt.cam_id] = ts_ms
@@ -575,7 +652,11 @@ class EdgeWorker:
         *,
         count_oob: bool = True,
     ) -> list[float] | None:
-        if self._topology is None or not self._topology.has_homography(cam_id):
+        if (
+            cam_id in self._homography_disabled_cams
+            or self._topology is None
+            or not self._topology.has_homography(cam_id)
+        ):
             return None
         projected = self._topology.project_foot_to_world(cam_id, foot_xy)
         if projected is None:
@@ -767,6 +848,25 @@ class EdgeWorker:
 
         batch_outputs: list[tuple[FramePacket, int, list[TrackState], list[ClosedTrackEvent]]] = []
         for idx, pkt in enumerate(packets):
+            frame_h, frame_w = pkt.image_bgr.shape[:2]
+            frame_wh = (int(frame_w), int(frame_h))
+            expected_wh = self._initial_frame_wh.get(pkt.cam_id)
+            if expected_wh is None:
+                self._initial_frame_wh[pkt.cam_id] = frame_wh
+            elif frame_wh != expected_wh:
+                if pkt.cam_id not in self._homography_disabled_cams:
+                    self._homography_disabled_cams.add(pkt.cam_id)
+                    self._log.error(
+                        f"Frame geometry changed for {pkt.cam_id}: {expected_wh} -> {frame_wh}; "
+                        "disabling homography projection",
+                        cam_id=pkt.cam_id,
+                        frame_id=pkt.frame_id,
+                        error_code=ErrorCode.CV_INGEST_004,
+                        context={"expected_wh": list(expected_wh), "actual_wh": list(frame_wh)},
+                    )
+            else:
+                self._homography_disabled_cams.discard(pkt.cam_id)
+
             if idx in detections_by_idx:
                 det = detections_by_idx[idx]
             else:
@@ -965,7 +1065,9 @@ class EdgeWorker:
             pkt_id = id(pkt)
             cam_fps = per_cam_fps.get(pkt.cam_id, 0.0)
             has_homography = bool(
-                self._topology is not None and self._topology.has_homography(pkt.cam_id)
+                pkt.cam_id not in self._homography_disabled_cams
+                and self._topology is not None
+                and self._topology.has_homography(pkt.cam_id)
             )
             coord_space: CoordSpace = "world" if has_homography else "pixel"
             objects: list[TrackletObject] = []
@@ -1106,6 +1208,17 @@ class EdgeWorker:
             finally:
                 self._started = False
 
+    def _poll_source(self, cam_id: str, src: FrameSource) -> FramePacket | None:
+        try:
+            return src.read()
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning(
+                f"Frame read failed for {cam_id}: {exc}",
+                cam_id=cam_id,
+                error_code=ErrorCode.CV_INGEST_001,
+            )
+            return None
+
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         """Execute the batched worker loop until stop_event is set."""
         self._stop_event = stop_event if stop_event is not None else asyncio.Event()
@@ -1118,6 +1231,17 @@ class EdgeWorker:
         next_tick = time.monotonic()
         next_flush = next_tick + flush_interval
         next_heartbeat = next_tick
+        has_received_packet = False
+        mono_flags = [
+            bool(getattr(src, "uses_monotonic_ts", False))
+            for src in self._sources.values()
+        ]
+        all_live_rtsp = bool(mono_flags) and all(mono_flags)
+        if any(mono_flags) and not all_live_rtsp:
+            self._log.warning(
+                "Mixed monotonic/wall-clock frame sources detected; falling back to target_fps pacing",
+                error_code=ErrorCode.CV_INGEST_001,
+            )
 
         def _advance_deadline(deadline: float, interval: float, current: float) -> float:
             missed = int((current - deadline) // interval) + 1
@@ -1131,21 +1255,43 @@ class EdgeWorker:
                 avg_fps = 0.0
 
                 if now >= next_tick:
-                    packets: list[FramePacket] = []
+                    pending: dict[str, FramePacket] = {}
                     for cam_id, src in self._sources.items():
-                        try:
-                            pkt = src.read()
-                        except Exception as exc:  # noqa: BLE001
-                            self._log.warning(
-                                f"Frame read failed for {cam_id}: {exc}",
-                                cam_id=cam_id,
-                                error_code=ErrorCode.CV_INGEST_001,
-                            )
-                            continue
+                        pkt = self._poll_source(cam_id, src)
                         if pkt is not None:
-                            packets.append(pkt)
+                            pending[cam_id] = pkt
+
+                    if self._batch_coalesce_sec > 0.0 and pending:
+                        connected_cams = {
+                            cid
+                            for cid, s in self._sources.items()
+                            if getattr(s, "is_connected", True)
+                        }
+                        if connected_cams and not connected_cams.issubset(pending):
+                            coalesce_deadline = now + self._batch_coalesce_sec
+                            while (
+                                connected_cams
+                                and not connected_cams.issubset(pending)
+                                and not self._stop_event.is_set()
+                                and time.monotonic() < coalesce_deadline
+                            ):
+                                await asyncio.sleep(0.001)
+                                for cam_id, src in self._sources.items():
+                                    if cam_id in pending or not getattr(src, "is_connected", True):
+                                        continue
+                                    pkt = self._poll_source(cam_id, src)
+                                    if pkt is not None:
+                                        pending[cam_id] = pkt
+                                connected_cams = {
+                                    cid
+                                    for cid, s in self._sources.items()
+                                    if getattr(s, "is_connected", True)
+                                }
+
+                    packets = [pending[cid] for cid in self._cam_ids if cid in pending]
 
                     if packets:
+                        has_received_packet = True
                         outputs = await loop.run_in_executor(
                             self._gpu_executor,
                             self._process_batch_sync,
@@ -1156,10 +1302,19 @@ class EdgeWorker:
                             self._frame_times[pkt.cam_id].append(now)
                         avg_fps, per_cam_fps = self._sync_ingest_metrics(now)
                         self._stage_batch_outputs(outputs, per_cam_fps)
+                        if all_live_rtsp:
+                            next_tick = now
+                        else:
+                            next_tick = max(now, next_tick + tick_interval)
                     else:
                         avg_fps, _ = self._sync_ingest_metrics(now)
+                        if all_live_rtsp:
+                            next_tick = now + min(0.002, tick_interval)
+                        elif has_received_packet:
+                            next_tick = max(now, next_tick + tick_interval)
+                        else:
+                            next_tick = now + min(0.002, tick_interval)
                     did_sync_metrics = True
-                    next_tick = _advance_deadline(next_tick, tick_interval, now)
 
                 if now >= next_heartbeat:
                     if not did_sync_metrics:
@@ -1184,12 +1339,12 @@ class EdgeWorker:
                     await self._publisher.flush_updates()
                     next_flush = _advance_deadline(next_flush, flush_interval, now)
 
-                sleep_for = max(
-                    0.001,
-                    min(next_tick, next_flush, next_heartbeat) - time.monotonic(),
-                )
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_for)
+                sleep_for = min(next_tick, next_flush, next_heartbeat) - time.monotonic()
+                if sleep_for <= 0.0:
+                    await asyncio.sleep(0)
+                else:
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_for)
         finally:
             await self.stop()
 
@@ -1204,7 +1359,7 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--detector",
-        choices=["ultralytics", "color_box"],
+        choices=["ultralytics", "trt", "color_box"],
         default=None,
         help="Optional detector backend override",
     )

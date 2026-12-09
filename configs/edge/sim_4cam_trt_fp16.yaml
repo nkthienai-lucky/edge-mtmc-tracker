@@ -1,0 +1,84 @@
+edge_node_id: edge-box-01
+
+nats:
+  url: nats://localhost:4222
+  stream_name: MTMC
+  subject_prefix: mtmc
+
+worker:
+  target_fps: 30.0
+  publish_hz: 1.5
+  heartbeat_interval_sec: 5.0
+  read_timeout_ms: 5000
+  metrics_port: 9101
+  decoder_backend: ffmpeg_nvdec
+
+detector:
+  type: trt
+  model_path: models/yolo11s_fp16_b4.engine
+  imgsz: 640
+  conf_floor: 0.10
+  iou: 0.70
+  max_det: 500
+  agnostic_nms: true
+  device: cuda:0
+  preprocess_mode: gpu
+
+tracker:
+  type: improved
+  conf_low: 0.15
+  track_activation_threshold: 0.55
+  high_conf_det_threshold: 0.55
+  minimum_consecutive_frames: 3
+  frame_rate: 30.0
+  buffer_seconds: 2.0
+  cbiou_beta1: 0.50
+  cbiou_beta2: 0.85
+  size_ratio_max: 2.5
+  stage1_iou_threshold: 0.20
+  stage2_iou_threshold: 0.15
+  stage3_iou_threshold: 0.20
+  tentative_iou_threshold: 0.20
+  occlusion_iou_threshold: 0.35
+  use_nsa_kalman: true
+  nsa_alpha_min: 0.15
+  nsa_alpha_max: 4.0
+  coasting_velocity_damping: 0.5
+  use_cmc: false
+
+reid:
+  enabled: true
+  backend: trt
+  model_path: models/resnet34_veri776_fp16.engine
+  embedding_dim: 512
+  input_size_hw: [256, 256]
+  max_batch_size: 32
+  device: cuda:0
+  preprocess_mode: gpu
+  to_rgb: false
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+lazy_reid:
+  enabled: true
+  min_quality: 0.45
+  min_area_px: 400.0
+  max_occlusion_iou: 0.45
+  weights: [0.40, 0.35, 0.25, 0.00]
+  occlusion_high_iou: 0.35
+  occlusion_clear_iou: 0.15
+  quality_improve_delta: 0.10
+  refresh_interval_ms: 8000
+  max_keyframes_per_track: 4
+
+topology_path: data/prepared/synthehicle/Town01-O-day/topology.yaml
+
+cameras:
+  - cam_id: C01
+    rtsp_url: rtsp://localhost:8554/C01
+  - cam_id: C02
+    rtsp_url: rtsp://localhost:8554/C02
+  - cam_id: C03
+    rtsp_url: rtsp://localhost:8554/C03
+  - cam_id: C04
+    rtsp_url: rtsp://localhost:8554/C04

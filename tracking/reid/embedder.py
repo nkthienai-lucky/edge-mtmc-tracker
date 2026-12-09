@@ -5,13 +5,21 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
+
+from common.errors import ErrorCode
+
+if TYPE_CHECKING:
+    from common.trt_runtime import TrtEngineRunner
+
+logger = logging.getLogger(__name__)
 
 REID_PREPROCESS_VERSION = "v1"
 
@@ -29,6 +37,11 @@ _COMMON_FACTORY_KEYS: frozenset[str] = frozenset(
 )
 _ONNX_FACTORY_KEYS: frozenset[str] = _COMMON_FACTORY_KEYS | {"providers"}
 _TORCH_FACTORY_KEYS: frozenset[str] = _COMMON_FACTORY_KEYS | {"device", "use_fp16"}
+_TRT_FACTORY_KEYS: frozenset[str] = _COMMON_FACTORY_KEYS | {
+    "engine_path",
+    "preprocess_mode",
+    "device",
+}
 
 
 def _validate_bool(value: Any, name: str) -> bool:
@@ -137,6 +150,22 @@ def extract_bbox_crop(
     return np.ascontiguousarray(frame_bgr[y1:y2, x1:x2].copy())
 
 
+def _validate_crop_bgr(crop: np.ndarray, idx: int) -> None:
+    """Validate that a crop is a non-empty 3-channel uint8 BGR ndarray."""
+    if (
+        not isinstance(crop, np.ndarray)
+        or crop.dtype != np.uint8
+        or crop.ndim != 3
+        or crop.shape[2] != 3
+        or crop.shape[0] < 1
+        or crop.shape[1] < 1
+    ):
+        raise ValueError(
+            f"Crop at index {idx} must be a non-empty 3-channel uint8 ndarray, "
+            f"got {type(crop).__name__}"
+        )
+
+
 def preprocess_crops_nchw(
     crops_bgr: Sequence[np.ndarray],
     input_size_hw: tuple[int, int],
@@ -161,18 +190,7 @@ def preprocess_crops_nchw(
     batch = np.empty((len(crops_bgr), 3, target_h, target_w), dtype=np.float32)
 
     for idx, crop in enumerate(crops_bgr):
-        if (
-            not isinstance(crop, np.ndarray)
-            or crop.dtype != np.uint8
-            or crop.ndim != 3
-            or crop.shape[2] != 3
-            or crop.shape[0] < 1
-            or crop.shape[1] < 1
-        ):
-            raise ValueError(
-                f"Crop at index {idx} must be a non-empty 3-channel uint8 ndarray, "
-                f"got {type(crop).__name__}"
-            )
+        _validate_crop_bgr(crop, idx)
         resized = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
         if use_rgb:
             resized = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
@@ -485,6 +503,56 @@ class OnnxReIDEmbedder(BaseReIDEmbedder):
         }
 
 
+_SUPPORTED_TORCHVISION_RESNETS = frozenset({"resnet18", "resnet34", "resnet50", "resnet101", "resnet152"})
+
+
+def _build_torch_model_from_state_dict(
+    ckpt: dict[str, Any],
+    *,
+    embedding_dim: int,
+    model_path: Path,
+    jit_exc: Exception,
+) -> Any:
+    """Reconstruct a backbone nn.Module from a deploy state_dict checkpoint."""
+    import torch
+    import torchvision.models as tv_models
+
+    model_name = ckpt.get("model_name")
+    state_dict = ckpt.get("state_dict")
+    if not isinstance(model_name, str) or model_name not in _SUPPORTED_TORCHVISION_RESNETS:
+        raise TypeError(
+            f"Unsupported PyTorch checkpoint at {model_path}: expected TorchScript, "
+            f"nn.Module, or supported state_dict checkpoint (got model_name={model_name!r})"
+        ) from jit_exc
+    if not isinstance(state_dict, dict):
+        raise TypeError(
+            f"Unsupported PyTorch checkpoint at {model_path}: missing dict state_dict"
+        ) from jit_exc
+    feat_dim = ckpt.get("feat_dim")
+    if feat_dim is not None:
+        parsed_feat_dim = _validate_int(feat_dim, "feat_dim", min_value=1)
+        if parsed_feat_dim != embedding_dim:
+            raise ValueError(
+                f"Checkpoint feat_dim={parsed_feat_dim} does not match embedding_dim={embedding_dim}"
+            )
+
+    builder = getattr(tv_models, model_name)
+    model = builder(weights=None)
+    fc_in_features = getattr(getattr(model, "fc", None), "in_features", None)
+    if fc_in_features is None or int(fc_in_features) != embedding_dim:
+        raise ValueError(
+            f"Backbone {model_name!r} fc.in_features={fc_in_features} does not match "
+            f"embedding_dim={embedding_dim}"
+        )
+    model.fc = torch.nn.Identity()
+    cleaned_sd = {
+        k.removeprefix("module."): v
+        for k, v in state_dict.items()
+    }
+    model.load_state_dict(cleaned_sd, strict=True)
+    return model
+
+
 class TorchReIDEmbedder(BaseReIDEmbedder):
     """PyTorch Re-ID embedder with CUDA FP16 autocast support (e.g. RTX 5060 sm_120)."""
 
@@ -528,12 +596,20 @@ class TorchReIDEmbedder(BaseReIDEmbedder):
                 loaded_model = torch.jit.load(str(self._model_path), map_location="cpu")
             except RuntimeError as jit_exc:
                 obj = torch.load(str(self._model_path), map_location="cpu", weights_only=False)
-                if not isinstance(obj, torch.nn.Module):
+                if isinstance(obj, torch.nn.Module):
+                    loaded_model = obj
+                elif isinstance(obj, dict):
+                    loaded_model = _build_torch_model_from_state_dict(
+                        obj,
+                        embedding_dim=self._embedding_dim,
+                        model_path=self._model_path,
+                        jit_exc=jit_exc,
+                    )
+                else:
                     raise TypeError(
                         f"Unsupported PyTorch checkpoint at {self._model_path}: expected "
-                        "TorchScript or nn.Module"
+                        "TorchScript, nn.Module, or supported state_dict checkpoint"
                     ) from jit_exc
-                loaded_model = obj
 
         resolved_device = (
             device if device is not None else ("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -626,21 +702,243 @@ class TorchReIDEmbedder(BaseReIDEmbedder):
         }
 
 
+def _resolve_trt_engine_path(
+    model_path: str | Path | None,
+    engine_path: str | Path | None,
+    runner: Any | None,
+) -> Path | None:
+    """Validate and resolve model_path/engine_path for TensorRT Re-ID embedders."""
+    if (
+        model_path is not None
+        and engine_path is not None
+        and Path(model_path).resolve() != Path(engine_path).resolve()
+    ):
+        raise ValueError(
+            f"model_path ({model_path!r}) and engine_path ({engine_path!r}) do not match"
+        )
+    resolved = engine_path if engine_path is not None else model_path
+    if resolved is None and runner is None:
+        raise ValueError(
+            "Either model_path, engine_path, or runner must be provided for TrtReIDEmbedder"
+        )
+    return Path(resolved) if resolved is not None else None
+
+
+class TrtReIDEmbedder(BaseReIDEmbedder):
+    """TensorRT 10.x Re-ID embedder with CPU/GPU preprocessing and micro-batching."""
+
+    def __init__(
+        self,
+        model_path: str | Path | None = None,
+        *,
+        engine_path: str | Path | None = None,
+        embedding_dim: int = 512,
+        input_size_hw: tuple[int, int] = (256, 256),
+        max_batch_size: int = 32,
+        device: str = "cuda:0",
+        preprocess_mode: Literal["cpu", "gpu"] = "cpu",
+        to_rgb: bool = True,
+        mean: tuple[float, float, float] = (0.485, 0.456, 0.406),
+        std: tuple[float, float, float] = (0.229, 0.224, 0.225),
+        runner: TrtEngineRunner | None = None,
+    ) -> None:
+        self._engine_path = _resolve_trt_engine_path(model_path, engine_path, runner)
+
+        self._embedding_dim = _validate_int(embedding_dim, "embedding_dim", min_value=1)
+        self._input_size_hw = _validate_hw(input_size_hw)
+        self._max_batch_size = _validate_int(max_batch_size, "max_batch_size", min_value=1)
+        self._device = str(device)
+        if preprocess_mode not in ("cpu", "gpu"):
+            raise ValueError(
+                f"preprocess_mode must be 'cpu' or 'gpu', got {preprocess_mode!r}"
+            )
+        self._preprocess_mode: Literal["cpu", "gpu"] = preprocess_mode
+        self._to_rgb = _validate_bool(to_rgb, "to_rgb")
+        self._mean = _validate_rgb_triple(mean, "mean")
+        self._std = _validate_rgb_triple(std, "std", strictly_positive=True)
+
+        if runner is None:
+            from common.trt_runtime import TrtEngineRunner
+
+            assert self._engine_path is not None
+            self._runner: Any = TrtEngineRunner(self._engine_path, device=self._device)
+        else:
+            self._runner = runner
+
+        raw_runner_max_batch = getattr(self._runner, "max_batch_size", None)
+        if raw_runner_max_batch is None:
+            raw_runner_max_batch = self._runner.meta.input_shapes["max"][0]
+        runner_max_batch = _validate_int(raw_runner_max_batch, "max_batch_size", min_value=1)
+        self._effective_max_batch = min(self._max_batch_size, runner_max_batch)
+
+    @property
+    def embedding_dim(self) -> int:
+        return self._embedding_dim
+
+    @property
+    def input_size_hw(self) -> tuple[int, int]:
+        return self._input_size_hw
+
+    @property
+    def effective_max_batch(self) -> int:
+        """Maximum batch size executed per TensorRT inference call."""
+        return self._effective_max_batch
+
+    @property
+    def device(self) -> str:
+        """Target execution device string."""
+        return str(getattr(self._runner, "device", self._device))
+
+    def warmup(self) -> None:
+        """Warm TensorRT Re-ID kernels via TrtEngineRunner."""
+        self._runner.warmup()
+
+    def _preprocess_gpu_chunk(
+        self,
+        crops_chunk: Sequence[np.ndarray],
+        torch_mod: Any,
+        f_mod: Any,
+    ) -> Any:
+        target_h, target_w = self._input_size_hw
+        target_device = self.device
+        batch_t = torch_mod.empty(
+            (len(crops_chunk), 3, target_h, target_w),
+            dtype=torch_mod.float32,
+            device=target_device,
+        )
+        mean_t = torch_mod.tensor(
+            self._mean, dtype=torch_mod.float32, device=target_device
+        ).view(1, 3, 1, 1)
+        std_t = torch_mod.tensor(
+            self._std, dtype=torch_mod.float32, device=target_device
+        ).view(1, 3, 1, 1)
+
+        for idx, crop in enumerate(crops_chunk):
+            _validate_crop_bgr(crop, idx)
+            t = torch_mod.from_numpy(np.ascontiguousarray(crop)).to(device=target_device)
+            if self._to_rgb:
+                t = t.flip(-1)
+            t = t.permute(2, 0, 1).unsqueeze(0).to(dtype=torch_mod.float32) * (1.0 / 255.0)
+            if (crop.shape[0], crop.shape[1]) != (target_h, target_w):
+                t = f_mod.interpolate(
+                    t,
+                    size=(target_h, target_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=False,
+                )
+            batch_t[idx] = ((t - mean_t) / std_t)[0]
+        return batch_t
+
+    def _infer_and_validate_chunk(self, chunk_tensor: Any, torch_mod: Any) -> np.ndarray:
+        output_names = self._runner.meta.output_names
+        if not output_names:
+            raise ValueError("TensorRT Re-ID runner metadata has empty output_names")
+        output_name = output_names[0]
+        outputs = self._runner.infer(chunk_tensor)
+        if output_name not in outputs:
+            raise KeyError(
+                f"Expected TensorRT output binding {output_name!r} in runner outputs, "
+                f"got {sorted(outputs.keys())}"
+            )
+        raw_out = outputs[output_name]
+        raw_np = raw_out.detach().to(dtype=torch_mod.float32, device="cpu").numpy()
+        normed, valid_mask = normalize_and_validate_embeddings(
+            raw_np, expected_dim=self._embedding_dim
+        )
+        if not bool(np.all(valid_mask)):
+            logger.warning(
+                "%s: rejected %d/%d invalid TensorRT Re-ID embedding(s) (zero-norm/non-finite/wrong-dim)",
+                ErrorCode.CV_MTMC_001.value,
+                int((~valid_mask).sum()),
+                len(valid_mask),
+            )
+        return normed
+
+    def extract_batch(self, crops_bgr: Sequence[np.ndarray]) -> np.ndarray:
+        """Extract ``(N, embedding_dim)`` L2-normalized embeddings via TensorRT micro-batches."""
+        if len(crops_bgr) == 0:
+            return np.zeros((0, self._embedding_dim), dtype=np.float32)
+
+        import torch
+
+        step = self._effective_max_batch
+        parts: list[np.ndarray] = []
+
+        if self._preprocess_mode == "cpu":
+            for start in range(0, len(crops_bgr), step):
+                chunk_crops = crops_bgr[start : start + step]
+                chunk_np = preprocess_crops_nchw(
+                    chunk_crops,
+                    self._input_size_hw,
+                    to_rgb=self._to_rgb,
+                    mean=self._mean,
+                    std=self._std,
+                )
+                parts.append(self._infer_and_validate_chunk(torch.from_numpy(chunk_np), torch))
+        else:
+            import torch.nn.functional as F
+
+            for start in range(0, len(crops_bgr), step):
+                chunk_crops = crops_bgr[start : start + step]
+                chunk_t = self._preprocess_gpu_chunk(chunk_crops, torch, F)
+                parts.append(self._infer_and_validate_chunk(chunk_t, torch))
+
+        return np.concatenate(parts, axis=0)
+
+    def cache_metadata(self) -> dict[str, Any]:
+        """Return engine hash and preprocessing parameters for ReID cache keying."""
+        meta = self._runner.meta
+        return {
+            "backend": "trt",
+            "embedding_dim": self._embedding_dim,
+            "input_size_hw": list(self._input_size_hw),
+            "to_rgb": self._to_rgb,
+            "mean": list(self._mean),
+            "std": list(self._std),
+            "reid_model_hash": meta.engine_sha256,
+            "reid_preprocess_version": (
+                f"{REID_PREPROCESS_VERSION}:{'rgb' if self._to_rgb else 'bgr'}:"
+                f"{self._input_size_hw[0]}x{self._input_size_hw[1]}"
+            ),
+        }
+
+
+def _cfg_value(cfg: Mapping[str, Any], key: str, default: Any) -> Any:
+    val = cfg.get(key)
+    return default if val is None else val
+
+
+def _cfg_seq(cfg: Mapping[str, Any], key: str, default: tuple[Any, ...]) -> Any:
+    val = cfg.get(key)
+    if val is None:
+        return default
+    if isinstance(val, (str, bytes)):
+        return val
+    if isinstance(val, Sequence):
+        return tuple(val)
+    return val
+
+
 def create_reid_embedder(cfg: Mapping[str, Any]) -> BaseReIDEmbedder:
-    """Construct an ONNX or PyTorch Re-ID embedder from a validated config mapping."""
+    """Construct an ONNX, PyTorch, or TensorRT Re-ID embedder from a validated config mapping."""
     if not isinstance(cfg, Mapping):
         raise TypeError(f"Re-ID embedder config must be a Mapping, got {type(cfg).__name__}")
 
     model_path = cfg.get("model_path")
+    engine_path = cfg.get("engine_path")
     raw_backend = cfg.get("backend")
     if raw_backend is None:
-        if model_path is None:
+        inferred_path = engine_path if engine_path is not None else model_path
+        if inferred_path is None:
             raise ValueError("Re-ID embedder config must specify 'backend' or 'model_path'")
-        suffix = Path(model_path).suffix.lower()
+        suffix = Path(inferred_path).suffix.lower()
         if suffix == ".onnx":
             backend = "onnx"
         elif suffix in {".pt", ".pth", ".ts"}:
             backend = "torch"
+        elif suffix == ".engine":
+            backend = "trt"
         else:
             raise ValueError(
                 f"Cannot infer Re-ID backend from model_path extension {suffix!r}; "
@@ -655,16 +953,15 @@ def create_reid_embedder(cfg: Mapping[str, Any]) -> BaseReIDEmbedder:
             raise ValueError(f"Unknown config keys for ONNX Re-ID embedder: {sorted(unknown)}")
         if model_path is None:
             raise ValueError("'model_path' is required for ONNX Re-ID embedder")
-        hw_val = cfg.get("input_size_hw", (256, 256))
         return OnnxReIDEmbedder(
             model_path=model_path,
-            embedding_dim=cfg.get("embedding_dim", 512),
-            default_input_size_hw=(hw_val[0], hw_val[1]) if isinstance(hw_val, Sequence) else hw_val,
-            max_batch_size=cfg.get("max_batch_size", 32),
+            embedding_dim=_cfg_value(cfg, "embedding_dim", 512),
+            default_input_size_hw=_cfg_seq(cfg, "input_size_hw", (256, 256)),
+            max_batch_size=_cfg_value(cfg, "max_batch_size", 32),
             providers=cfg.get("providers"),
-            to_rgb=cfg.get("to_rgb", True),
-            mean=tuple(cfg.get("mean", (0.485, 0.456, 0.406))),
-            std=tuple(cfg.get("std", (0.229, 0.224, 0.225))),
+            to_rgb=_cfg_value(cfg, "to_rgb", True),
+            mean=_cfg_seq(cfg, "mean", (0.485, 0.456, 0.406)),
+            std=_cfg_seq(cfg, "std", (0.229, 0.224, 0.225)),
         )
 
     if backend == "torch":
@@ -673,17 +970,34 @@ def create_reid_embedder(cfg: Mapping[str, Any]) -> BaseReIDEmbedder:
             raise ValueError(f"Unknown config keys for Torch Re-ID embedder: {sorted(unknown)}")
         if model_path is None:
             raise ValueError("'model_path' is required for Torch Re-ID embedder")
-        hw_val = cfg.get("input_size_hw", (256, 256))
         return TorchReIDEmbedder(
             model_path=model_path,
-            embedding_dim=cfg.get("embedding_dim", 512),
-            input_size_hw=(hw_val[0], hw_val[1]) if isinstance(hw_val, Sequence) else hw_val,
-            max_batch_size=cfg.get("max_batch_size", 32),
+            embedding_dim=_cfg_value(cfg, "embedding_dim", 512),
+            input_size_hw=_cfg_seq(cfg, "input_size_hw", (256, 256)),
+            max_batch_size=_cfg_value(cfg, "max_batch_size", 32),
             device=cfg.get("device"),
-            use_fp16=cfg.get("use_fp16", True),
-            to_rgb=cfg.get("to_rgb", True),
-            mean=tuple(cfg.get("mean", (0.485, 0.456, 0.406))),
-            std=tuple(cfg.get("std", (0.229, 0.224, 0.225))),
+            use_fp16=_cfg_value(cfg, "use_fp16", True),
+            to_rgb=_cfg_value(cfg, "to_rgb", True),
+            mean=_cfg_seq(cfg, "mean", (0.485, 0.456, 0.406)),
+            std=_cfg_seq(cfg, "std", (0.229, 0.224, 0.225)),
+        )
+
+    if backend == "trt":
+        unknown = set(cfg.keys()) - _TRT_FACTORY_KEYS
+        if unknown:
+            raise ValueError(f"Unknown config keys for TRT Re-ID embedder: {sorted(unknown)}")
+        raw_device = _cfg_value(cfg, "device", "cuda:0")
+        return TrtReIDEmbedder(
+            model_path=model_path,
+            engine_path=engine_path,
+            embedding_dim=_cfg_value(cfg, "embedding_dim", 512),
+            input_size_hw=_cfg_seq(cfg, "input_size_hw", (256, 256)),
+            max_batch_size=_cfg_value(cfg, "max_batch_size", 32),
+            device=str(raw_device),
+            preprocess_mode=_cfg_value(cfg, "preprocess_mode", "cpu"),
+            to_rgb=_cfg_value(cfg, "to_rgb", True),
+            mean=_cfg_seq(cfg, "mean", (0.485, 0.456, 0.406)),
+            std=_cfg_seq(cfg, "std", (0.229, 0.224, 0.225)),
         )
 
     raise ValueError(f"Unsupported Re-ID embedder backend: {backend!r}")

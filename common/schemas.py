@@ -108,6 +108,7 @@ class HealthResponse(BaseModel):
     nats_connected: bool = True
     active_global_tracks: NonBoolInt = Field(default=0, ge=0)
     gallery_size: NonBoolInt = Field(default=0, ge=0)
+    central_rss_mb: FiniteFloat | None = Field(default=None, ge=0.0)
 
 
 class GlobalTrackItem(BaseModel):

@@ -2,41 +2,55 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M3 — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5 & Synthehicle) Complete (M4–M5 Pending)` (đã chốt môi trường `Python 3.12 (uv)` trên `RTX 5060`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), đường ống 2-cam Walking Skeleton `MediaMTX → EdgeWorker → NATS → Qdrant → FastAPI`, và Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` (`gallery>=100`) trên `Synthehicle` với `-95.86%` Re-ID forward passes & `8.40 KB/s/cam`; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
+> **Trạng thái:** `M4 — Edge TensorRT (FP16/INT8) & 4-Stream Batched NVDEC Simulation Complete (M5 Pending)` (đã hoàn tất môi trường `Python 3.12 (uv)` trên `RTX 5060 sm_120`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` trên `Synthehicle`, và **M4 TensorRT `10.16.1.11` `FP16` + 4-Stream `FFmpeg NVDEC` Live Soak 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`): `29.50 FPS/stream`, Peak VRAM `1,481.56 MiB`, Wire `8.30 KB/s/cam`, Central Keyframe `P95 = 18.00 ms`, 4/4 integration tests passed**; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
 
 ---
 
-## Quickstart (M1–M3)
+## Quickstart (M1–M4)
 
 ```bash
 # 1. Cài đặt môi trường Python 3.12 qua uv & chạy unit tests
 uv sync
-.venv/bin/pytest tests/unit -v
+.venv/bin/pytest tests/unit -q
 
-# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream + Qdrant (Docker CPU)
-docker compose -f ops/docker-compose.yml --profile mtmc up -d mediamtx nats qdrant
+# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream + Qdrant + Central MTMC (Docker CPU)
+docker compose -p ops -f ops/docker-compose.yml --profile central up -d
 
-# 3. Đẩy 2 luồng demo RTSP -> EdgeWorker -> Central Server
-./ops/stream_demo.sh
-.venv/bin/uvicorn central.api:app --host 0.0.0.0 --port 8000
-.venv/bin/python -m edge.main --config configs/edge/walking_skeleton_2cam.yaml
+# 3. Export TensorRT 10.16 engines trên máy đích (RTX 5060 sm_120)
+.venv/bin/python -m ops.export_trt --task detect --weights models/yolo11s.pt --onnx-out models/yolo11s_b4.onnx --engine-out models/yolo11s_fp16_b4.engine --precision fp16 --imgsz 640 --max-batch 4
+.venv/bin/python -m ops.export_trt --task detect --onnx models/yolo11s_b4.onnx --engine-out models/yolo11s_int8_b4.engine --precision int8 --imgsz 640 --max-batch 4 --calib-dir data/prepared/visdrone_mot
+.venv/bin/python -m ops.export_trt --task detect --onnx models/yolo11s_b4.onnx --engine-out models/yolo11s_int8_mixed_b4.engine --precision int8 --imgsz 640 --max-batch 4 --calib-dir data/prepared/visdrone_mot --mixed-precision-head-fp32
+.venv/bin/python -m ops.export_trt --task reid --onnx models/resnet34_veri776.onnx --engine-out models/resnet34_veri776_fp16.engine --precision fp16 --min-batch 1 --opt-batch 8 --max-batch 32
 
-# 4. Chạy lại SCT Eval (M1-M2) & MTMC Synthehicle Ablation (M3: M-Base -> E5 + Online Qdrant)
+# 4. Chạy 4 luồng RTSP demo (cần 4 input video/dir, mặc định dùng Synthehicle Town01-O-day) -> EdgeWorker TRT FP16
+./ops/stream_demo.sh --cams 4
+.venv/bin/python -m edge.main --config configs/edge/sim_4cam_trt_fp16.yaml
+
+# 5. Chạy lại SCT/MTMC Ablation (M1–M3) & M4 Edge TensorRT Benchmarks / 15-min Soak + Integration Tests
 .venv/bin/python -m eval.run_sct_eval --config configs/trackers/e2_cmc_visdrone.yaml
-.venv/bin/python -m eval.prepare_synthehicle --config configs/datasets/synthehicle_val.yaml --download
-.venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/m_base_synthehicle.yaml
 .venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/e5_rerank_hac_synthehicle.yaml
-.venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/e4_st_graph_synthehicle.yaml --mode online_sliding_window
+.venv/bin/python -m eval.bench_edge --mode precision --out eval/results/M4_precision.json
+.venv/bin/python -m eval.bench_edge --mode pipeline --out eval/results/M4_pipeline.json
+.venv/bin/python -m eval.bench_edge --mode soak --duration-sec 900 --sample-interval-sec 10 --central-url http://127.0.0.1:8000 --out eval/results/M4_soak_15m.json
+.venv/bin/pytest tests/integration -v
 ```
+
+### Tóm tắt kết quả M4 (`RTX 5060 sm_120`, `git_sha="aeb9382"`)
+
+| Hạng mục (`eval/results/M4_*.json`) | Kết quả đo được | Ngưỡng đạt |
+|---|---|---|
+| **Precision Gate (`M4_precision.json`)** | `TRT FP16` VisDrone `HOTA=29.37%` (`+0.83%` vs `FP32 28.54%`); Re-ID cosine `min=0.999770, mean=0.999926`; `INT8`/`INT8-Mixed` (`HOTA=11.83%/15.89%`) bị `CV_MODEL_004` từ chối & fallback về `FP16` | `ΔHOTA <= 1.5%`, `cos >= 0.995` |
+| **Pipeline `B=4` (`M4_pipeline.json`)** | `v1_target` (`NVDEC` + GPU Preprocess + `TRT FP16`): `27.11 FPS/stream` (`108.44` total, `36.79 ms/batch`, `nvdec_fallback_cams=[]`), `max_streams = 216` (`24.0 MiB/stream`) vs `Baseline 67` (`78.67 MiB/stream`) | `nvdec_fallback_cams == []` |
+| **15-min Live 4-Stream Soak (`M4_soak_15m.json`)** | **`29.50 FPS/stream`**, Peak VRAM **`1,481.56 MiB`**, Wire **`8.30 KB/s/cam`**, Central Keyframe **`P95 = 18.00 ms`** (`delta = 13,196`), `rss_stable = true`, `tracks_stable = true` | `>=25 FPS`, `<6,656 MiB`, `<=10 KB/s`, `P95<=50 ms` |
 
 ---
 
 ## Điểm nhấn kỹ thuật cốt lõi (Kiến trúc chốt v1 vs Mở rộng v2)
 
 ### Ngăn xếp v1 (`M1–M5` — Đóng băng để triển khai ngay)
-1. **Edge-Cloud Hybrid Bandwidth-First:** Media Plane dùng **`MediaMTX`** (Docker CPU); Edge chạy **1 Native WSL2 Multi-Stream Batched GPU Worker** (`Python 3.12` via `uv`, `FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16` via Python `trt.Builder`) và chỉ gửi metadata + vector Re-ID `512-dim float16` (`~3.2–5.5 KB/s/camera`) qua **`NATS JetStream`** (Apache-2.0; `Valkey` BSD-3 làm lựa chọn thay thế) thay vì stream RTSP thô (`4–8 Mbps`), **tiết kiệm ~99% băng thông mạng**.
+1. **Edge-Cloud Hybrid Bandwidth-First:** Media Plane dùng **`MediaMTX`** (Docker CPU); Edge chạy **1 Native WSL2 Multi-Stream Batched GPU Worker** (`Python 3.12` via `uv`, `FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16` via Python `trt.Builder`) và chỉ gửi metadata + vector Re-ID `512-dim float16` (`~8.3 KB/s/cam` đo thực tế trên 4-stream M4 soak) qua **`NATS JetStream`** (Apache-2.0; `Valkey` BSD-3 làm lựa chọn thay thế) thay vì stream RTSP thô (`4–8 Mbps`), **tiết kiệm ~98–99% băng thông mạng**.
 2. **Cải tiến lõi Single-Camera Tracking (SCT):** Thay thế matching IoU mặc định và Kalman tuyến tính bằng **Cascaded Buffered IoU (`C-BIoU`)** + **Noise-Scale Adaptive Kalman Filter (`NSA Kalman`)** + ngưỡng **Scale/FPS-Invariant** (tương thích `supervision`/`trackers`, sạch bản quyền Apache-2.0/MIT; `BaseDetector` tách `YOLO11` AGPL-3.0 khỏi `RT-DETR`/`DEIMv2-Nano` Apache-2.0).
 3. **Lazy Quality-Aware Keyframe Re-ID:** Thay vì chạy mạng Re-ID ở mọi frame cho mọi box, Edge Node chỉ trích xuất đặc trưng trên các khung hình đạt chuẩn chất lượng qua **standalone TRT FP16 `.engine`** (`OSNet-AIN` / `ResNet18-IBN`, `512-dim`, dynamic batch `1..32`) — giảm 80–90% chi phí Re-ID mà vẫn tăng `IDF1`.
 4. **Cross-Camera Spatio-Temporal Association:** Kết hợp **Quality-Weighted Tracklet Pooling**, **Camera Topology Transition Window** ($[t_{\min}, t_{\max}]$), **`Qdrant`** (Filter-aware HNSW trên Docker CPU; `USearch` embedded làm phương án nhẹ; `FAISS` chỉ dùng offline eval) và **$k$-Reciprocal Re-ranking / Constrained HAC** để gán **Global ID** xuyên camera.
@@ -75,7 +89,7 @@ flowchart LR
         RULES --> API
     end
 
-    LAZY -->|"~3.2-5.5 KB/s metadata"| BUS_NODE
+    LAZY -->|"~8.3 KB/s/cam metadata"| BUS_NODE
     BUS_NODE --> ST
 ```
 

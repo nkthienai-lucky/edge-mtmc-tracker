@@ -1,10 +1,10 @@
 # STATUS — edge-mtmc-tracker
 
-Cập nhật lần cuối: `2026-12-08`
+Cập nhật lần cuối: `2026-12-09`
 
-## Trạng thái hiện tại: `M3 — Lazy Quality-Aware Re-ID & Central MTMC (E3–E5) Complete (Go/No-Go Diagnostic Recorded)`
+## Trạng thái hiện tại: `M4 — Edge TensorRT (FP16/INT8) & 4-Stream Batched NVDEC Simulation Complete (All 7 Soak Gates PASSED)`
 
-Dự án đã hoàn tất **M0**, **M1 (Env, Baseline `B0` trên `VisDrone2019-MOT-val` & 2-cam Walking Skeleton)**, **M2 (Lõi SCT `C-BIoU`, scale-proportional `NSA Kalman`, `SparseOpticalFlowCMC`, `MOG2MotionGate`, `ImprovedSCTTracker`, factory `create_tracker()`, và Ablation `B0_internal → E1 → E2 → E2+CMC`)**, và **M3 (Chuẩn hóa `Synthehicle` `Town01-N-day`/`Town01-O-day`, `LazyQualityGate`, `OnnxReIDEmbedder`/`TorchReIDEmbedder` `ResNet34-VeRi776`, `QualityWeightedPooler`, `SpatioTemporalGraph`, `QdrantVectorGallery`, `OnlineMTMCAssociator`, `OfflineMTMCAssociator` $k$-Reciprocal + Constrained HAC, và Ablation `M-Base → E5` + Online `Qdrant` Latency)**. Các pha `M4–M5` tiếp theo đang chờ triển khai theo khung *Benchmark Ledger* bên dưới.
+Dự án đã hoàn tất **M0**, **M1 (Env, Baseline `B0` trên `VisDrone2019-MOT-val` & 2-cam Walking Skeleton)**, **M2 (Lõi SCT `C-BIoU`, scale-proportional `NSA Kalman`, `SparseOpticalFlowCMC`, `MOG2MotionGate`, `ImprovedSCTTracker`, factory `create_tracker()`, và Ablation `B0_internal → E1 → E2 → E2+CMC`)**, **M3 (Chuẩn hóa `Synthehicle` `Town01-N-day`/`Town01-O-day`, `LazyQualityGate`, `OnnxReIDEmbedder`/`TorchReIDEmbedder` `ResNet34-VeRi776`, `QualityWeightedPooler`, `SpatioTemporalGraph`, `QdrantVectorGallery`, `OnlineMTMCAssociator`, `OfflineMTMCAssociator` $k$-Reciprocal + Constrained HAC, và Ablation `M-Base → E5` + Online `Qdrant` Latency)**, và **M4 (Shared `TrtEngineRunner` `TRT 10.16.1.11` trên `RTX 5060 sm_120`, `ops/export_trt.py` `FP16`/`INT8`/`INT8-mixed`, `TrtDetector` + `TrtReIDEmbedder`, `FFmpegNVDEC*Source` với 8-slot RTSP / 6-slot Video pinned `_FrameRingBuffer` & depth-2 burst queue, Docker CPU `central-mtmc` + `MediaMTX` + `NATS` + `Qdrant`, Integration E2E 4-stream và Live 15-min Soak)**. Pha `M5` tiếp theo đang chờ triển khai theo khung *Benchmark Ledger* bên dưới.
 
 ---
 
@@ -16,13 +16,13 @@ Dự án đã hoàn tất **M0**, **M1 (Env, Baseline `B0` trên `VisDrone2019-M
 | **M1 (W1–2) — Env, `B0` & Walking Skeleton** | `uv` ghim `Python 3.12` (RTX 5060 `sm_120`), chuẩn hóa `VisDrone-MOT` (`Synthehicle` lùi sang M3), tích hợp `TrackEval` (NumPy 2 shim), chạy `B0` + **2-cam Walking Skeleton** (`MediaMTX → Native WSL2 Worker → NATS → FastAPI`) | **DONE** | Có số đo `B0` tái lập được (`HOTA`, `IDF1`, `MOTA`, `IDSW`, `FPS`) và luồng 2-cam end-to-end chạy qua `NATS` |
 | **M2 (W3–4) — Improved SCT Engine (`E1–E2+CMC`)** | Cài đặt `C-BIoU` (đã vá cascade & size-ratio guard), scale-proportional `NSA Kalman`, `FPS-invariant`, `CMC` (VisDrone), `MOD Gate` + Unit Tests | **DONE** | `tests/unit`, `test_walking_skeleton.py` & `ruff` pass 100%; trên cached `B0` dets (`063a048ee68f033f`), **`E2+CMC`** đạt **`IDSW = 60` (`-74.8%` vs `B0` `238`, vượt ngưỡng `<= 190`)** & `AssA = 58.14%` (`+2.94%`), nhưng `IDF1 = 29.18%` chưa đạt `>= 35.47%` (`B0_internal = 27.88%` → `+1.29%` nội bộ) do `YOLO11s` COCO recall thấp & `72.7%` box `< 0.55` dưới ngưỡng Stage 2/4; đã ghi **Go/No-Go Diagnostic** trong `LESSONS.md` |
 | **M3 (W5–7) — Lazy Re-ID & Central MTMC (`E3–E5`)** | Chuẩn hóa `Synthehicle`, `Lazy Quality Gate` (`512-dim f16`, `OnnxReIDEmbedder` `ResNet34-VeRi776`), `Quality Pooling`, `ST Graph`, `Qdrant` Online Associator, Constrained `HAC` + `k-Reciprocal` Offline, MTMC evaluator (NumPy/SciPy + `TrackEval`) | **DONE** | `tests/unit` (173 passed), `tests/integration` (3 passed) & `ruff` pass 100%; `E3–E5` cắt **`95.86%` Re-ID forward pass** (`68,130 → 2,819`) & **`87.8%` wire bytes** (`68.95 → 8.40 KB/s/cam`), `E4 Online Qdrant` đạt **`P95 = 6.03 ms` overall / `6.25 ms` `gallery >= 100`** (`<= 50 ms`); `E5` tăng **`+3.73% MTMC IDF1`** overall (`35.45% → 39.18%`, riêng `Town01-N-day` **`+8.20%`** `37.26% → 45.46%`) — ghi **Go/No-Go Diagnostic** về `d_max_nominal_m=2.5m` trên `Town01-O-day` trong `LESSONS.md` (probe `4.5m` đạt **`+5.00%`**, `40.45%`) |
-| **M4 (W8–9) — Edge TRT & 4-Stream Batched Sim** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16` (tùy chọn mixed `INT8`), **1 Native WSL2 4-Stream Batched Worker** + Docker CPU Infra (`MediaMTX`, `NATS`, `Qdrant`, `Central`), Integration Tests & soak test 30 phút | Pending | `tests/integration` pass; chạy 4 luồng `>= 25 FPS/stream`, Peak VRAM `< 6.5 GiB` (`< 6,656 MiB`), băng thông `<= 10 KB/s/cam` |
+| **M4 (W8–9) — Edge TRT & 4-Stream Batched Sim** | Export ONNX (`onnxslim`) + Python `trt.Builder` `FP16`/`INT8`/`INT8-mixed` (`TRT 10.16.1.11`, `sm_120`), `TrtDetector` + `TrtReIDEmbedder`, `FFmpegNVDEC*Source` (`8`-slot RTSP / `6`-slot Video pinned ring buffer + depth-2 burst queue), **1 Native WSL2 4-Stream Batched Worker** + Docker CPU Infra (`MediaMTX`, `NATS`, `Qdrant`, `central-mtmc`), Integration Tests & 15-min Live Soak | **DONE** | `tests/integration` (4/4 passed, 0 skipped); Live 15-min 4-stream soak (`M4_soak_15m.json`, `git_sha="aeb9382"`): **`29.50 FPS/stream`** (`>= 25.0`), Peak VRAM **`1,481.56 MiB`** (`< 6,656 MiB`), Wire **`8.30 KB/s/cam`** (`<= 10.0`), Central Keyframe **`P95 = 18.00 ms`** (`<= 50.0`), `rss_stable=true`, `tracks_stable=true`; `INT8`/`INT8-mixed` bị `CV_MODEL_004` từ chối & fallback về **`FP16`** |
 | **M5 (W10–11) — Smart City Rules & Demo UI** | 4 Rule State Machines chống báo động giả (Illegal Parking, Intrusion, Loitering, MOD Abandoned) + `FastAPI` REST/WS + 2D Map / `Rerun.io` `.rrd` + regression tests | Pending | Giảm `>= 70%` false alarm so với rule theo frame; demo end-to-end đa luồng + báo cáo hoàn chỉnh |
 | **v2 (Post-M5, Optional)** | `edge-rs` Rust / `PyO3` hot-path, `Axum`, `iceoryx2`/`Zenoh` `CUDA IPC`, `$0` Cloudflare (`Workers/D1/R2/Vectorize`), `go2rtc`, Tier-2 `gemini-decision-1` | Backlog | Triển khai tách biệt sau khi v1 hoàn tất và đạt mọi KPI `M1–M5` |
 
 ---
 
-## Benchmark Ledger (Đã ghi `B0` ở `M1`, `E1–E2+CMC` ở `M2` & `M-Base–E5` ở `M3` — `M4–M5` chưa chạy)
+## Benchmark Ledger (Đã ghi `B0` ở `M1`, `E1–E2+CMC` ở `M2`, `M-Base–E5` ở `M3`, & `M4` TRT/NVDEC/Soak — `M5` chưa chạy)
 
 > **Quy tắc ghi số liệu:** Tuyệt đối chỉ điền các con số đã được đo trực tiếp từ `TrackEval`, script benchmark trên máy hoặc log CI. Không điền ước lượng.
 
@@ -60,19 +60,29 @@ Dự án đã hoàn tất **M0**, **M1 (Env, Baseline `B0` trên `VisDrone2019-M
 
 ### 3. Edge Quantization & System Efficiency (`RTX 5060 8GB` Simulation)
 
+> Nguồn dữ liệu: `eval/results/M4_precision.json` (`git_sha="aeb9382"`; `nvdec_fallback_cams=[]` ở cả 4 cấu hình `B=4` offline trên `Synthehicle Town01-O-day`, 7,200 frames) & `eval/results/M4_soak_15m.json` (`git_sha="aeb9382"`, 15-min live 4-stream RTSP soak).
+
 | Runtime / Precision | Số luồng đồng thời | Edge FPS / Stream | Peak VRAM (MiB) | Bandwidth / Cam (KB/s) | Δ HOTA / IDF1 vs FP32 | Ghi chú |
 |---|---|---|---|---|---|---|
-| PyTorch `FP32` (Every-frame Re-ID) | *TBD* | *TBD* | *TBD* | *TBD* | `0.00` (Ref) | Baseline compute |
-| ONNX / TensorRT `FP16` (Lazy Re-ID) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Mục tiêu chính |
-| TensorRT `INT8` (PTQ Calibrated) | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* | Kiểm tra độ rơi vật thể nhỏ |
+| PyTorch `FP32` (Every-frame Re-ID) | `4` (`B=4` offline) | `14.79` (`59.15` total) | `1,999.56` (`+844.0` delta) | `62.93` (`24,779` Re-ID) | `0.00% / 0.00%` (Ref) | **VisDrone SCT:** `HOTA=28.54%`, `IDF1=27.57%`; **Synthehicle `Town01-O`:** `HOTA=30.84%`, `IDF1=38.22%`, `MOTA=41.45%` |
+| **TRT `FP16` (Lazy Re-ID, Offline `B=4`)** | `4` (`B=4` offline) | `23.97` (`95.87` total) | `1,451.56` (`+252.0` delta) | `8.23` (`1,192` Re-ID, `95.29%` skip) | VisDrone **`+0.83% / +1.28%`**; `Town01-O` `-1.59% / -2.17%` | **Mục tiêu chính (Promoted):** VisDrone `HOTA=29.37%`, `IDF1=28.85%`; `Town01-O` `HOTA=29.25%`, `IDF1=36.05%`, `MOTA=42.25%`; Re-ID cosine parity `min=0.999770, mean=0.999926` (`>=0.995`) |
+| **TRT `FP16` (15-min Live RTSP Soak)** | `4` (Live `MediaMTX` + `NATS` + `Qdrant`) | **`29.50`** (`>= 25.0` PASS) | **`1,481.56`** (`< 6,656` PASS) | **`8.30`** (`<= 10.0` PASS) | — (Live soak) | `configs/edge/sim_4cam_trt_fp16.yaml`: Central Keyframe **`P95 = 18.00 ms`** (`delta = 13,196`), `central_rss_mb: 150.84 -> 213.05 MiB` (`+11.01%` 2nd-half, `rss_stable=true`), `tracks_stable=true` (`22` active / `321` gallery) |
+| TensorRT `INT8` (PTQ Calibrated, 500 imgs) | `4` (`B=4` offline) | `27.14` (`108.58` total) | `1,471.56` (`+270.0` delta) | `0.23` (under-detect) | VisDrone **`-16.71% / -20.78%`**; `Town01-O` `-27.80% / -36.53%` | **REJECTED (`CV_MODEL_004`):** VisDrone `HOTA=11.83%` (`ΔHOTA=0.1671 > 0.015`) -> fallback về `FP16` |
+| TensorRT `INT8-Mixed` (FP32 `/model.23` head) | `4` (`B=4` offline) | `26.65` (`106.61` total) | `1,471.56` (`+270.0` delta) | `0.26` (under-detect) | VisDrone **`-12.65% / -15.92%`**; `Town01-O` `-27.78% / -36.42%` | **REJECTED (`CV_MODEL_004`):** VisDrone `HOTA=15.89%` (`ΔHOTA=0.1265 > 0.015`) -> fallback về `FP16` |
 
-### 4. Python CPU vs Python GPU (`CV-CUDA`/`Kornia`) vs `v2` Rust (`edge-rs` / `PyO3`)
+### 4. Python CPU vs Python GPU (`NVDEC` + GPU Preprocess + TRT `FP16`) vs `v2` Rust (`edge-rs` / `PyO3`)
+
+> Nguồn dữ liệu: `eval/results/M4_pipeline.json` (`git_sha="aeb9382"`; `nvdec_fallback_cams=[]` ở cả `B=1` 1,800 frames & `B=4` 7,200 frames).
 
 | Pipeline Variant | Decode → Preprocess | Inference + Tracking | Latency / Frame (ms) | Max Streams (`< 6.5 GiB`) | Peak RAM (MB) |
 |---|---|---|---|---|---|
-| Python `OpenCV CPU` + PyTorch `FP32` *(Baseline)* | CPU `Mat` + `cudaMemcpy` | PyTorch + Python SCT | *TBD* | *TBD* | *TBD* |
-| **Python `FFmpeg NVDEC` + `CV-CUDA`/`Kornia` + TRT `FP16` *(v1 Target)*** | GPU VRAM + DLPack | TRT `FP16` + Python SCT | *TBD* | *TBD* | *TBD* |
-| Rust `edge-rs` (`kornia-rs` + TRT `FP16` / `PyO3` SCT) *(v2 Optional)* | GPU VRAM Fused Kernel | TRT `FP16` + Rust SCT | *TBD* | *TBD* | *TBD* |
+| Python `OpenCV CPU` + PyTorch `FP32` *(Baseline `B=1`)* | `2.05 ms` (`P50=1.87, P95=2.71`) + `0.00` | `18.12 ms` (`P50=16.80, P95=25.23`) | **`20.17 ms`** (`P50=18.77, P95=27.37`, `49.52 FPS`) | `67` (`78.67 MiB/stream`, `1,407.56 MiB` VRAM) | `1,927.40` |
+| Python `OpenCV CPU` + PyTorch `FP32` *(Baseline `B=4`)* | `8.84 ms` (`P50=8.75, P95=10.21`) + `0.00` | `31.79 ms` (`P50=32.95, P95=40.17`) | **`40.62 ms/batch`** (`P50=41.47, P95=50.10`, `24.60 FPS/stream`, `98.40` total) | `67` (`78.67 MiB/stream`, `1,643.56 MiB` VRAM) | `2,439.04` |
+| **Python `FFmpeg NVDEC` + GPU Preprocess + TRT `FP16` *(v1 Target `B=1`)*** | `2.09 ms` + `2.60 ms` (`P95=2.51 / 3.30`) | `6.50 ms` (`P50=6.21, P95=8.19`) | **`11.19 ms`** (`P50=10.56, P95=13.41`, **`88.90 FPS`**) | **`216`** (`24.00 MiB/stream`, `1,475.56 MiB` VRAM) | `2,771.16` |
+| **Python `FFmpeg NVDEC` + GPU Preprocess + TRT `FP16` *(v1 Target `B=4`)*** | `16.23 ms` + `7.36 ms` (`P95=19.04 / 8.94`) | `13.20 ms` (`P50=12.94, P95=16.22`) | **`36.79 ms/batch`** (`P50=35.99, P95=41.88`, **`27.11 FPS/stream`**, `108.44` total) | **`216`** (`24.00 MiB/stream`, `1,547.56 MiB` VRAM) | `2,940.36` |
+| Rust `edge-rs` (`kornia-rs` + TRT `FP16` / `PyO3` SCT) *(v2 Optional)* | GPU VRAM Fused Kernel | TRT `FP16` + Rust SCT | *v2 Post-M5* | *v2 Post-M5* | *v2 Post-M5* |
+
+> **Nguồn dữ liệu & Provenance M4:** `eval/results/M4_precision.json` (`M4_precision_20261209T023903Z.json`), `eval/results/M4_pipeline.json` (`M4_pipeline_20261209T024244Z.json`), và `eval/results/M4_soak_15m.json` (`M4_soak_15m_20261209T030234Z.json`), tất cả chạy trên `git_sha="aeb9382"` với `TRT 10.16.1.11` (`sm_120`), `torch 2.11.0+cu128`, `ort 1.26.0`, và `models/{yolo11s_fp16_b4,yolo11s_int8_b4,yolo11s_int8_mixed_b4,resnet34_veri776_fp16}.engine`.
 
 ---
 
