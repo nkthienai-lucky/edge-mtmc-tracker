@@ -6,7 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -17,10 +17,12 @@ from tracking.types import CANONICAL_ID_TO_NAME, ClosedTrackEvent, Detection, Tr
 
 if TYPE_CHECKING:
     from tracking.sct.cmc import SparseOpticalFlowCMC
+    from tracking.sct.rust_backend import RustSCTCoreAdapter
 
 _MIN_WARP_DET: float = 1e-6
 _IDENTITY_WARP_ATOL: float = 1e-7
 _IDENTITY_WARP: np.ndarray = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
+_VALID_BACKENDS: frozenset[str] = frozenset({"python", "rust", "auto"})
 
 
 class TrackLifecycle(str, Enum):
@@ -124,6 +126,17 @@ def _validate_size_ratio_max(size_ratio_max: float | None) -> float | None:
             f"size_ratio_max must be None, <= 0.0, or >= 1.0, got {size_ratio_max!r}"
         )
     return val
+
+
+def _validate_backend(backend: Any) -> Literal["python", "rust", "auto"]:
+    """Validate tracker backend selector ('python', 'rust', or 'auto')."""
+    if not isinstance(backend, str):
+        raise TypeError(f"backend must be a string, got {type(backend).__name__} ({backend!r})")
+    if backend not in _VALID_BACKENDS:
+        raise ValueError(
+            f"Unsupported tracker backend: {backend!r}; expected one of ('python', 'rust', 'auto')"
+        )
+    return backend  # type: ignore[return-value]
 
 
 def _has_bool_element(value: Any) -> bool:
@@ -264,7 +277,9 @@ class ImprovedSCTTracker(BaseTracker):
         coasting_velocity_damping: float = 0.5,
         use_cmc: bool = False,
         cmc: SparseOpticalFlowCMC | Mapping[str, Any] | None = None,
+        backend: Literal["python", "rust", "auto"] = "python",
     ) -> None:
+        requested_backend = _validate_backend(backend)
         self._conf_low = _validate_float(
             conf_low, "conf_low", min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=True
         )
@@ -410,6 +425,51 @@ class ImprovedSCTTracker(BaseTracker):
         self._next_local_id: int = 1
         self._last_cmc_fallback_reason: str | None = None
 
+        self._rust_core: RustSCTCoreAdapter | None = None
+        if requested_backend == "python":
+            self._backend_name: Literal["python", "rust"] = "python"
+        else:
+            from tracking.sct.rust_backend import RustSCTCoreAdapter, is_rust_sct_available
+
+            if requested_backend == "rust" or is_rust_sct_available():
+                self._rust_core = RustSCTCoreAdapter(
+                    conf_low=self._conf_low,
+                    track_activation_threshold=self._track_activation_threshold,
+                    high_conf_det_threshold=self._high_conf_det_threshold,
+                    minimum_consecutive_frames=self._minimum_consecutive_frames,
+                    frame_rate=self._frame_rate,
+                    lost_track_buffer=(
+                        None if self._buffer_seconds is not None else self._lost_track_buffer
+                    ),
+                    buffer_seconds=self._buffer_seconds,
+                    cbiou_beta1=self._cbiou_beta1,
+                    cbiou_beta2=self._cbiou_beta2,
+                    size_ratio_max=self._size_ratio_max,
+                    stage1_iou_threshold=self._stage1_iou_threshold,
+                    stage2_iou_threshold=self._stage2_iou_threshold,
+                    stage3_iou_threshold=self._stage3_iou_threshold,
+                    tentative_iou_threshold=self._tentative_iou_threshold,
+                    occlusion_iou_threshold=self._occlusion_iou_threshold,
+                    use_nsa_kalman=kalman_cfg.use_nsa_kalman,
+                    nsa_alpha_min=kalman_cfg.nsa_alpha_min,
+                    nsa_alpha_max=kalman_cfg.nsa_alpha_max,
+                    coasting_velocity_damping=kalman_cfg.coasting_velocity_damping,
+                    sigma_p=kalman_cfg.sigma_p,
+                    sigma_s=kalman_cfg.sigma_s,
+                    sigma_qp=kalman_cfg.sigma_qp,
+                    sigma_qs=kalman_cfg.sigma_qs,
+                    sigma_qv=kalman_cfg.sigma_qv,
+                    sigma_qvs=kalman_cfg.sigma_qvs,
+                )
+                self._backend_name = "rust"
+            else:
+                self._backend_name = "python"
+
+    @property
+    def backend(self) -> Literal["python", "rust"]:
+        """Resolved execution backend ('python' or 'rust')."""
+        return self._backend_name
+
     @property
     def frame_rate(self) -> float:
         """Configured frame rate in frames per second."""
@@ -428,6 +488,8 @@ class ImprovedSCTTracker(BaseTracker):
     @property
     def alive_track_count(self) -> int:
         """Number of confirmed tracks currently alive (TRACKED + LOST)."""
+        if self._rust_core is not None:
+            return self._rust_core.alive_track_count
         return sum(
             1
             for cls_tracks in self._tracks.values()
@@ -438,6 +500,8 @@ class ImprovedSCTTracker(BaseTracker):
     @property
     def pending_track_count(self) -> int:
         """Number of unconfirmed TENTATIVE tracks awaiting confirmation."""
+        if self._rust_core is not None:
+            return self._rust_core.pending_track_count
         return sum(
             1
             for cls_tracks in self._tracks.values()
@@ -634,10 +698,6 @@ class ImprovedSCTTracker(BaseTracker):
         validated_warp = _validate_warp_matrix(warp_matrix) if warp_matrix is not None else None
         xyxy, conf, cls_raw, cls_is_float = _validate_detections_atomic(detections)
 
-        per_class_dets = self._filter_per_class_detections(
-            xyxy, conf, cls_raw, cls_is_float=cls_is_float
-        )
-
         # Step 1: Resolve camera-wide affine warp once per frame.
         warp = self._resolve_warp_matrix(
             detections,
@@ -645,6 +705,19 @@ class ImprovedSCTTracker(BaseTracker):
             ts_ms_val,
             frame_bgr=frame_bgr,
             validated_warp=validated_warp,
+        )
+        if self._rust_core is not None:
+            return self._rust_core.step(
+                xyxy,
+                conf,
+                cls_raw,
+                frame_id=frame_id_val,
+                ts_ms=ts_ms_val,
+                warp_matrix=warp,
+            )
+
+        per_class_dets = self._filter_per_class_detections(
+            xyxy, conf, cls_raw, cls_is_float=cls_is_float
         )
         apply_warp = _is_non_identity_warp(warp)
 
@@ -753,22 +826,25 @@ class ImprovedSCTTracker(BaseTracker):
 
     def flush_closed(self) -> list[ClosedTrackEvent]:
         """Emit ClosedTrackEvent for confirmed TRACKED/LOST tracks, excluding TENTATIVE."""
-        flushed: list[ClosedTrackEvent] = []
-        for cls_tracks in self._tracks.values():
-            for trk in cls_tracks:
-                if trk.state not in (TrackLifecycle.TRACKED, TrackLifecycle.LOST):
-                    continue
-                assert trk.local_id is not None
-                flushed.append(
-                    ClosedTrackEvent(
-                        local_id=trk.local_id,
-                        start_ts_ms=trk.start_ts_ms,
-                        end_ts_ms=trk.end_ts_ms,
-                        total_frames=trk.total_frames,
+        if self._rust_core is not None:
+            flushed = self._rust_core.flush_closed()
+        else:
+            flushed = []
+            for cls_tracks in self._tracks.values():
+                for trk in cls_tracks:
+                    if trk.state not in (TrackLifecycle.TRACKED, TrackLifecycle.LOST):
+                        continue
+                    assert trk.local_id is not None
+                    flushed.append(
+                        ClosedTrackEvent(
+                            local_id=trk.local_id,
+                            start_ts_ms=trk.start_ts_ms,
+                            end_ts_ms=trk.end_ts_ms,
+                            total_frames=trk.total_frames,
+                        )
                     )
-                )
-            cls_tracks.clear()
-        flushed.sort(key=lambda ev: ev.local_id)
+                cls_tracks.clear()
+            flushed.sort(key=lambda ev: ev.local_id)
         self._last_cmc_fallback_reason = None
         if self._cmc is not None:
             self._cmc.reset()
@@ -776,6 +852,8 @@ class ImprovedSCTTracker(BaseTracker):
 
     def reset(self) -> None:
         """Clear all tracks, reset CMC, and restart 1-based local_id allocation."""
+        if self._rust_core is not None:
+            self._rust_core.reset()
         self._next_local_id = 1
         for cls_tracks in self._tracks.values():
             cls_tracks.clear()
