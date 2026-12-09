@@ -29,6 +29,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -858,6 +859,9 @@ def _run_batch_loop(
     ticks = 0
     peak_ram_mb = _read_process_rss_mb()
     nvdec_fallback_cams: list[str] = []
+    read_pool: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=len(sources)) if len(sources) > 1 else None
+    )
 
     try:
         baseline_vram_mb = (
@@ -872,7 +876,10 @@ def _run_batch_loop(
         t_loop_start = time.perf_counter()
         while max_frames is None or ticks < max_frames:
             t_dec0 = time.perf_counter()
-            packets = [src.read() for src in sources]
+            if read_pool is not None:
+                packets = list(read_pool.map(lambda s: s.read(), sources))
+            else:
+                packets = [src.read() for src in sources]
             decode_ms = (time.perf_counter() - t_dec0) * 1000.0
             valid_packets = [pkt for pkt in packets if pkt is not None]
             if not valid_packets:
@@ -952,6 +959,8 @@ def _run_batch_loop(
             if bool(getattr(src, "using_opencv_fallback", False))
         ]
     finally:
+        if read_pool is not None:
+            read_pool.shutdown(wait=True)
         if callable(orig_det_prep):
             detector._preprocess_chunk = orig_det_prep
         if callable(orig_reid_prep):

@@ -7,7 +7,7 @@ nats:
 
 worker:
   target_fps: 30.0
-  publish_hz: 5.0
+  publish_hz: 2.0
   heartbeat_interval_sec: 5.0
   read_timeout_ms: 5000
   metrics_port: 9101
@@ -68,8 +68,8 @@ lazy_reid:
   occlusion_high_iou: 0.35
   occlusion_clear_iou: 0.15
   quality_improve_delta: 0.10
-  refresh_interval_ms: 2000
-  max_keyframes_per_track: 8
+  refresh_interval_ms: 5000
+  max_keyframes_per_track: 5
 
 topology_path: data/prepared/synthehicle/Town01-O-day/topology.yaml
 

@@ -52,12 +52,14 @@ fi
 
 PIDS=()
 cleanup() {
-  for pid in "${PIDS[@]:-}"; do
-    if kill -0 "${pid}" 2>/dev/null; then
-      kill "${pid}" 2>/dev/null || true
-      wait "${pid}" 2>/dev/null || true
-    fi
-  done
+  if [[ "${#PIDS[@]}" -gt 0 ]]; then
+    for pid in "${PIDS[@]}"; do
+      if kill -0 "${pid}" 2>/dev/null; then
+        kill "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+      fi
+    done
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -91,9 +93,16 @@ push_stream() {
       -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 15 -bf 0 \
       -f rtsp -rtsp_transport tcp "${url}" &
   else
-    ffmpeg -loglevel warning "${rate_args[@]}" -stream_loop -1 -fflags +genpts -i "${input}" \
-      -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 15 -bf 0 \
-      -f rtsp -rtsp_transport tcp "${url}" &
+    local codec_name
+    codec_name="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "${input}" 2>/dev/null || true)"
+    if [[ "${codec_name}" == "h264" ]]; then
+      ffmpeg -loglevel warning "${rate_args[@]}" -stream_loop -1 -fflags +genpts -i "${input}" \
+        -an -c:v copy -bsf:v h264_mp4toannexb,dump_extra=freq=all -f rtsp -rtsp_transport tcp "${url}" &
+    else
+      ffmpeg -loglevel warning "${rate_args[@]}" -stream_loop -1 -fflags +genpts -i "${input}" \
+        -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p -g 15 -bf 0 \
+        -f rtsp -rtsp_transport tcp "${url}" &
+    fi
   fi
   PIDS+=("$!")
 }
@@ -146,10 +155,11 @@ else
 fi
 
 status=0
-if ! wait -n "${PIDS[@]}"; then
-  status=$?
-elif ! wait "${PIDS[@]}"; then
-  status=$?
+if [[ "${#PIDS[@]}" -gt 0 ]]; then
+  wait -n "${PIDS[@]}" || status=$?
+  if [[ "${status}" -eq 0 ]]; then
+    wait "${PIDS[@]}" || status=$?
+  fi
 fi
 cleanup
 exit "${status}"

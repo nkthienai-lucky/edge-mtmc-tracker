@@ -144,6 +144,7 @@ class TrtDetector(BaseDetector):
             getattr(self._runner, "max_batch_size", None)
             or self._runner.meta.input_shapes["max"][0]
         )
+        self._coco_lookup_cache: dict[tuple[str, int], Any] = {}
 
     def cache_metadata(self) -> dict[str, Any]:
         """Return cache-invalidating metadata dictionary for this TensorRT detector."""
@@ -217,8 +218,32 @@ class TrtDetector(BaseDetector):
             dtype=torch_mod.float32,
             device=target_device,
         )
-        for idx, frame in enumerate(chunk):
-            orig_h, orig_w = _validate_frame(frame, idx)
+        shapes = [_validate_frame(frame, idx) for idx, frame in enumerate(chunk)]
+        if not shapes:
+            return batch_t, geom_list
+
+        if len(set(shapes)) == 1:
+            orig_h, orig_w = shapes[0]
+            new_h, new_w, pad_y, pad_x, gain_y, gain_x = _compute_letterbox(
+                orig_h, orig_w, imgsz
+            )
+            geom = (orig_h, orig_w, pad_y, pad_x, gain_y, gain_x)
+            geom_list.extend([geom] * len(chunk))
+            stacked_np = np.ascontiguousarray(np.stack(chunk, axis=0))
+            t = torch_mod.from_numpy(stacked_np).to(device=target_device)
+            t = t.flip(-1).permute(0, 3, 1, 2).to(dtype=torch_mod.float32) * (1.0 / 255.0)
+            if (new_h, new_w) != (orig_h, orig_w):
+                t = F.interpolate(
+                    t,
+                    size=(new_h, new_w),
+                    mode="bilinear",
+                    align_corners=False,
+                    antialias=False,
+                )
+            batch_t[:, :, pad_y : pad_y + new_h, pad_x : pad_x + new_w] = t
+            return batch_t, geom_list
+
+        for idx, (frame, (orig_h, orig_w)) in enumerate(zip(chunk, shapes, strict=True)):
             new_h, new_w, pad_y, pad_x, gain_y, gain_x = _compute_letterbox(
                 orig_h, orig_w, imgsz
             )
@@ -254,12 +279,16 @@ class TrtDetector(BaseDetector):
         preds = preds.transpose(1, 2)  # (B, N, 4 + num_classes)
         num_classes = int(preds.shape[2]) - 4
         lookup_size = max(num_classes, max(COCO_TO_CANONICAL) + 1)
-        coco_lookup = torch_mod.full(
-            (lookup_size,), -1, dtype=torch_mod.int64, device=preds.device
-        )
-        for coco_id, canonical_id in COCO_TO_CANONICAL.items():
-            if coco_id < num_classes:
-                coco_lookup[coco_id] = canonical_id
+        cache_key = (str(preds.device), lookup_size)
+        coco_lookup = self._coco_lookup_cache.get(cache_key)
+        if coco_lookup is None:
+            coco_lookup = torch_mod.full(
+                (lookup_size,), -1, dtype=torch_mod.int64, device=preds.device
+            )
+            for coco_id, canonical_id in COCO_TO_CANONICAL.items():
+                if coco_id < lookup_size:
+                    coco_lookup[coco_id] = canonical_id
+            self._coco_lookup_cache[cache_key] = coco_lookup
 
         detections: list[Detection] = []
         for idx, (orig_h, orig_w, pad_y, pad_x, gain_y, gain_x) in enumerate(geom_list):

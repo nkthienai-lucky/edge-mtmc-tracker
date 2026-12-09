@@ -1883,3 +1883,102 @@ def test_bench_run_soak_async_wiring_and_teardown(tmp_path: Path, monkeypatch) -
     assert any(ev.startswith("nats.delete:") for ev in cleanup_events)
     assert any(ev.startswith("qdrant.delete:") for ev in cleanup_events)
 
+
+def test_bench_run_batch_loop_reads_sources_concurrently_preserving_order() -> None:
+    """_run_batch_loop with >1 sources reads concurrently per step, keeps source order, and stops on EOF."""
+    from eval import bench_edge
+    from tracking.types import Detection
+
+    cam_ids = ["C01", "C02", "C03", "C04"]
+    frame_counts = {"C01": 2, "C02": 3, "C03": 3, "C04": 3}
+    barrier = threading.Barrier(len(cam_ids), timeout=1.0)
+    reader_threads: dict[str, int] = {}
+    threads_lock = threading.Lock()
+
+    class _ConcurrentFakeSource:
+        def __init__(self, cam_id: str, total_frames: int, marker: int) -> None:
+            self.cam_id = cam_id
+            self.fps = 30.0
+            self.using_opencv_fallback = False
+            self._total_frames = total_frames
+            self._marker = marker
+            self._idx = 0
+            self.opened = False
+            self.closed = False
+
+        def open(self) -> None:
+            self.opened = True
+
+        def read(self) -> FramePacket | None:
+            with threads_lock:
+                reader_threads[self.cam_id] = threading.get_ident()
+            # Sequential reads will block and fail with BrokenBarrierError.
+            barrier.wait()
+            # Delay C01 slightly so completion order differs from source order if unordered.
+            if self.cam_id == "C01":
+                time.sleep(0.01)
+            if self._idx >= self._total_frames:
+                return None
+            self._idx += 1
+            return FramePacket(
+                cam_id=self.cam_id,
+                frame_id=self._idx,
+                ts_ms=(self._idx - 1) * 33,
+                fps=self.fps,
+                image_bgr=np.full((64, 64, 3), self._marker, dtype=np.uint8),
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    seen_batches: list[list[int]] = []
+
+    class _OrderCheckingDetector:
+        _preprocess_mode = "cpu"
+
+        def warmup(self) -> None:
+            return None
+
+        def _preprocess_chunk(self, frames: list[np.ndarray]) -> list[np.ndarray]:
+            return frames
+
+        def predict_batch(self, frames: list[np.ndarray]) -> list[Detection]:
+            seen_batches.append([int(f[0, 0, 0]) for f in frames])
+            return [empty_detection() for _ in frames]
+
+    class _NoopReID:
+        _preprocess_mode = "cpu"
+
+        def warmup(self) -> None:
+            return None
+
+        def _preprocess_gpu_chunk(self, crops: list[np.ndarray]) -> list[np.ndarray]:
+            return crops
+
+        def extract_batch(self, crops: list[np.ndarray]) -> np.ndarray:
+            return np.zeros((len(crops), 512), dtype=np.float32)
+
+    sources = [
+        _ConcurrentFakeSource(cid, frame_counts[cid], idx + 10)
+        for idx, cid in enumerate(cam_ids)
+    ]
+    res = bench_edge._run_batch_loop(
+        cam_ids=cam_ids,
+        sources=sources,
+        detector=_OrderCheckingDetector(),
+        reid=_NoopReID(),
+        lazy_reid_enabled=True,
+    )
+
+    assert all(src.opened and src.closed for src in sources)
+    assert len(set(reader_threads.values())) == len(cam_ids)
+    # Ticks 1 & 2 have all 4 cams [10, 11, 12, 13]; tick 3 has C02..C04 [11, 12, 13]; tick 4 all EOF.
+    assert seen_batches == [
+        [10, 11, 12, 13],
+        [10, 11, 12, 13],
+        [11, 12, 13],
+    ]
+    assert res["frames_processed"] == 11
+    assert res["batch_size"] == 4
+
+

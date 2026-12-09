@@ -765,3 +765,127 @@ def test_trt_binding_mismatch_and_reid_all_invalid_and_cpu_chunking(
         captured_cfg.clear()
         create_reid_embedder({"model_path": "x.engine", "device": None})
         assert captured_cfg["device"] == "cuda:0"
+
+
+def test_trt_detector_gpu_preprocess_batched_homogeneous_vs_heterogeneous_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GPU _preprocess_chunk batches homogeneous frames in one H2D transfer matching per-frame fallback."""
+    import torch
+
+    from edge.detectors import TrtDetector
+
+    gpu_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    meta = _make_meta(max_batch=4)
+    runner = _FakeTrtRunner(
+        meta,
+        lambda x: {"output0": torch.zeros((int(x.shape[0]), 84, 1), device=x.device)},
+        device=gpu_device,
+    )
+    det = TrtDetector(imgsz=640, device=gpu_device, preprocess_mode="gpu", runner=runner)
+
+    rng = np.random.default_rng(123)
+    homog_frames = [
+        rng.integers(0, 256, size=(720, 1280, 3), dtype=np.uint8) for _ in range(4)
+    ]
+    hetero_frames = [
+        homog_frames[0],
+        rng.integers(0, 256, size=(480, 640, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(540, 960, 3), dtype=np.uint8),
+        rng.integers(0, 256, size=(360, 640, 3), dtype=np.uint8),
+    ]
+
+    # Single-frame reference via fallback-sized chunks
+    per_frame_tensors: list[np.ndarray] = []
+    per_frame_geoms: list[tuple[int, int, int, int, float, float]] = []
+    for f in homog_frames:
+        t_single, g_single = det._preprocess_chunk([f], torch)
+        per_frame_tensors.append(t_single[0].detach().cpu().numpy())
+        per_frame_geoms.extend(g_single)
+    expected_homog_np = np.stack(per_frame_tensors, axis=0)
+
+    orig_from_numpy = torch.from_numpy
+    from_numpy_ndims: list[int] = []
+
+    def _spy_from_numpy(arr: np.ndarray) -> Any:
+        from_numpy_ndims.append(arr.ndim)
+        return orig_from_numpy(arr)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "from_numpy", _spy_from_numpy)
+        t_homog, geom_homog = det._preprocess_chunk(homog_frames, torch)
+
+    assert len(from_numpy_ndims) == 1
+    assert from_numpy_ndims == [4]
+    assert tuple(t_homog.shape) == (4, 3, 640, 640)
+    assert geom_homog == per_frame_geoms
+    assert np.allclose(t_homog.detach().cpu().numpy(), expected_homog_np, atol=1e-5)
+
+    from_numpy_ndims.clear()
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "from_numpy", _spy_from_numpy)
+        t_hetero, geom_hetero = det._preprocess_chunk(hetero_frames, torch)
+
+    assert len(from_numpy_ndims) == 4
+    assert geom_hetero[0] == geom_homog[0]
+    assert np.allclose(
+        t_hetero[0].detach().cpu().numpy(),
+        t_homog[0].detach().cpu().numpy(),
+        atol=1e-5,
+    )
+
+
+def test_trt_detector_postprocess_coco_lookup_cache_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_postprocess_chunk caches COCO-to-canonical lookup tensor per (device, lookup_size)."""
+    import torch
+    import torchvision.ops as tv_ops
+
+    from edge.detectors import TrtDetector
+
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    meta = _make_meta(max_batch=2)
+    runner = _FakeTrtRunner(meta, lambda _x: {}, device=device)
+    det = TrtDetector(imgsz=640, conf_floor=0.10, device=device, preprocess_mode="gpu", runner=runner)
+
+    assert det._coco_lookup_cache == {}
+
+    raw_80 = torch.zeros((2, 84, 4), dtype=torch.float16, device=device)
+    raw_80[0, 0:4, 0] = torch.tensor([320.0, 240.0, 80.0, 60.0], dtype=torch.float16, device=device)
+    raw_80[0, 4 + 2, 0] = 0.85
+
+    raw_81 = torch.zeros((2, 85, 4), dtype=torch.float16, device=device)
+    raw_81[0, 0:4, 0] = torch.tensor([320.0, 240.0, 80.0, 60.0], dtype=torch.float16, device=device)
+    raw_81[0, 4 + 2, 0] = 0.85
+
+    geom = [(480, 640, 80, 0, 1.0, 1.0), (480, 640, 80, 0, 1.0, 1.0)]
+
+    orig_full = torch.full
+    full_calls: list[tuple[tuple[int, ...], str]] = []
+
+    def _spy_full(size: Any, fill_value: Any, **kwargs: Any) -> Any:
+        full_calls.append((tuple(size), str(kwargs.get("device", ""))))
+        return orig_full(size, fill_value, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "full", _spy_full)
+        out1 = det._postprocess_chunk(raw_80, geom, torch, tv_ops)
+        assert len(full_calls) == 1
+        cache_key_80 = (str(raw_80.device), 80)
+        assert cache_key_80 in det._coco_lookup_cache
+        cached_tensor = det._coco_lookup_cache[cache_key_80]
+
+        out2 = det._postprocess_chunk(raw_80, geom, torch, tv_ops)
+        assert len(full_calls) == 1
+        assert det._coco_lookup_cache[cache_key_80] is cached_tensor
+
+        out3 = det._postprocess_chunk(raw_81, geom, torch, tv_ops)
+        assert len(full_calls) == 2
+        assert (str(raw_81.device), 81) in det._coco_lookup_cache
+
+    assert out1[0].cls_id.tolist() == [COCO_TO_CANONICAL[2]]
+    assert out2[0].cls_id.tolist() == [COCO_TO_CANONICAL[2]]
+    assert out3[0].cls_id.tolist() == [COCO_TO_CANONICAL[2]]
+    assert np.allclose(out1[0].xyxy, out2[0].xyxy)
+
