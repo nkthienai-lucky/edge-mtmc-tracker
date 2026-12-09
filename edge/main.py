@@ -31,6 +31,7 @@ from common.schemas import (
     TrackletObject,
     TrackletUpdateEvent,
 )
+from edge.crop_buffer import EdgeCropBuffer, EdgeCropServer
 from edge.detectors.base import BaseDetector, empty_detection, extract_detector_common_kwargs
 from edge.detectors.color_box_detector import ColorBoxDetector
 from edge.detectors.trt_detector import TrtDetector
@@ -193,14 +194,26 @@ def _validate_non_bool_int(value: Any, name: str) -> int:
     return int(value)
 
 
-def _validate_metrics_port(value: Any) -> int | None:
-    """Validate metrics_port as None or a non-boolean integer in 0..65535."""
+def _validate_optional_port(value: Any, name: str) -> int | None:
+    """Validate an optional TCP port as None or a non-boolean integer in 0..65535."""
     if value is None:
         return None
-    port = _validate_non_bool_int(value, "metrics_port")
+    port = _validate_non_bool_int(value, name)
     if port < 0 or port > 65535:
-        raise ValueError(f"metrics_port must be None or in 0..65535, got {value!r}")
+        raise ValueError(f"{name} must be None or in 0..65535, got {value!r}")
     return port
+
+
+def _validate_metrics_port(value: Any) -> int | None:
+    """Validate metrics_port as None or a non-boolean integer in 0..65535."""
+    return _validate_optional_port(value, "metrics_port")
+
+
+def _validate_bool_flag(value: Any, name: str) -> bool:
+    """Validate a strict Python/NumPy boolean."""
+    if not isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__} ({value!r})")
+    return bool(value)
 
 
 def _normalize_cameras(
@@ -244,6 +257,14 @@ class EdgeWorker:
         topology: CameraTopology | None = None,
         decoder_backend: str = "opencv",
         batch_coalesce_ms: float | None = None,
+        crop_http_host: str = "127.0.0.1",
+        crop_http_port: int | None = None,
+        crop_ttl_ms: int = 30_000,
+        crop_max_items: int = 512,
+        crop_cache_hz: float = 2.0,
+        crop_redact_faces: bool = False,
+        crop_auth_token: str | None = None,
+        tracker_backend: str | None = None,
     ) -> None:
         self._cameras = _normalize_cameras(cameras)
         self._cam_ids = [cam.cam_id for cam in self._cameras]
@@ -259,11 +280,37 @@ class EdgeWorker:
         self._metrics_port = _validate_metrics_port(metrics_port)
         self._log = logger if logger is not None else get_logger("edge.worker", edge_node_id=edge_node_id)
 
+        if not isinstance(crop_http_host, str) or not crop_http_host.strip():
+            raise ValueError(f"crop_http_host must be a non-empty string, got {crop_http_host!r}")
+        self._crop_http_host = crop_http_host.strip()
+        self._crop_http_port = _validate_optional_port(crop_http_port, "crop_http_port")
+        validated_crop_ttl_ms = _validate_non_bool_int(crop_ttl_ms, "crop_ttl_ms")
+        if validated_crop_ttl_ms <= 0:
+            raise ValueError(f"crop_ttl_ms must be > 0, got {crop_ttl_ms!r}")
+        validated_crop_max_items = _validate_non_bool_int(crop_max_items, "crop_max_items")
+        if validated_crop_max_items <= 0:
+            raise ValueError(f"crop_max_items must be > 0, got {crop_max_items!r}")
+        validated_crop_cache_hz = _validate_positive_float(crop_cache_hz, "crop_cache_hz")
+        validated_crop_redact = _validate_bool_flag(crop_redact_faces, "crop_redact_faces")
+        if crop_auth_token is not None and not isinstance(crop_auth_token, str):
+            raise TypeError(
+                f"crop_auth_token must be a str or None, got {type(crop_auth_token).__name__}"
+            )
+        if tracker_backend is not None:
+            from tracking.sct.improved_tracker import _validate_backend
+
+            tracker_backend = _validate_backend(tracker_backend)
+        self._tracker_backend = tracker_backend
+
         self._detector: BaseDetector = detector if detector is not None else UltralyticsDetector()
         make_tracker = (
             tracker_factory
             if tracker_factory is not None
-            else lambda fps: create_tracker(None, fps=fps)
+            else lambda fps: create_tracker(
+                None,
+                fps=fps,
+                tracker_backend_override=self._tracker_backend,
+            )
         )
         self._trackers: dict[str, BaseTracker] = {
             cam.cam_id: make_tracker(self._target_fps) for cam in self._cameras
@@ -405,6 +452,22 @@ class EdgeWorker:
         self._gpu_executor: ThreadPoolExecutor | None = None
         self._metrics_server: WSGIServer | None = None
         self._metrics_thread: Any = None
+        if self._crop_http_port is not None:
+            self._crop_buffer: EdgeCropBuffer | None = EdgeCropBuffer(
+                max_items=validated_crop_max_items,
+                ttl_ms=validated_crop_ttl_ms,
+                cache_hz=validated_crop_cache_hz,
+                redact_faces=validated_crop_redact,
+            )
+            self._crop_server: EdgeCropServer | None = EdgeCropServer(
+                self._crop_buffer,
+                host=self._crop_http_host,
+                port=self._crop_http_port,
+                auth_token=crop_auth_token,
+            )
+        else:
+            self._crop_buffer = None
+            self._crop_server = None
         self._started = False
         self._stop_event: asyncio.Event | None = None
 
@@ -421,6 +484,9 @@ class EdgeWorker:
         detector_override: BaseDetector | None = None,
         detector_type_override: str | None = None,
         metrics_port_override: int | None | object = _UNSET,
+        crop_http_port_override: int | None | object = _UNSET,
+        crop_http_host_override: str | None = None,
+        tracker_backend_override: str | None = None,
     ) -> EdgeWorker:
         """Construct an EdgeWorker from a YAML configuration file."""
         with Path(config_path).open("r", encoding="utf-8") as fh:
@@ -470,8 +536,22 @@ class EdgeWorker:
         else:
             raise ValueError(f"Unsupported detector type: {detector_type!r}")
 
+        if not isinstance(worker_cfg, Mapping):
+            raise TypeError(f"worker config must be a YAML mapping, got {type(worker_cfg).__name__}")
+
+        raw_tracker_backend = worker_cfg.get("tracker_backend")
+        effective_tracker_backend = (
+            tracker_backend_override
+            if tracker_backend_override is not None
+            else raw_tracker_backend
+        )
+
         def _make_tracker(fps: float) -> BaseTracker:
-            return create_tracker(trk_cfg, fps=fps)
+            return create_tracker(
+                trk_cfg,
+                fps=fps,
+                tracker_backend_override=effective_tracker_backend,
+            )
 
         mod_gate_factory: Callable[[str], MOG2MotionGate] | None = None
         if mod_gate_cfg is not None:
@@ -547,9 +627,6 @@ class EdgeWorker:
                     topo_path = rel_candidate
             topology = CameraTopology.from_yaml(topo_path)
 
-        if not isinstance(worker_cfg, Mapping):
-            raise TypeError(f"worker config must be a YAML mapping, got {type(worker_cfg).__name__}")
-
         metrics_port_raw: Any = (
             worker_cfg.get("metrics_port", 9101)
             if metrics_port_override is _UNSET
@@ -565,6 +642,23 @@ class EdgeWorker:
         )
         metrics_port = _validate_metrics_port(metrics_port_raw)
         decoder_backend = _validate_decoder_backend(worker_cfg.get("decoder_backend", "opencv"))
+
+        raw_crop_host = worker_cfg.get("crop_http_host")
+        crop_http_host = (
+            crop_http_host_override
+            if crop_http_host_override is not None
+            else ("127.0.0.1" if raw_crop_host is None else raw_crop_host)
+        )
+        crop_http_port_raw: Any = (
+            worker_cfg.get("crop_http_port")
+            if crop_http_port_override is _UNSET
+            else crop_http_port_override
+        )
+        raw_crop_ttl = worker_cfg.get("crop_ttl_ms")
+        raw_crop_max_items = worker_cfg.get("crop_max_items")
+        raw_crop_cache_hz = worker_cfg.get("crop_cache_hz")
+        raw_crop_redact = worker_cfg.get("crop_redact_faces")
+        raw_crop_token = worker_cfg.get("crop_auth_token")
 
         raw_edge_node_id = cfg.get("edge_node_id")
         raw_nats_url = nats_cfg.get("url")
@@ -590,6 +684,14 @@ class EdgeWorker:
             metrics_port=metrics_port,
             decoder_backend=decoder_backend,
             batch_coalesce_ms=worker_cfg.get("batch_coalesce_ms"),
+            crop_http_host=crop_http_host,
+            crop_http_port=crop_http_port_raw,
+            crop_ttl_ms=30_000 if raw_crop_ttl is None else raw_crop_ttl,
+            crop_max_items=512 if raw_crop_max_items is None else raw_crop_max_items,
+            crop_cache_hz=2.0 if raw_crop_cache_hz is None else raw_crop_cache_hz,
+            crop_redact_faces=False if raw_crop_redact is None else raw_crop_redact,
+            crop_auth_token=raw_crop_token,
+            tracker_backend=effective_tracker_backend,
         )
 
     @property
@@ -598,6 +700,13 @@ class EdgeWorker:
         if self._metrics_server is not None:
             return int(self._metrics_server.server_port)
         return self._metrics_port
+
+    @property
+    def crop_server_port(self) -> int | None:
+        """Return the bound crop HTTP server port when started, or configured crop_http_port."""
+        if self._crop_server is not None and self._crop_server.bound_port is not None:
+            return int(self._crop_server.bound_port)
+        return self._crop_http_port
 
     def _event_ts_ms(self, pkt: FramePacket) -> int:
         src = self._sources[pkt.cam_id]
@@ -980,6 +1089,25 @@ class EdgeWorker:
                     item.closed_event.keyframes_sent += 1
                     fallback_kfs.append(kf_ev)
 
+        if self._crop_buffer is not None:
+            crop_ts_ms = time.time_ns() // 1_000_000
+            for pkt, _event_ts_ms, active_tracks, _closed_events in batch_outputs:
+                frame_bgr = getattr(pkt, "image_bgr", None)
+                if frame_bgr is None:
+                    continue
+                active_kfs, _ = self._pending_batch_keyframes.get(id(pkt), ([], []))
+                kf_local_ids = {kf.local_id for kf in active_kfs}
+                for trk in active_tracks:
+                    self._crop_buffer.put(
+                        pkt.cam_id,
+                        trk.local_id,
+                        pkt.frame_id,
+                        crop_ts_ms,
+                        frame_bgr,
+                        bbox_xywh=trk.bbox_xywh,
+                        force=trk.local_id in kf_local_ids,
+                    )
+
         self._last_motion_active = bool(
             any_motion_triggered
             or any(self._live_track_count(trk) > 0 for trk in self._trackers.values())
@@ -1138,6 +1266,9 @@ class EdgeWorker:
                 self._metrics_server = server
                 self._metrics_thread = thread
 
+            if self._crop_server is not None:
+                await self._crop_server.start()
+
             self._gpu_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="edge-gpu")
             await loop.run_in_executor(self._gpu_executor, self._warmup_models_sync)
             for src in self._sources.values():
@@ -1194,19 +1325,24 @@ class EdgeWorker:
                         await self._publisher.close()
         finally:
             try:
-                if self._metrics_server is not None:
-                    try:
-                        self._metrics_server.shutdown()
-                    finally:
-                        try:
-                            self._metrics_server.server_close()
-                        finally:
-                            if self._metrics_thread is not None:
-                                self._metrics_thread.join(timeout=_METRICS_SHUTDOWN_TIMEOUT_SEC)
-                            self._metrics_server = None
-                            self._metrics_thread = None
+                if self._crop_server is not None:
+                    with suppress(Exception):
+                        await self._crop_server.stop()
             finally:
-                self._started = False
+                try:
+                    if self._metrics_server is not None:
+                        try:
+                            self._metrics_server.shutdown()
+                        finally:
+                            try:
+                                self._metrics_server.server_close()
+                            finally:
+                                if self._metrics_thread is not None:
+                                    self._metrics_thread.join(timeout=_METRICS_SHUTDOWN_TIMEOUT_SEC)
+                                self._metrics_server = None
+                                self._metrics_thread = None
+                finally:
+                    self._started = False
 
     def _poll_source(self, cam_id: str, src: FrameSource) -> FramePacket | None:
         try:
@@ -1369,9 +1505,29 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional Prometheus metrics port override (0..65535, or -1 to disable)",
     )
+    parser.add_argument(
+        "--crop-http-port",
+        type=int,
+        default=None,
+        help="Optional on-demand JPEG crop HTTP server port override (0..65535, or -1 to disable)",
+    )
+    parser.add_argument(
+        "--crop-http-host",
+        type=str,
+        default=None,
+        help="Optional on-demand JPEG crop HTTP server bind host override",
+    )
+    parser.add_argument(
+        "--tracker-backend",
+        choices=["python", "rust", "auto"],
+        default=None,
+        help="Optional SCT tracker backend override",
+    )
     args = parser.parse_args(argv)
     if args.metrics_port is not None and (args.metrics_port < -1 or args.metrics_port > 65535):
         parser.error("--metrics-port must be in 0..65535 or -1 to disable")
+    if args.crop_http_port is not None and (args.crop_http_port < -1 or args.crop_http_port > 65535):
+        parser.error("--crop-http-port must be in 0..65535 or -1 to disable")
     return args
 
 
@@ -1384,10 +1540,21 @@ async def _run_cli(args: argparse.Namespace) -> None:
     else:
         metrics_port_override = args.metrics_port
 
+    crop_http_port_override: int | None | object
+    if args.crop_http_port is None:
+        crop_http_port_override = _UNSET
+    elif args.crop_http_port == -1:
+        crop_http_port_override = None
+    else:
+        crop_http_port_override = args.crop_http_port
+
     worker = EdgeWorker.from_config(
         args.config,
         detector_type_override=args.detector,
         metrics_port_override=metrics_port_override,
+        crop_http_port_override=crop_http_port_override,
+        crop_http_host_override=args.crop_http_host,
+        tracker_backend_override=args.tracker_backend,
     )
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
