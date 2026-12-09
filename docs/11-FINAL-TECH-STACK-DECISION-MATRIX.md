@@ -5,8 +5,9 @@
 Tài liệu này **chốt dứt điểm ngăn xếp công nghệ (Tech Stack)** cho toàn bộ dự án `edge-mtmc-tracker` dựa trên khảo sát thực tế cuối 2025–2026 (số sao GitHub, giấy phép thương mại, độ ổn định, hỗ trợ `RTX 5060 Blackwell sm_120` & `Jetson Orin`, và hạn mức miễn phí `$0/tháng`).
 
 > **Phân pha triển khai dứt khoát (`v1` vs `v2`):**
-> - **`v1 (M1–M5 — Đóng băng 1 stack duy nhất)`:** `Python 3.12 (uv)` + `MediaMTX` + **1 Native WSL2 Batched Worker** (`FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16`, `BaseDetector`) + **`NATS JetStream`** + **`Qdrant`** + `SQLite/DuckDB` + **`FastAPI`** + 2D Map / `Rerun.io` `.rrd`.
-> - **`v2 (Post-M5 — Mở rộng tùy chọn)`:** Rust `edge-rs`/`PyO3`/`Axum`, `iceoryx2`/`Zenoh`, `go2rtc`, `$0/tháng` Cloudflare (`Workers/D1/R2/Vectorize/Tunnel/TURN`), `EMQX Serverless`, `Grafana Cloud`, `Modal`, và Tier-2 `gemini-decision-1`.
+> - **`v1 (M1–M5 — Đã hoàn tất)`:** `Python 3.12 (uv)` + `MediaMTX` + **1 Native WSL2 Batched Worker** (`FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16`, `BaseDetector`) + **`NATS JetStream`** + **`Qdrant`** + `SQLite/DuckDB` + **`FastAPI`** + 2D Map / `Rerun.io` `.rrd`.
+> - **`v2 Phase A (M6 — Đã hoàn tất cục bộ)`:** Rust `PyO3 0.28` SCT Core (`crates/sct-rs`, `edge_mtmc_sct_rs`), `EdgeCropBuffer` + `EdgeCropServer` lazy JPEG, Tier-2 `DecisionVerifier` (`gemini-decision-1` + `openai_compat`, `PRIVACY_MODE=strict`) + `apply_retroactive_merge` + `global_id.merged`, same-origin `go2rtc` Live Cameras UI, và `ops/run_live_demo.sh`.
+> - **`v2 Phase B (M7 — Kế tiếp, Optional)`:** `$0/tháng` Cloudflare (`Workers/D1/R2/Vectorize/Tunnel/TURN`), `EMQX Serverless`, `Grafana Cloud`, `Modal`, `iceoryx2`/`Zenoh` `CUDA IPC`, và tùy chọn `Axum` API.
 
 ---
 
@@ -78,7 +79,7 @@ flowchart LR
 | Công nghệ | Repo & Sao | License | Đánh giá 2025–2026 | Quyết định |
 |---|---|---|---|---|
 | **`MediaMTX`** | `bluenviron/mediamtx` (~20.9k) | MIT | Binary Go đơn giản, kéo RTSP bền bỉ (*persistent pull*), WebRTC/WHEP, hỗ trợ Origin/Replica & Prometheus | **CHỌN (Primary VMS Media Plane)** |
-| **`go2rtc`** | `AlexxIT/go2rtc` (~14.8k) | MIT | Binary Go siêu nhẹ (~50–100 MB), hỗ trợ **MSE over WebSocket** | **CHỌN BỔ TRỢ** khi stream live qua Cloudflare Tunnel (chặn UDP WebRTC) |
+| **`go2rtc`** | `AlexxIT/go2rtc` (~14.8k) | MIT | Binary Go siêu nhẹ (~50–100 MB), hỗ trợ **MSE over WebSocket** + snapshot JPEG | **ĐÃ TÍCH HỢP (`M6`):** Same-origin `/go2rtc` proxy trong `central/api.py` + `ops/go2rtc.yaml` |
 | **`GStreamer`** | `gstreamer` (GitLab) | LGPL-2.1+ | `nvcodec` trên dGPU / `nvv4l2decoder` trên Jetson Orin *(cần package hệ thống / `sudo`, chưa cài sẵn trên WSL2)* | **CHỌN cho Linux Bare-Metal / Jetson (`v2`)**; trên WSL2 `v1` dùng **`FFmpeg NVDEC` / `PyNvVideoCodec`** (pip-installable) |
 | **`FFmpeg / PyAV`** | `FFmpeg/FFmpeg` (~69k) / `PyAV` (~3.4k) | LGPL/GPL | PyPI `av` chỉ có CPU; dùng rất tốt cho CLI chuẩn bị dataset | **CHỌN cho Offline / Dataset Prep**, không phụ thuộc PyAV NVDEC |
 | **`DeepStream 8.0` / `Savant 0.6.x`** | NGC / `insight-platform/Savant` (~870) | NVIDIA EULA / Apache-2.0 | **Lưu ý:** DeepStream `7.1` lỗi trên RTX 5060 `sm_120`; chỉ `8.0` hỗ trợ Blackwell | **ĐỂ DÀNH cho Production Linux/Jetson** quy mô rất lớn (không bắt buộc ở `M1–M4`) |
@@ -98,7 +99,7 @@ flowchart LR
 
 | Thư viện | Repo & Sao | License | Quyết định |
 |---|---|---|---|
-| **Clean-room Core (`tracking/sct/`)** | Tự cài đặt `C-BIoU` + `NSA Kalman` + `Lazy Quality Gate` | Apache-2.0 / MIT | **CHỌN LÀM LÕI CHÍNH** — độc lập framework, có unit test & Ablation `B0 → E5` |
+| **Clean-room Core (`tracking/sct/` + `crates/sct-rs`)** | Tự cài đặt `C-BIoU` + `NSA Kalman` + `Lazy Quality Gate` + Rust `PyO3` `edge_mtmc_sct_rs` (`M6`) | Apache-2.0 / MIT | **CHỌN LÀM LÕI CHÍNH (M6 DONE)** — parity `max_abs_bbox_diff = 9.09e-13`, `27.34x` SCT speedup |
 | **`roboflow/supervision`** | `roboflow/supervision` (~52k) | **MIT** | **CHỌN** cho ROI polygon, line counter, SAHI tiling, annotators |
 | **`roboflow/trackers`** | `roboflow/trackers` (~4.0k) | **Apache-2.0** | **CHỌN** làm clean-room reference/baseline (`ByteTrack`, `OC-SORT`, `BoT-SORT`, `C-BIoU`) |
 | **`TrackEval`** | `JonathonLuiten/TrackEval` (~1.3k) | **MIT** | **CHỌN BẮT BUỘC** để chấm `HOTA`, `IDF1`, `MOTA`, `IDSW` |
@@ -131,7 +132,7 @@ flowchart LR
 | **Vector Gallery** | **`Qdrant`** *(Filter-aware HNSW cho Spatio-Temporal)* + **`USearch`** *(Embedded SIMD cho sliding window)* | `qdrant/qdrant` (~35.8k), `unum-cloud/usearch` (~4.4k) | Apache-2.0 | Tốt hơn **`FAISS`** (~42.1k) cho dữ liệu MTMC thêm/xóa liên tục + lọc theo `cam_id/timestamp`; giữ FAISS cho batch eval offline |
 | **Central API** | **`FastAPI`** (`M1–M4`) → **`Axum` (Rust)** hoặc **`Gin` (Go)** (`M5`) | `fastapi` (~105k), `axum` (~28.2k), `gin` (~89.7k) | MIT / Apache-2.0 | Tránh `Fiber` (Go) vì `fasthttp` kén middleware WebSocket/HTTP2 chuẩn |
 | **Live UI & Debug** | **React + MapLibre/Leaflet + Canvas** trên **CF Workers (Static Assets)** + **`Rerun.io`** (`.rrd` replay trên R2) | `rerun-io/rerun` (~11.9k) | MIT / Apache-2.0 | Nâng cấp từ CF Pages (maintenance mode) và giải quyết debug trực quan đa camera + bản đồ 3D/BEV |
-| **Tier-2 Decision Verifier (`v2` Optional)** | **`gemini-decision-1`** (Google Decisions API, có thể nối qua `edge-llm-gateway`) | `googleapis/python-genai` / REST `v1beta/decisions` | Google Gemini API (Free `$0` / Paid `$0.10`/1M tok) | **Chọn thay `Jev` (TypeSafe AI):** native multimodal (ảnh/video, `0` output tokens, calibrated probs), có Free Tier; `Jev` thiên text/JSON và trả phí |
+| **Tier-2 Decision Verifier (`M6 DONE`)** | **`gemini-decision-1`** (`POST /v1beta/decisions`, `.noul` calibrated probs) + **`openai_compat`** qua `central/verifier.py` & `EdgeCropServer` | `googleapis/python-genai` / pure `httpx` | Google Gemini API (Free `$0` / Paid `$0.10`/1M tok) | **ĐÃ TÍCH HỢP (`M6`):** Alert suppression + MTMC tie-break `apply_retroactive_merge`, kẹp `PRIVACY_MODE=strict` (`CV_CLOUD_001`) |
 
 ---
 
