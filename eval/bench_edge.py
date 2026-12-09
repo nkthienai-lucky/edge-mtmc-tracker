@@ -811,6 +811,7 @@ def _run_batch_loop(
     lazy_reid_enabled: bool,
     max_frames: int | None = None,
     idle_vram_mb: float | None = None,
+    tracker_backend: str = "python",
 ) -> dict[str, Any]:
     """Execute unthrottled synchronized batch inference/tracking/ReID and collect stage metrics."""
     from tracking.reid.embedder import extract_bbox_crop
@@ -820,7 +821,15 @@ def _run_batch_loop(
     raw_fps = float(getattr(sources[0], "fps", 10.0)) if sources else 10.0
     stream_fps = raw_fps if math.isfinite(raw_fps) and raw_fps > 0.0 else 10.0
     trackers = {
-        cid: create_tracker({"type": "improved", "use_cmc": False, "frame_rate": stream_fps}, fps=stream_fps)
+        cid: create_tracker(
+            {
+                "type": "improved",
+                "backend": tracker_backend,
+                "use_cmc": False,
+                "frame_rate": stream_fps,
+            },
+            fps=stream_fps,
+        )
         for cid in cam_ids
     }
     gates = {cid: LazyQualityGate() for cid in cam_ids} if lazy_reid_enabled else None
@@ -1149,6 +1158,7 @@ def _run_pipeline_variant(
     reid_trt: Path,
     max_frames: int | None = None,
     logger: StructuredLogger | None = None,
+    tracker_backend: str = "python",
 ) -> dict[str, Any]:
     from edge.ingest import FFmpegNVDECVideoSource, VideoFileSource
 
@@ -1189,8 +1199,10 @@ def _run_pipeline_variant(
             lazy_reid_enabled=True,
             max_frames=max_frames,
             idle_vram_mb=idle_vram_mb,
+            tracker_backend=tracker_backend,
         )
         res["variant"] = variant
+        res["tracker_backend"] = tracker_backend
         if variant == "nvdec_gpu_trt_fp16" and res.get("nvdec_fallback_cams"):
             log.warning(
                 f"NVDEC fell back to OpenCV CPU decode on cameras: {res['nvdec_fallback_cams']}",
