@@ -4,9 +4,9 @@ api:
 rtsp:
   listen: ":8555"
 streams:
-  C01: "rtsp://mediamtx:8554/C01#transport=tcp"
-  C02: "rtsp://mediamtx:8554/C02#transport=tcp"
-  C03: "rtsp://mediamtx:8554/C03#transport=tcp"
-  C04: "rtsp://mediamtx:8554/C04#transport=tcp"
-  cam_01: "rtsp://mediamtx:8554/cam_01#transport=tcp"
-  cam_02: "rtsp://mediamtx:8554/cam_02#transport=tcp"
+  C01: "rtsp://mediamtx:8554/C01"
+  C02: "rtsp://mediamtx:8554/C02"
+  C03: "rtsp://mediamtx:8554/C03"
+  C04: "rtsp://mediamtx:8554/C04"
+  cam_01: "rtsp://mediamtx:8554/cam_01"
+  cam_02: "rtsp://mediamtx:8554/cam_02"
