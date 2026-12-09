@@ -586,11 +586,16 @@ def test_loitering_gap_tolerant_no_double_count_and_skew_safe() -> None:
     gap_alerts = []
     for ts in range(0, 30_001, 1000):
         gap_alerts.extend(engine.process_observations("C01", ts, _p("G_gap", 3, ts, True)))
-    # Jump straight to ts=36_000 (gap = 6_000 > 5_000, zero outside frames!) -> resets to 0
-    # Then stay 35s more (36_000..71_000): cumulative is 35s < 45s -> NO alert!
+    # Jump straight to ts=36_000 (gap = 6_000 > 5_000, zero outside frames!) -> resets to 0 & clears stale trigger
+    # Stay 35s more (36_000..71_000): cumulative is 35s < 45s -> NO alert yet; confirm at 81_000 with triggered_ts_ms == 36_000!
     for ts in range(36_000, 71_001, 1000):
         gap_alerts.extend(engine.process_observations("C01", ts, _p("G_gap", 3, ts, True)))
     assert gap_alerts == []
+    for ts in range(72_000, 81_001, 1000):
+        gap_alerts.extend(engine.process_observations("C01", ts, _p("G_gap", 3, ts, True)))
+    assert len(gap_alerts) == 1
+    assert gap_alerts[0].triggered_ts_ms == 36_000
+    assert gap_alerts[0].confirmed_ts_ms == 81_000
 
 
 def test_abandoned_object_world_vs_pixel_owner_and_cross_cam_dedup() -> None:
@@ -874,3 +879,159 @@ def test_abandoned_object_pixel_mode_and_storm_callback_lock_release() -> None:
     )
     assert len(emitted) == 1
     assert lock_free_in_callback == [True]
+
+
+def test_abandoned_object_cross_cam_owner_return_only_on_c01_cancels() -> None:
+    """World AbandonedObject seen on C01+C02 must cancel when owner returns <3m on C01 only."""
+    from analytics.rules import RuleEngine
+    from analytics.state_machine import RuleEngineConfig, RuleObservation
+
+    cfg = RuleEngineConfig(
+        abandoned_confirm_sec=20.0,
+        abandoned_min_separation_m=3.0,
+        abandoned_owner_attach_dist_m=2.5,
+        abandoned_owner_history_window_sec=10.0,
+        abandoned_require_prior_owner=True,
+    )
+    engine = RuleEngine(cfg)
+    az = _make_zone("az_shared", "abandon_zone", [(90, 190), (115, 190), (115, 215), (90, 215)])
+    engine.set_camera_rois("C01", [az])
+    engine.set_camera_rois("C02", [az])
+
+    # Owner drops bag on C01 at t=5000, separates >3.0m at t=6000
+    engine.process_observations(
+        "C01",
+        5000,
+        [RuleObservation("G_owner", "C01", 1, "person", 5000, world_xy=(100.0, 200.0), coord_space="world")],
+    )
+    engine.process_observations(
+        "C01",
+        6000,
+        [RuleObservation("G_owner", "C01", 1, "person", 6000, world_xy=(104.0, 200.0), coord_space="world")],
+    )
+
+    cand_c01 = _DuckCandidate(
+        blob_id="bag1",
+        cam_id="C01",
+        ts_ms=6000,
+        bbox_xyxy=(100.0, 100.0, 140.0, 140.0),
+        centroid_xy=(120.0, 120.0),
+        foot_xy=(120.0, 140.0),
+        area_px=1600.0,
+        world_xy=(100.0, 200.0),
+        coord_space="world",
+    )
+    cand_c02 = _DuckCandidate(
+        blob_id="bag2",
+        cam_id="C02",
+        ts_ms=6050,
+        bbox_xyxy=(200.0, 200.0, 240.0, 240.0),
+        centroid_xy=(220.0, 220.0),
+        foot_xy=(220.0, 240.0),
+        area_px=1600.0,
+        world_xy=(101.0, 200.5),  # 1.12m away -> joins C01's shared FSM
+        coord_space="world",
+    )
+
+    alerts = []
+    # t=6s..18s owner is away; at t=19s..30s owner returns within <3.0m ONLY on C01!
+    for ts in range(6000, 31_000, 1000):
+        ox = 104.0 if ts < 19_000 else 101.5
+        engine.process_observations(
+            "C01",
+            ts,
+            [RuleObservation("G_owner", "C01", 1, "person", ts, world_xy=(ox, 200.0), coord_space="world")],
+        )
+        alerts.extend(engine.evaluate_abandoned_candidates("C01", ts, [cand_c01]))
+        alerts.extend(engine.evaluate_abandoned_candidates("C02", ts + 50, [cand_c02]))
+
+    assert alerts == []
+
+
+def test_illegal_parking_congestion_clears_stale_pending_anchor() -> None:
+    """Congestion clearing at t=46s must not immediately confirm using stale t=5s anchor."""
+    from analytics.rules import RuleEngine
+    from analytics.state_machine import RuleEngineConfig, RuleObservation
+
+    cfg = RuleEngineConfig(parking_confirm_sec=30.0)
+    engine = RuleEngine(cfg)
+    np_zone = _make_zone("np_reg", "no_parking", [(90, 210), (96, 210), (96, 240), (90, 240)])
+    engine.set_camera_rois("C01", [np_zone])
+
+    # t=0..9.9s: solo car enters PENDING (stationary since t=0, enters PENDING at t=4.1s)
+    for step in range(100):
+        ts = step * 100
+        assert (
+            engine.process_observations(
+                "C01",
+                ts,
+                [RuleObservation("G_car", "C01", 1, "car", ts, world_xy=(93.0, 220.0), coord_space="world")],
+            )
+            == []
+        )
+
+    # t=10s..45s: red-light congestion suppresses parking
+    for step in range(100, 451):
+        ts = step * 100
+        obs = [
+            RuleObservation("G_car", "C01", 1, "car", ts, world_xy=(93.0, 220.0), coord_space="world"),
+            RuleObservation("G_n1", "C01", 2, "car", ts, world_xy=(93.0, 200.0), coord_space="world"),
+            RuleObservation("G_n2", "C01", 3, "car", ts, world_xy=(93.0, 205.0), coord_space="world"),
+        ]
+        assert engine.process_observations("C01", ts, obs) == []
+
+    # t=46s..55s: congestion clears; car MUST NOT immediately confirm at t=46s!
+    early_alerts = []
+    for step in range(460, 560):
+        ts = step * 100
+        early_alerts.extend(
+            engine.process_observations(
+                "C01",
+                ts,
+                [RuleObservation("G_car", "C01", 1, "car", ts, world_xy=(93.0, 220.0), coord_space="world")],
+            )
+        )
+    assert early_alerts == []
+
+
+def test_virtual_fence_boundary_touch_and_same_side_retreat_never_latches() -> None:
+    """Touching fence line y=10 and retreating back to the SAME side must not trigger INTRUSION."""
+    from analytics.rules import RuleEngine
+    from analytics.state_machine import RuleEngineConfig, RuleObservation
+
+    cfg = RuleEngineConfig(intrusion_confirm_sec=1.0, min_persist_frames=3, min_persist_ms=200)
+    engine = RuleEngine(cfg)
+    fence_any = _make_zone("vf_any_b", "virtual_fence", [(0.0, 10.0), (20.0, 10.0)], params={"direction": "any"})
+    fence_dir = _make_zone(
+        "vf_dir_b",
+        "virtual_fence",
+        [(0.0, 30.0), (20.0, 30.0)],
+        params={"direction": "right_to_left"},
+    )
+    engine.set_camera_rois("C01", [fence_any, fence_dir])
+
+    # Outside side (y=8) -> touches fence (y=10) -> retreats to SAME outside side (y=8) under direction="any"
+    ys_outside_retreat = [8.0, 8.5, 9.0, 10.0, 8.0] + [8.0] * 15
+    for i, y in enumerate(ys_outside_retreat):
+        ts = i * 100
+        assert (
+            engine.process_observations(
+                "C01",
+                ts,
+                [RuleObservation("G_b1", "C01", 1, "person", ts, world_xy=(10.0, y), coord_space="world")],
+            )
+            == []
+        )
+
+    # Protected side (y=32) -> touches fence (y=30) -> retreats to SAME protected side (y=32) under right_to_left
+    ys_inside_retreat = [32.0, 31.5, 31.0, 30.0, 32.0] + [32.0] * 15
+    for i, y in enumerate(ys_inside_retreat):
+        ts = i * 100
+        assert (
+            engine.process_observations(
+                "C01",
+                ts,
+                [RuleObservation("G_b2", "C01", 2, "person", ts, world_xy=(10.0, y), coord_space="world")],
+            )
+            == []
+        )

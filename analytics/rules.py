@@ -117,6 +117,7 @@ class _PolygonIntrusionState:
 @dataclass(slots=True)
 class _FenceLatchState:
     prev_pt: tuple[float, float] | None = None
+    prev_nonzero_side: int = 0
     latched_since_ms: int | None = None
     protected_sign: int = 0
     exit_streak: int = 0
@@ -371,12 +372,15 @@ class RuleEngine:
                 if ab_state.owner_global_id == old_gid:
                     ab_state.owner_global_id = target_gid
 
-            # Migrate GlobalDedupFSMs keyed by old_gid
+            # Migrate GlobalDedupFSMs keyed by old_gid & update owner_global_id metadata
             for fsm_key in list(self._fsms.keys()):
                 is_dedup, subj, rule_type, zone_key = fsm_key
                 fsm = self._fsms[fsm_key]
                 if fsm.global_id == old_gid:
                     fsm.global_id = target_gid
+                for member in fsm.members.values():
+                    if member.evidence_meta.get("owner_global_id") == old_gid:
+                        member.evidence_meta["owner_global_id"] = target_gid
                 if is_dedup and subj == old_gid:
                     new_key: FSMKey = (True, target_gid, rule_type, zone_key)
                     del self._fsms[fsm_key]
@@ -465,7 +469,7 @@ class RuleEngine:
         with self._lock:
             self._latest_ts_ms = max(self._latest_ts_ms, ts_ms)
             prev_cam_ts = self._cam_last_ts.get(cam_id)
-            if prev_cam_ts is not None and ts_ms < prev_cam_ts:
+            if prev_cam_ts is not None and ts_ms <= prev_cam_ts:
                 return []
             self._cam_last_ts[cam_id] = ts_ms
             self._tick_absent_tracklets_unlocked(cam_id, ts_ms, present_local_ids=set())
@@ -792,6 +796,9 @@ class RuleEngine:
                     st.active = False
                     st.enter_streak = 0
                     st.exit_streak = 0
+                    st.anchor_xy = None
+                    st.stationary_since_ms = None
+                    st.window.clear()
                     reset_requested = True
                 else:
                     st.exit_streak = 0
@@ -987,6 +994,7 @@ class RuleEngine:
             else:
                 reset_requested = True
         else:
+            pt_side = _fence_point_side_sign(pt, zone.vertices)
             if st.prev_pt is not None:
                 crossing, expected_sign, strictly_protected = _fence_crossing_with_side(
                     st.prev_pt, pt, zone.vertices, direction
@@ -995,23 +1003,25 @@ class RuleEngine:
                 crossing, expected_sign, strictly_protected = (0, 0, False)
 
             if st.latched_since_ms is None:
-                if crossing == 1 and strictly_protected:
+                crossed_from_opposite = (
+                    st.prev_nonzero_side == 0 or st.prev_nonzero_side == -expected_sign
+                )
+                if crossing == 1 and strictly_protected and crossed_from_opposite:
                     st.latched_since_ms = obs.ts_ms
                     st.protected_sign = expected_sign
                     st.exit_streak = 0
                 else:
                     reset_requested = True
             else:
-                curr_sign = _fence_point_side_sign(pt, zone.vertices)
                 if crossing == -1:
                     st.latched_since_ms = None
                     st.protected_sign = 0
                     st.exit_streak = 0
                     st.active = False
                     reset_requested = True
-                elif curr_sign == st.protected_sign:
+                elif pt_side == st.protected_sign:
                     st.exit_streak = 0
-                elif crossing != 0 and curr_sign == -st.protected_sign:
+                elif crossing != 0 and pt_side == -st.protected_sign:
                     # Reverse bounce across direction="any" fence cancels immediately
                     st.latched_since_ms = None
                     st.protected_sign = 0
@@ -1027,7 +1037,9 @@ class RuleEngine:
                         st.active = False
                         reset_requested = True
 
-            st.prev_pt = pt
+            if pt_side != 0:
+                st.prev_pt = pt
+                st.prev_nonzero_side = pt_side
 
         st.active = st.latched_since_ms is not None and persistent
         progress_ms = (
@@ -1098,6 +1110,10 @@ class RuleEngine:
         in_zone = pt is not None and point_in_polygon(pt, zone.vertices)
         reset_requested = False
 
+        fsm_key = self._make_fsm_key(
+            resolved_gid, obs.cam_id, obs.local_id, "LOITERING", zone.zone_id
+        )
+
         # Check gap on EVERY observation (both outside and on re-entry frame!)
         if st.last_in_zone_ts_ms is not None and (obs.ts_ms - st.last_in_zone_ts_ms) > max_gap_ms:
             st.cumulative_dwell_ms = 0
@@ -1106,6 +1122,23 @@ class RuleEngine:
             st.was_outside = False
             st.active = False
             reset_requested = True
+            if fsm_key in self._fsms:
+                self._update_fsm_member_unlocked(
+                    fsm_key=fsm_key,
+                    rule_type="LOITERING",
+                    severity="medium",
+                    global_id=resolved_gid,
+                    cam_id=obs.cam_id,
+                    local_id=obs.local_id,
+                    zone_id=zone.zone_id,
+                    ts_ms=obs.ts_ms,
+                    confirm_ms=confirm_ms,
+                    active=False,
+                    progress_ms=0,
+                    triggered_ts_ms=None,
+                    reset_requested=True,
+                    evidence_meta={},
+                )
 
         if in_zone:
             if st.last_in_zone_ts_ms is None or st.was_outside:
@@ -1133,9 +1166,6 @@ class RuleEngine:
             if st.last_in_zone_ts_ms is None:
                 reset_requested = True
 
-        fsm_key = self._make_fsm_key(
-            resolved_gid, obs.cam_id, obs.local_id, "LOITERING", zone.zone_id
-        )
         meta = {
             "zone_type": zone.zone_type,
             "coord_space": zone.coord_space,
@@ -1232,17 +1262,19 @@ class RuleEngine:
         ab_state.foot_xy = foot_xy
         ab_state.required_sep = required_sep
 
-        # Find or reuse cross-cam FSM for world MOD candidates within 2.5 m
-        if ab_state.fsm_key is None:
-            ab_state.fsm_key = self._resolve_abandoned_fsm_key_unlocked(
+        # Resolve candidate FSM key without pinning before owner_checked succeeds
+        candidate_fsm_key = (
+            ab_state.fsm_key
+            if ab_state.fsm_key is not None
+            else self._resolve_abandoned_fsm_key_unlocked(
                 cam_id=cam_id,
                 member_id=member_id,
                 default_global_id=default_global_id,
                 zone=zone,
                 world_xy=world_xy,
             )
-        fsm_key = ab_state.fsm_key
-        existing_fsm = self._fsms.get(fsm_key)
+        )
+        existing_fsm = self._fsms.get(candidate_fsm_key)
 
         if not ab_state.owner_checked:
             owner_gid = self._find_prior_owner_unlocked(cam_id, ts_ms, pt, zone.coord_space)
@@ -1251,7 +1283,7 @@ class RuleEngine:
                 for other_member in existing_fsm.members.values():
                     other_owner = other_member.evidence_meta.get("owner_global_id")
                     if other_owner:
-                        owner_gid = str(other_owner)
+                        owner_gid = self._resolve_gid_unlocked(str(other_owner), ts_ms)
                         break
             if owner_gid is not None:
                 ab_state.owner_global_id = owner_gid
@@ -1259,8 +1291,12 @@ class RuleEngine:
             elif not self._config.abandoned_require_prior_owner:
                 ab_state.owner_checked = True
             else:
-                # Missing prior owner -> keep IDLE (stationary street fixture filter)
+                # Missing prior owner -> keep IDLE without pinning fsm_key yet
                 return None
+
+        if ab_state.fsm_key is None:
+            ab_state.fsm_key = candidate_fsm_key
+        fsm_key = ab_state.fsm_key
 
         owner_near = self._is_owner_within_sep_unlocked(
             cam_id=cam_id,
@@ -1389,23 +1425,35 @@ class RuleEngine:
             if coord_space == "world"
             else self._config.abandoned_owner_attach_dist_px
         )
-        hist = self._owner_history.get(cam_id)
-        if not hist:
-            return None
-
-        best_gid: str | None = None
-        best_dist = math.inf
         min_ts = t0_ms - win_ms
-        for sample in hist:
-            if sample.ts_ms < min_ts or sample.ts_ms > t0_ms:
-                continue
-            owner_pt = sample.world_xy if coord_space == "world" else sample.foot_xy
-            if owner_pt is None:
-                continue
-            dist = math.hypot(owner_pt[0] - cand_pt[0], owner_pt[1] - cand_pt[1])
-            if dist <= attach_dist and dist < best_dist:
-                best_dist = dist
-                best_gid = sample.global_id
+
+        def _search_cam_hist(search_cam: str) -> tuple[str | None, float]:
+            hist = self._owner_history.get(search_cam)
+            if not hist:
+                return (None, math.inf)
+            best_gid_local: str | None = None
+            best_dist_local = math.inf
+            for sample in hist:
+                if sample.ts_ms < min_ts or sample.ts_ms > t0_ms:
+                    continue
+                owner_pt = sample.world_xy if coord_space == "world" else sample.foot_xy
+                if owner_pt is None:
+                    continue
+                dist = math.hypot(owner_pt[0] - cand_pt[0], owner_pt[1] - cand_pt[1])
+                if dist <= attach_dist and dist < best_dist_local:
+                    best_dist_local = dist
+                    best_gid_local = self._resolve_gid_unlocked(sample.global_id, t0_ms)
+            return (best_gid_local, best_dist_local)
+
+        best_gid, best_dist = _search_cam_hist(cam_id)
+        if best_gid is None and coord_space == "world" and self._config.dedup_cross_cam:
+            for other_cam in self._owner_history:
+                if other_cam == cam_id:
+                    continue
+                cand_gid, cand_dist = _search_cam_hist(other_cam)
+                if cand_gid is not None and cand_dist < best_dist:
+                    best_gid = cand_gid
+                    best_dist = cand_dist
         return best_gid
 
     def _is_owner_within_sep_unlocked(
@@ -1418,20 +1466,51 @@ class RuleEngine:
         coord_space: CoordSpace,
         required_sep: float,
     ) -> bool:
-        if owner_global_id is None:
+        resolved_owner_gid = (
+            self._resolve_gid_unlocked(owner_global_id, ts_ms)
+            if owner_global_id is not None
+            else None
+        )
+        stale_ms = self._config.abandoned_candidate_stale_ms
+
+        if coord_space == "world":
+            for owner_map in self._latest_owner_state.values():
+                for gid, sample in owner_map.items():
+                    if ts_ms - sample.ts_ms > stale_ms or sample.ts_ms - ts_ms > stale_ms:
+                        continue
+                    if (
+                        resolved_owner_gid is not None
+                        and self._resolve_gid_unlocked(gid, ts_ms) != resolved_owner_gid
+                    ):
+                        continue
+                    if sample.world_xy is None:
+                        continue
+                    if (
+                        math.hypot(sample.world_xy[0] - cand_pt[0], sample.world_xy[1] - cand_pt[1])
+                        <= required_sep
+                    ):
+                        return True
             return False
+
         owner_map = self._latest_owner_state.get(cam_id)
         if not owner_map:
             return False
-        sample = owner_map.get(owner_global_id)
-        if sample is None:
-            return False
-        if ts_ms - sample.ts_ms > self._config.abandoned_candidate_stale_ms:
-            return False
-        owner_pt = sample.world_xy if coord_space == "world" else sample.foot_xy
-        if owner_pt is None:
-            return False
-        return math.hypot(owner_pt[0] - cand_pt[0], owner_pt[1] - cand_pt[1]) <= required_sep
+        for gid, sample in owner_map.items():
+            if ts_ms - sample.ts_ms > stale_ms or sample.ts_ms - ts_ms > stale_ms:
+                continue
+            if (
+                resolved_owner_gid is not None
+                and self._resolve_gid_unlocked(gid, ts_ms) != resolved_owner_gid
+            ):
+                continue
+            if sample.foot_xy is None:
+                continue
+            if (
+                math.hypot(sample.foot_xy[0] - cand_pt[0], sample.foot_xy[1] - cand_pt[1])
+                <= required_sep
+            ):
+                return True
+        return False
 
     def _abandoned_required_sep(
         self,
