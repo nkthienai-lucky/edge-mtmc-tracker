@@ -99,7 +99,6 @@ cleanup() {
 
 parse_json_find_d1_uuid() {
   local target_name="$1"
-  rm -f "${DEPLOY_CONFIG}"
   node -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8").trim();
@@ -115,7 +114,6 @@ if (found && (found.uuid || found.database_id)) {
 
 parse_json_has_named_item() {
   local target_name="$1"
-  rm -f "${DEPLOY_CONFIG}"
   node -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8").trim();

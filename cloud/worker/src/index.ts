@@ -838,7 +838,11 @@ async function handleIngestTopology(
         ? JSON.stringify(cam.homography_3x3)
         : null;
     const groundZ0 = Number.isFinite(Number(cam.ground_z0)) ? Number(cam.ground_z0) : 0.0;
-    const updatedTs = Math.trunc(Number(cam.updated_ts_ms ?? body.updated_ts_ms ?? nowMs));
+    const rawUpdatedTs = Number(cam.updated_ts_ms ?? body.updated_ts_ms ?? nowMs);
+    if (!Number.isFinite(rawUpdatedTs)) {
+      return jsonError(400, "CV_API_001", "Invalid topology updated_ts_ms");
+    }
+    const updatedTs = Math.trunc(rawUpdatedTs);
 
     stmts.push(
       env.DB.prepare(

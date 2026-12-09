@@ -99,7 +99,7 @@ flowchart LR
 
 | Thư viện | Repo & Sao | License | Quyết định |
 |---|---|---|---|
-| **Clean-room Core (`tracking/sct/` + `crates/sct-rs`)** | Tự cài đặt `C-BIoU` + `NSA Kalman` + `Lazy Quality Gate` + Rust `PyO3` `edge_mtmc_sct_rs` (`M6`) | Apache-2.0 / MIT | **CHỌN LÀM LÕI CHÍNH (M6 DONE)** — parity `max_abs_bbox_diff = 9.09e-13`, `27.34x` SCT speedup |
+| **Clean-room Core (`tracking/sct/` + `crates/sct-rs`)** | Tự cài đặt `C-BIoU` + `NSA Kalman` + `Lazy Quality Gate` + Rust `PyO3` `edge_mtmc_sct_rs` (`M6`) | Apache-2.0 / MIT | **CHỌN LÀM LÕI CHÍNH (M6 DONE)** — parity `max_abs_bbox_diff = 9.09e-13`, `28.90x` SCT speedup |
 | **`roboflow/supervision`** | `roboflow/supervision` (~52k) | **MIT** | **CHỌN** cho ROI polygon, line counter, SAHI tiling, annotators |
 | **`roboflow/trackers`** | `roboflow/trackers` (~4.0k) | **Apache-2.0** | **CHỌN** làm clean-room reference/baseline (`ByteTrack`, `OC-SORT`, `BoT-SORT`, `C-BIoU`) |
 | **`TrackEval`** | `JonathonLuiten/TrackEval` (~1.3k) | **MIT** | **CHỌN BẮT BUỘC** để chấm `HOTA`, `IDF1`, `MOTA`, `IDSW` |

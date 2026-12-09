@@ -265,9 +265,13 @@ elif args[:3] == ["wrangler", "vectorize", "list"]:
 elif args[:3] == ["wrangler", "vectorize", "create"]:
     print("Created index edge-mtmc-reid")
 elif args[:3] == ["wrangler", "vectorize", "create-metadata-index"]:
+    if "--propertyName=cls_name" in args:
+        print("Error: Index Already Exists", file=sys.stderr)
+        sys.exit(1)
     print("Metadata index created")
 elif args[:3] == ["wrangler", "r2", "bucket"]:
-    print("ok")
+    print("Error: Bucket Already Exists", file=sys.stderr)
+    sys.exit(1)
 elif args[:2] == ["wrangler", "deploy"]:
     import stat as _st
     cfg_idx = args.index("--config") + 1

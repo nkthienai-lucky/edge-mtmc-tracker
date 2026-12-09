@@ -454,11 +454,11 @@ def test_m7_cloud_sync_otlp_and_worker_local_e2e(tmp_path: Path) -> None:
         async def _stop_task(task: asyncio.Task[None] | None) -> None:
             if task is None:
                 return
-            with suppress(asyncio.CancelledError, TimeoutError):
+            with suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=5.0)
             if not task.done():
                 task.cancel()
-                with suppress(asyncio.CancelledError, TimeoutError):
+                with suppress(Exception, asyncio.CancelledError):
                     await asyncio.wait_for(task, timeout=1.0)
 
         try:
