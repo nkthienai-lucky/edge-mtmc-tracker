@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     )
     from tracking.mtmc.online_associator import (
         AmbiguousMTMCCandidate,
+        ClosedTrackletSummary,
         KeyframeInput,
         OnlineAssociatorConfig,
         OnlineMTMCAssociator,
@@ -38,6 +39,7 @@ __all__ = [
     "AmbiguousMTMCCandidate",
     "CameraCalib",
     "CameraTopology",
+    "ClosedTrackletSummary",
     "GalleryEntry",
     "GalleryHit",
     "InMemoryVectorGallery",
@@ -72,6 +74,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "OnlineAssociatorConfig": ("tracking.mtmc.online_associator", "OnlineAssociatorConfig"),
     "OnlineMTMCAssociator": ("tracking.mtmc.online_associator", "OnlineMTMCAssociator"),
     "AmbiguousMTMCCandidate": ("tracking.mtmc.online_associator", "AmbiguousMTMCCandidate"),
+    "ClosedTrackletSummary": ("tracking.mtmc.online_associator", "ClosedTrackletSummary"),
     "KeyframeInput": ("tracking.mtmc.online_associator", "KeyframeInput"),
     "OfflineAssociatorConfig": ("tracking.mtmc.offline_associator", "OfflineAssociatorConfig"),
     "OfflineDistanceMatrices": ("tracking.mtmc.offline_associator", "OfflineDistanceMatrices"),

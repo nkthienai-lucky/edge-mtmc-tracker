@@ -41,7 +41,11 @@ from common.schemas import (
 if TYPE_CHECKING:
     from analytics.rules import RuleEngine
     from central.db import WarmDatabase
-    from tracking.mtmc.online_associator import AmbiguousMTMCCandidate, OnlineMTMCAssociator
+    from tracking.mtmc.online_associator import (
+        AmbiguousMTMCCandidate,
+        ClosedTrackletSummary,
+        OnlineMTMCAssociator,
+    )
     from tracking.mtmc.topology import CameraTopology, SpatioTemporalGraph
 
 MAX_TRAIL_POINTS = 30
@@ -264,6 +268,10 @@ class TrackStore:
         self._ws_seq: int = 0
         self._pending_tier2_alerts: deque[AlertItem] = deque(maxlen=max_recent_alerts)
         self._tier2_wake_cb: Callable[[], None] | None = None
+        self._on_cloud_alert: Callable[[AlertItem], None] | None = None
+        self._on_cloud_track_closed: Callable[[dict[str, Any]], None] | None = None
+        self._on_cloud_track_merged: Callable[[dict[str, Any]], None] | None = None
+        self._on_cloud_topology: Callable[[TopologyResponse], None] | None = None
 
     @property
     def active_count(self) -> int:
@@ -444,6 +452,21 @@ class TrackStore:
         with self._lock:
             self._tier2_wake_cb = callback
 
+    def set_cloud_callbacks(
+        self,
+        *,
+        on_alert: Callable[[AlertItem], None] | None = None,
+        on_track_closed: Callable[[dict[str, Any]], None] | None = None,
+        on_track_merged: Callable[[dict[str, Any]], None] | None = None,
+        on_topology: Callable[[TopologyResponse], None] | None = None,
+    ) -> None:
+        """Register or clear lock-free event-driven CloudSyncBridge callbacks."""
+        with self._lock:
+            self._on_cloud_alert = on_alert
+            self._on_cloud_track_closed = on_track_closed
+            self._on_cloud_track_merged = on_track_merged
+            self._on_cloud_topology = on_topology
+
     def consume_pending_tier2_alerts(self) -> list[AlertItem]:
         """Drain and return newly emitted CONFIRMED alerts awaiting Tier-2 verification."""
         with self._lock:
@@ -560,6 +583,103 @@ class TrackStore:
                 grec.local_uids.append(local_rec.tracklet_instance_uid)
             self._refresh_global_record_unlocked(grec)
 
+    def _snapshot_global_merge_meta_unlocked(self, resolved_gid: str) -> dict[str, Any]:
+        grec = self._global_tracks.get(resolved_gid)
+        if grec is None:
+            return {}
+        view = self._build_closed_view_unlocked(grec)
+        return {
+            "cls_name": view.cls_name,
+            "last_cam_id": view.cam_id,
+            "cam_history": list(view.cam_history),
+            "world_path": [list(pt) for pt in view.world_path],
+        }
+
+    def _snapshot_track_closed_meta_unlocked(
+        self,
+        *,
+        uid: str | None,
+        gid: str | None,
+        cam_id: str,
+        default_start_ms: int,
+        default_end_ms: int,
+    ) -> dict[str, Any]:
+        local_rec = self._local_tracklets.get(uid) if uid is not None else None
+        grec = self._global_tracks.get(gid) if gid is not None else None
+        cam_history: list[str] = [cam_id]
+        world_path: list[list[float]] = []
+        coord_space: CoordSpace = local_rec.coord_space if local_rec is not None else "pixel"
+        if grec is not None and grec.local_uids:
+            view = self._build_closed_view_unlocked(grec)
+            if view.cam_history:
+                cam_history = list(view.cam_history)
+            world_path = [list(pt) for pt in view.world_path]
+            coord_space = view.coord_space
+        elif local_rec is not None:
+            world_path = [
+                list(pt)
+                for _, pt in sorted(local_rec.timed_points, key=lambda item: item[0])[-MAX_TRAIL_POINTS:]
+            ]
+        return {
+            "cls_name": local_rec.cls_name if local_rec is not None else "unknown",
+            "start_ts_ms": local_rec.start_ts_ms if local_rec is not None else int(default_start_ms),
+            "end_ts_ms": local_rec.end_ts_ms if local_rec is not None else int(default_end_ms),
+            "best_quality_score": local_rec.best_quality_score if local_rec is not None else 0.0,
+            "cam_history": cam_history,
+            "world_path": world_path,
+            "coord_space": coord_space,
+        }
+
+    @staticmethod
+    def _build_track_closed_payload(
+        *,
+        summary: ClosedTrackletSummary | None,
+        uid: str | None,
+        gid: str | None,
+        cam_id: str,
+        local_id: int,
+        meta: Mapping[str, Any],
+    ) -> dict[str, Any] | None:
+        tracklet_uid = summary.tracklet_instance_uid if summary is not None else uid
+        resolved_gid = (
+            summary.global_id
+            if summary is not None and summary.global_id is not None
+            else gid
+        )
+        if not tracklet_uid or not resolved_gid:
+            return None
+        return {
+            "tracklet_uid": tracklet_uid,
+            "global_id": resolved_gid,
+            "cam_id": summary.cam_id if summary is not None else cam_id,
+            "local_id": summary.local_id if summary is not None else local_id,
+            "cls_name": (
+                summary.cls_name
+                if summary is not None
+                else str(meta.get("cls_name") or "unknown")
+            ),
+            "start_ts_ms": (
+                summary.start_ts_ms
+                if summary is not None
+                else int(meta["start_ts_ms"])
+            ),
+            "end_ts_ms": (
+                summary.end_ts_ms
+                if summary is not None
+                else int(meta["end_ts_ms"])
+            ),
+            "best_quality_score": (
+                summary.best_quality_score
+                if summary is not None
+                else float(meta.get("best_quality_score", 0.0))
+            ),
+            "pooled_embedding": summary.pooled_embedding if summary is not None else None,
+            "status": "closed",
+            "cam_history": list(meta.get("cam_history") or [cam_id]),
+            "world_path": list(meta.get("world_path") or []),
+            "coord_space": meta.get("coord_space", "pixel"),
+        }
+
     def _sync_resolved_alerts_off_lock(self, ts_ms: int) -> None:
         """Drain RuleEngine resolved alerts and update DB/WS buffer outside TrackStore._lock."""
         if self._rule_engine is None:
@@ -574,7 +694,10 @@ class TrackStore:
                 fetched = self._db.get_alert(alert_id)
                 if fetched is not None:
                     db_items[alert_id] = fetched
+        resolved_cloud_items: list[AlertItem] = []
+        cloud_alert_cb: Callable[[AlertItem], None] | None = None
         with self._lock:
+            cloud_alert_cb = self._on_cloud_alert
             by_id = {
                 payload.get("alert_id"): dict(payload)
                 for _, payload in self._recent_alerts
@@ -585,10 +708,20 @@ class TrackStore:
                 if payload is not None and payload.get("state") == "CONFIRMED":
                     payload["state"] = "RESOLVED"
                     self._push_recent_alert_unlocked(payload)
+                    if cloud_alert_cb is not None:
+                        db_item = db_items.get(alert_id)
+                        resolved_cloud_items.append(
+                            db_item if db_item is not None else AlertItem.model_validate(payload)
+                        )
                 elif payload is None:
                     db_item = db_items.get(alert_id)
                     if db_item is not None and db_item.state == "RESOLVED":
                         self._push_recent_alert_unlocked(db_item.model_dump(mode="json"))
+                        if cloud_alert_cb is not None:
+                            resolved_cloud_items.append(db_item)
+        if cloud_alert_cb is not None:
+            for item in resolved_cloud_items:
+                cloud_alert_cb(item)
 
     def _handle_emitted_alerts_off_lock(self, alerts: list[AlertRecord]) -> list[AlertItem]:
         """Persist confirmed alerts to DB, append to WS ring buffer, and trigger callbacks."""
@@ -607,6 +740,7 @@ class TrackStore:
 
         resolved_items: list[AlertItem] = []
         wake_cb: Callable[[], None] | None = None
+        cloud_alert_cb: Callable[[AlertItem], None] | None = None
         with self._lock:
             for rec, item in zip(alerts, raw_items, strict=True):
                 resolved_gid = self._resolve_alias_unlocked(item.global_id)
@@ -629,11 +763,15 @@ class TrackStore:
                 if item.state == "CONFIRMED":
                     self._pending_tier2_alerts.append(item)
             wake_cb = self._tier2_wake_cb
+            cloud_alert_cb = self._on_cloud_alert
 
         if self._on_alerts is not None:
             self._on_alerts(alerts)
         if wake_cb is not None and resolved_items:
             wake_cb()
+        if cloud_alert_cb is not None:
+            for item in resolved_items:
+                cloud_alert_cb(item)
         return resolved_items
 
     def _persist_track_snapshots_off_lock(
@@ -918,6 +1056,8 @@ class TrackStore:
         old_gids_to_rebind: list[str] = []
         global_row: dict[str, Any] | None = None
         local_row: dict[str, Any] | None = None
+        cloud_merge_cb: Callable[[dict[str, Any]], None] | None = None
+        rebind_merge_meta: dict[str, Any] = {}
 
         with self._lock:
             tombstone_end = self.closed_tombstones.get(key)
@@ -1041,6 +1181,9 @@ class TrackStore:
             rebind_specs = [
                 (old_gid, old_gid in self._global_tracks) for old_gid in old_gids_to_rebind
             ]
+            cloud_merge_cb = self._on_cloud_track_merged
+            if rebind_specs and cloud_merge_cb is not None:
+                rebind_merge_meta = self._snapshot_global_merge_meta_unlocked(assigned_gid)
             if self._db is not None:
                 grec = self._global_tracks.get(assigned_gid)
                 if grec is not None:
@@ -1063,6 +1206,21 @@ class TrackStore:
             if local_row is not None:
                 self._db.upsert_local_tracklet(local_row)
 
+        if cloud_merge_cb is not None and rebind_specs:
+            for old_gid, keep_old in rebind_specs:
+                merge_payload: dict[str, Any] = {
+                    "schema_version": "1.0",
+                    "event_type": "global_id.merged",
+                    "source_global_id": old_gid,
+                    "target_global_id": assigned_gid,
+                    "confidence": 1.0,
+                    "ts_ms": ev.ts_ms,
+                    **rebind_merge_meta,
+                }
+                if keep_old and uid is not None:
+                    merge_payload["tracklet_uids"] = [uid]
+                cloud_merge_cb(merge_payload)
+
         if self._associator is not None and getattr(self._associator, "_ambiguous_candidates", None):
             with self._lock:
                 wake_cb = self._tier2_wake_cb
@@ -1074,8 +1232,11 @@ class TrackStore:
     def apply_closed(self, ev: TrackletClosedEvent) -> None:
         """Close active tracklet, record tombstone, and notify associator/rules/DB outside _lock."""
         gid: str | None = None
+        uid: str | None = None
         global_row: dict[str, Any] | None = None
         local_row: dict[str, Any] | None = None
+        cloud_closed_cb: Callable[[dict[str, Any]], None] | None = None
+        closed_meta: dict[str, Any] = {}
 
         with self._lock:
             key = (ev.cam_id, ev.local_id)
@@ -1117,8 +1278,21 @@ class TrackStore:
                     if self._db is not None:
                         local_row = _snapshot_local_row(local_rec)
 
+            cloud_closed_cb = self._on_cloud_track_closed
+            if cloud_closed_cb is not None:
+                closed_meta = self._snapshot_track_closed_meta_unlocked(
+                    uid=uid,
+                    gid=gid,
+                    cam_id=ev.cam_id,
+                    default_start_ms=ev.start_ts_ms,
+                    default_end_ms=ev.end_ts_ms,
+                )
+
+        closed_summary: ClosedTrackletSummary | None = None
         if self._associator is not None:
-            self._associator.mark_closed(ev.cam_id, ev.local_id, end_ts_ms=ev.end_ts_ms)
+            closed_summary = self._associator.mark_closed(
+                ev.cam_id, ev.local_id, end_ts_ms=ev.end_ts_ms, expected_uid=uid
+            )
 
         self._persist_track_snapshots_off_lock(
             [global_row] if global_row is not None else [],
@@ -1129,6 +1303,18 @@ class TrackStore:
                 ev.cam_id, ev.local_id, global_id=gid, ts_ms=ev.end_ts_ms
             )
             self._sync_resolved_alerts_off_lock(ev.end_ts_ms)
+
+        if cloud_closed_cb is not None:
+            payload = self._build_track_closed_payload(
+                summary=closed_summary,
+                uid=uid,
+                gid=gid,
+                cam_id=ev.cam_id,
+                local_id=ev.local_id,
+                meta=closed_meta,
+            )
+            if payload is not None:
+                cloud_closed_cb(payload)
 
     def record_heartbeat(
         self,
@@ -1145,12 +1331,14 @@ class TrackStore:
 
     def evict_expired(self) -> int:
         """Evict expired active tracks, tombstones, closed global records, and associator entries."""
-        closed_tracks: list[tuple[str, int, str, int]] = []
+        closed_tracks: list[tuple[str, int, str, int, str | None, dict[str, Any]]] = []
         global_rows_map: dict[str, dict[str, Any]] = {}
         local_rows: list[dict[str, Any]] = []
+        cloud_closed_cb: Callable[[dict[str, Any]], None] | None = None
 
         with self._lock:
             now_ms = self._clock_ms()
+            cloud_closed_cb = self._on_cloud_track_closed
             expired_tracks = [
                 key
                 for key, rec in self.active_tracks.items()
@@ -1159,7 +1347,6 @@ class TrackStore:
             for key in expired_tracks:
                 rec = self.active_tracks.pop(key)
                 self.local_to_global.pop(key, None)
-                closed_tracks.append((key[0], key[1], rec.global_id, rec.last_seen_ms))
                 uid = self._active_instance_uid.pop(key, None)
                 if uid is not None and uid in self._local_tracklets:
                     lrec = self._local_tracklets[uid]
@@ -1171,6 +1358,20 @@ class TrackStore:
                             global_rows_map[grec.global_id] = _snapshot_global_row(grec, key[0])
                     if self._db is not None:
                         local_rows.append(_snapshot_local_row(lrec))
+                closed_meta = (
+                    self._snapshot_track_closed_meta_unlocked(
+                        uid=uid,
+                        gid=rec.global_id,
+                        cam_id=key[0],
+                        default_start_ms=rec.last_seen_ms,
+                        default_end_ms=rec.last_seen_ms,
+                    )
+                    if cloud_closed_cb is not None
+                    else {}
+                )
+                closed_tracks.append(
+                    (key[0], key[1], rec.global_id, rec.last_seen_ms, uid, closed_meta)
+                )
 
             expired_tombstones = [
                 key
@@ -1237,16 +1438,40 @@ class TrackStore:
                         self._instance_gen.pop(gkey, None)
                         self._instance_gen_last_ms.pop(gkey, None)
 
+        closed_summaries: list[ClosedTrackletSummary | None] = []
         if self._associator is not None:
+            for cam_id, local_id, _, last_seen_ms, uid, _ in closed_tracks:
+                closed_summaries.append(
+                    self._associator.mark_closed(
+                        cam_id, local_id, end_ts_ms=last_seen_ms, expected_uid=uid
+                    )
+                )
             self._associator.evict_expired_by_received(now_ms, self._track_ttl_ms)
+        else:
+            closed_summaries = [None] * len(closed_tracks)
 
         self._persist_track_snapshots_off_lock(list(global_rows_map.values()), local_rows)
         if self._rule_engine is not None and closed_tracks:
-            for cam_id, local_id, gid, last_seen_ms in closed_tracks:
+            for cam_id, local_id, gid, last_seen_ms, _, _ in closed_tracks:
                 self._rule_engine.on_track_closed(
                     cam_id, local_id, global_id=gid, ts_ms=last_seen_ms
                 )
             self._sync_resolved_alerts_off_lock(now_ms)
+
+        if cloud_closed_cb is not None and closed_tracks:
+            for (cam_id, local_id, gid, _, uid, closed_meta), summary in zip(
+                closed_tracks, closed_summaries, strict=True
+            ):
+                payload = self._build_track_closed_payload(
+                    summary=summary,
+                    uid=uid,
+                    gid=gid,
+                    cam_id=cam_id,
+                    local_id=local_id,
+                    meta=closed_meta,
+                )
+                if payload is not None:
+                    cloud_closed_cb(payload)
 
         return len(expired_tracks)
 
@@ -1536,6 +1761,10 @@ class TrackStore:
                 if calib.homography_3x3 is not None:
                     h_3x3 = calib.homography_3x3.tolist()
             self._db.upsert_camera_rois(cam_id, schemas, homography_3x3=h_3x3)
+        with self._lock:
+            cloud_topo_cb = self._on_cloud_topology
+        if cloud_topo_cb is not None:
+            cloud_topo_cb(self.get_topology_response())
         return schemas
 
     def list_alerts(
@@ -1602,6 +1831,9 @@ class TrackStore:
         updated_item, prev_state = result
         with self._lock:
             self._push_recent_alert_unlocked(updated_item.model_dump(mode="json"))
+            cloud_alert_cb = self._on_cloud_alert
+        if cloud_alert_cb is not None:
+            cloud_alert_cb(updated_item)
         return (updated_item, prev_state)
 
     def evaluate_abandoned_candidates(
@@ -1700,6 +1932,10 @@ class TrackStore:
         if not math.isfinite(conf_val) or not (0.0 <= conf_val <= 1.0):
             raise ValueError(f"confidence must be in [0.0, 1.0], got {confidence!r}")
 
+        merge_event: GlobalIDMergedEvent | None = None
+        merge_payload: dict[str, Any] | None = None
+        cloud_merge_cb: Callable[[dict[str, Any]], None] | None = None
+
         with self._merge_lock:
             if st_graph is not None and not self._check_merge_st_allowed(
                 source_global_id, target_global_id, st_graph
@@ -1710,6 +1946,7 @@ class TrackStore:
                 self._associator.merge_global_ids_off_hot_path(source_global_id, target_global_id)
 
             global_row: dict[str, Any] | None = None
+            merge_meta: dict[str, Any] = {}
             with self._lock:
                 now_ms = int(ts_ms) if ts_ms is not None else self._clock_ms()
                 resolved_src = self._resolve_alias_unlocked(source_global_id)
@@ -1767,6 +2004,9 @@ class TrackStore:
                 )
                 self._push_recent_merge_unlocked(merge_event)
                 self._record_emitted_merge_key_unlocked(candidate_olds, resolved_dst)
+                cloud_merge_cb = self._on_cloud_track_merged
+                if cloud_merge_cb is not None:
+                    merge_meta = self._snapshot_global_merge_meta_unlocked(resolved_dst)
 
                 if self._db is not None:
                     dst_grec = self._global_tracks.get(resolved_dst)
@@ -1807,7 +2047,20 @@ class TrackStore:
                 for old_gid in ordered_olds:
                     self._db.merge_global_track(old_gid, global_row)
 
-            return merge_event
+            if cloud_merge_cb is not None:
+                merge_payload = {
+                    "schema_version": "1.0",
+                    "event_type": "global_id.merged",
+                    "source_global_id": merge_event.source_global_id,
+                    "target_global_id": merge_event.target_global_id,
+                    "confidence": merge_event.confidence,
+                    "ts_ms": merge_event.ts_ms,
+                    **merge_meta,
+                }
+
+        if cloud_merge_cb is not None and merge_payload is not None:
+            cloud_merge_cb(merge_payload)
+        return merge_event
 
     def apply_tier2_alert_verdict(
         self,
@@ -1828,7 +2081,10 @@ class TrackStore:
                 alert_id, suppressed, verdict_dict, ts_ms=ts_ms
             )
 
+        result_item: AlertItem | None = None
+        cloud_alert_cb: Callable[[AlertItem], None] | None = None
         with self._lock:
+            cloud_alert_cb = self._on_cloud_alert
             if db_item is not None:
                 resolved_gid = self._resolve_alias_unlocked(db_item.global_id)
                 updated_meta = dict(db_item.evidence_meta)
@@ -1844,25 +2100,29 @@ class TrackStore:
                         update={"global_id": resolved_gid, "evidence_meta": updated_meta}
                     )
                 self._push_recent_alert_unlocked(db_item.model_dump(mode="json"))
-                return db_item
+                result_item = db_item
+            else:
+                for _, payload in reversed(self._recent_alerts):
+                    if payload.get("alert_id") == alert_id:
+                        updated = dict(payload)
+                        raw_gid = updated.get("global_id")
+                        if isinstance(raw_gid, str) and raw_gid:
+                            updated["global_id"] = self._resolve_alias_unlocked(raw_gid)
+                        ev_meta = dict(updated.get("evidence_meta") or {})
+                        raw_owner = ev_meta.get("owner_global_id")
+                        if isinstance(raw_owner, str) and raw_owner:
+                            ev_meta["owner_global_id"] = self._resolve_alias_unlocked(raw_owner)
+                        ev_meta["tier2_verdict"] = verdict_dict
+                        updated["evidence_meta"] = ev_meta
+                        if suppressed and updated.get("state") == "CONFIRMED":
+                            updated["state"] = "FALSE_POSITIVE"
+                        self._push_recent_alert_unlocked(updated)
+                        result_item = AlertItem.model_validate(updated)
+                        break
 
-            for _, payload in reversed(self._recent_alerts):
-                if payload.get("alert_id") == alert_id:
-                    updated = dict(payload)
-                    raw_gid = updated.get("global_id")
-                    if isinstance(raw_gid, str) and raw_gid:
-                        updated["global_id"] = self._resolve_alias_unlocked(raw_gid)
-                    ev_meta = dict(updated.get("evidence_meta") or {})
-                    raw_owner = ev_meta.get("owner_global_id")
-                    if isinstance(raw_owner, str) and raw_owner:
-                        ev_meta["owner_global_id"] = self._resolve_alias_unlocked(raw_owner)
-                    ev_meta["tier2_verdict"] = verdict_dict
-                    updated["evidence_meta"] = ev_meta
-                    if suppressed and updated.get("state") == "CONFIRMED":
-                        updated["state"] = "FALSE_POSITIVE"
-                    self._push_recent_alert_unlocked(updated)
-                    return AlertItem.model_validate(updated)
-            return None
+        if result_item is not None and cloud_alert_cb is not None:
+            cloud_alert_cb(result_item)
+        return result_item
 
     def latest_alert_seq(self) -> int:
         """Return the latest monotonic WS sequence number (shared across alerts and merges)."""

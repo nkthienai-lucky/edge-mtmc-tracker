@@ -133,6 +133,21 @@ class OnlineAssociatorConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class ClosedTrackletSummary:
+    """Immutable snapshot returned when a tracklet is closed in ``OnlineMTMCAssociator``."""
+
+    tracklet_instance_uid: str
+    global_id: str | None
+    cam_id: str
+    local_id: int
+    cls_name: str
+    start_ts_ms: int
+    end_ts_ms: int
+    best_quality_score: float
+    pooled_embedding: list[float] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AmbiguousMTMCCandidate:
     """Deferred ambiguous MTMC match candidate queued off the hot path for Tier-2 verification."""
 
@@ -967,22 +982,48 @@ class OnlineMTMCAssociator:
         local_id: int,
         *,
         end_ts_ms: int | None = None,
-    ) -> None:
-        """Detach active ``(cam_id, local_id)`` so future reuse gets a fresh instance UID."""
+        expected_uid: str | None = None,
+    ) -> ClosedTrackletSummary | None:
+        """Detach active ``(cam_id, local_id)`` and return an immutable closed summary."""
         key = (cam_id, int(local_id))
         with self._lock:
-            uid = self._active_uid.pop(key, None)
+            uid = self._active_uid.get(key)
             if uid is None:
-                return
+                return None
+            if expected_uid is not None and uid != expected_uid:
+                return None
+            self._active_uid.pop(key, None)
             inst = self._instances.get(uid)
             if inst is None:
-                return
+                return None
             inst.is_closed = True
             if end_ts_ms is not None:
                 end_val = _validate_int(end_ts_ms, "end_ts_ms", min_value=0)
                 inst.end_ts_ms = max(inst.end_ts_ms, end_val)
+            if inst.global_id is not None:
+                inst.global_id = self._resolve_alias_unlocked(inst.global_id)
             if inst.pooled_embedding is not None and inst.global_id is not None:
                 self.gallery.upsert(inst.to_gallery_entry())
+
+            pooled_copy: list[float] | None = None
+            if inst.pooled_embedding is not None:
+                arr = np.asarray(inst.pooled_embedding, dtype=np.float64)
+                if arr.ndim == 1 and np.all(np.isfinite(arr)):
+                    norm = float(np.linalg.norm(arr))
+                    if math.isfinite(norm) and norm >= 1e-6:
+                        pooled_copy = (arr / norm).astype(np.float32).tolist()
+
+            return ClosedTrackletSummary(
+                tracklet_instance_uid=inst.tracklet_instance_uid,
+                global_id=inst.global_id,
+                cam_id=inst.cam_id,
+                local_id=inst.local_id,
+                cls_name=inst.cls_name,
+                start_ts_ms=int(inst.start_ts_ms),
+                end_ts_ms=int(inst.end_ts_ms),
+                best_quality_score=float(inst.best_quality),
+                pooled_embedding=pooled_copy,
+            )
 
     def _evict_uids_unlocked(
         self, expired_uids: list[str], *, now_ms: int | None = None
