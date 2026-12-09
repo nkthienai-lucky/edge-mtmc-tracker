@@ -963,3 +963,367 @@ def test_hungarian_contention_outside_margin_and_same_cam_tiebreak_and_transitiv
     assert assoc_tx.get_global_id("C02", 2) == g_a
     assert assoc_tx.get_global_id("C03", 3) == g_a
 
+
+def test_qdrant_reconcile_interleaved_with_rebind_upsert_delete_and_clear() -> None:
+    # 1. reconcile_from_shadow() interleaved with concurrent rebind_global_id & upsert -> never reverts
+    mock_client = MagicMock()
+    mock_client.collection_exists.return_value = True
+    upsert_entered = threading.Event()
+    release_first_upsert = threading.Event()
+    recorded_upserts: list[tuple[str, str]] = []
+    upsert_calls = 0
+
+    def _upsert_side_effect(**kwargs):
+        nonlocal upsert_calls
+        upsert_calls += 1
+        for pt in kwargs["points"]:
+            recorded_upserts.append((pt.payload["tracklet_instance_uid"], pt.payload["global_id"]))
+        if upsert_calls == 1:
+            upsert_entered.set()
+            assert release_first_upsert.wait(timeout=2.0)
+
+    mock_client.upsert.side_effect = _upsert_side_effect
+    gallery = QdrantVectorGallery(
+        collection_name="test_reconcile_toctou",
+        embedding_dim=512,
+        client=mock_client,
+    )
+    v1 = _unit_vec(80)
+    v2 = _unit_vec(81)
+    # Mark unhealthy so initial upsert only populates _shadow, then reconcile runs
+    gallery._is_healthy = False
+    gallery.upsert(
+        GalleryEntry(
+            tracklet_instance_uid="C01:1#1",
+            global_id="G_OLD",
+            cam_id="C01",
+            local_id=1,
+            cls_name="car",
+            start_ts_ms=1,
+            end_ts_ms=2,
+            embedding=v1,
+        )
+    )
+
+    rec_res: list[bool] = []
+    t = threading.Thread(target=lambda: rec_res.append(gallery.reconcile_from_shadow()))
+    t.start()
+    assert upsert_entered.wait(timeout=1.0)
+
+    # Concurrent mutations while reconcile_from_shadow is mid-upsert
+    assert gallery.rebind_global_id("G_OLD", "G_NEW", ["C01:1#1"]) == 1
+    gallery.upsert(
+        GalleryEntry(
+            tracklet_instance_uid="C02:2#1",
+            global_id="G_OTHER",
+            cam_id="C02",
+            local_id=2,
+            cls_name="car",
+            start_ts_ms=3,
+            end_ts_ms=4,
+            embedding=v2,
+        )
+    )
+    release_first_upsert.set()
+    t.join(timeout=2.0)
+
+    assert rec_res == [True]
+    assert gallery.is_healthy is True
+    # Final Qdrant state from last upserts must reflect G_NEW and C02:2#1, never stale G_OLD
+    latest_by_uid = dict(recorded_upserts)
+    assert latest_by_uid["C01:1#1"] == "G_NEW"
+    assert latest_by_uid["C02:2#1"] == "G_OTHER"
+
+    # 2. Concurrent clear() during failing search/upsert must NOT mark fresh cleared collection unhealthy
+    search_entered = threading.Event()
+    release_search = threading.Event()
+
+    def _failing_search(**_kwargs):
+        search_entered.set()
+        assert release_search.wait(timeout=2.0)
+        raise RuntimeError("transient search error")
+
+    mock_client.query_points.side_effect = _failing_search
+    mock_client.upsert.side_effect = None
+    search_hits: list = []
+    t_search = threading.Thread(target=lambda: search_hits.append(gallery.search(v1, top_k=5)))
+    t_search.start()
+    assert search_entered.wait(timeout=1.0)
+
+    gallery.clear()
+    release_search.set()
+    t_search.join(timeout=2.0)
+    assert gallery.is_healthy is True
+
+
+def test_qdrant_rebind_unknown_mismatched_and_concurrent_chained_rebind_compensation() -> None:
+    mock_client = MagicMock()
+    gallery = QdrantVectorGallery(
+        collection_name="test_rebind_guards",
+        embedding_dim=512,
+        client=mock_client,
+    )
+    v1 = _unit_vec(90)
+    gallery.upsert(
+        GalleryEntry(
+            tracklet_instance_uid="C01:1#1",
+            global_id="G000002",
+            cam_id="C01",
+            local_id=1,
+            cls_name="car",
+            start_ts_ms=1,
+            end_ts_ms=2,
+            embedding=v1,
+        )
+    )
+
+    # Unknown UID and mismatched source_gid must return 0 and NOT call set_payload
+    assert gallery.rebind_global_id("G000002", "G000001", ["C99:99#1"]) == 0
+    assert gallery.rebind_global_id("G_WRONG", "G000001", ["C01:1#1"]) == 0
+    assert gallery.rebind_global_id("G_WRONG", "G000001") == 0
+    mock_client.set_payload.assert_not_called()
+
+    # Concurrent chained rebind: thread 1 does G2->G1 (blocks on set_payload),
+    # thread 2 does G1->G0 while thread 1's set_payload is in flight.
+    # Compensating set_payload must ensure Qdrant ends up with G0, not G1!
+    payload_history: list[str] = []
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    call_idx = 0
+
+    def _set_payload_race(**kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        gid = kwargs["payload"]["global_id"]
+        payload_history.append(gid)
+        if call_idx == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=2.0)
+        return SimpleNamespace(status="completed")
+
+    mock_client.set_payload.side_effect = _set_payload_race
+    res1: list[int] = []
+    t1 = threading.Thread(target=lambda: res1.append(gallery.rebind_global_id("G000002", "G000001")))
+    t1.start()
+    assert first_entered.wait(timeout=1.0)
+
+    # Now shadow already has G000001; concurrent thread rebinds G000001 -> G000000
+    assert gallery.rebind_global_id("G000001", "G000000") == 1
+    release_first.set()
+    t1.join(timeout=2.0)
+
+    assert res1 == [1]
+    assert gallery._shadow.search(v1, top_k=1)[0].global_id == "G000000"
+    assert payload_history[-1] == "G000000"
+
+
+def test_associator_concurrent_chained_merges_serialize_cleanly() -> None:
+    topology = _make_topology()
+    mock_client = MagicMock()
+    payload_by_uid: dict[str, str] = {}
+
+    def _upsert(**kwargs):
+        for pt in kwargs["points"]:
+            payload_by_uid[pt.payload["tracklet_instance_uid"]] = pt.payload["global_id"]
+
+    def _set_payload(**kwargs):
+        gid = kwargs["payload"]["global_id"]
+        for pt_id in kwargs["points"]:
+            for uid in list(payload_by_uid):
+                if point_id_for_uid(uid) == pt_id:
+                    payload_by_uid[uid] = gid
+        return SimpleNamespace(status="completed")
+
+    mock_client.upsert.side_effect = _upsert
+    mock_client.set_payload.side_effect = _set_payload
+
+    gallery = QdrantVectorGallery(
+        collection_name="test_chained_merges",
+        embedding_dim=512,
+        client=mock_client,
+    )
+    assoc = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topology),
+        gallery=gallery,
+        config=OnlineAssociatorConfig(tau_online=0.45, alpha_st=0.0),
+    )
+    g0 = assoc.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=1000,
+        embedding=_unit_vec(95), quality_score=0.9, world_xy=(0.0, 0.0), frame_id=1,
+    )
+    g1 = assoc.process_keyframe(
+        cam_id="C02", local_id=2, cls_name="car", ts_ms=3000,
+        embedding=_unit_vec(96), quality_score=0.9, world_xy=(5.0, 0.0), frame_id=2,
+    )
+    g2 = assoc.process_keyframe(
+        cam_id="C03", local_id=3, cls_name="car", ts_ms=5000,
+        embedding=_unit_vec(97), quality_score=0.9, world_xy=(10.0, 0.0), frame_id=3,
+    )
+
+    t_a = threading.Thread(target=lambda: assoc.merge_global_ids_off_hot_path(g2, g1))
+    t_b = threading.Thread(target=lambda: assoc.merge_global_ids_off_hot_path(g1, g0))
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=2.0)
+    t_b.join(timeout=2.0)
+
+    assert assoc.get_global_id("C01", 1) == g0
+    assert assoc.get_global_id("C02", 2) == g0
+    assert assoc.get_global_id("C03", 3) == g0
+    assert payload_by_uid == {"C01:1#1": g0, "C02:2#1": g0, "C03:3#1": g0}
+
+
+def test_mod_numeric_string_blob_id_not_coerced_to_local_id() -> None:
+    zone_abandon = ZoneROI(
+        zone_id="z_ab_num",
+        zone_type="abandon_zone",
+        coord_space="world",
+        vertices=[(30.0, 30.0), (50.0, 30.0), (50.0, 50.0), (30.0, 50.0)],
+    )
+    cfg = RuleEngineConfig(
+        enter_hysteresis=1,
+        abandoned_confirm_sec=0.5,
+        abandoned_require_prior_owner=False,
+        cameras={"C01": [zone_abandon]},
+    )
+    store = TrackStore(rule_engine=RuleEngine(cfg))
+    cand = AbandonedCandidateItem(
+        blob_id="123",
+        bbox_xyxy=[39.0, 38.0, 41.0, 40.0],
+        centroid_xy=[40.0, 39.0],
+        foot_xy=[40.0, 40.0],
+        world_xy=[40.0, 40.0],
+        coord_space="world",
+        area_px=4.0,
+    )
+    assert store.evaluate_abandoned_candidates("C01", 1000, [cand]) == []
+    alerts = store.evaluate_abandoned_candidates("C01", 1700, [cand])
+    assert len(alerts) == 1
+    meta = alerts[0].evidence_meta
+    assert meta["blob_id"] == "123"
+    assert isinstance(meta["blob_id"], str)
+    assert "local_id" not in meta
+
+
+def test_mixed_camera_tiebreak_and_contention_when_cross_cam_disabled() -> None:
+    topology = CameraTopology.from_dict(
+        {
+            "cameras": {
+                "C01": {"homography_3x3": np.eye(3, dtype=float).tolist()},
+                "C02": {"homography_3x3": np.eye(3, dtype=float).tolist()},
+            },
+            "overlap_pairs": [["C01", "C02"]],
+            "transition_edges": [
+                {
+                    "from_cam": "C01",
+                    "to_cam": "C02",
+                    "t_min_ms": 0,
+                    "t_max_ms": 30_000,
+                    "mu_ms": 2000.0,
+                    "sigma_ms": 2000.0,
+                },
+                {
+                    "from_cam": "C02",
+                    "to_cam": "C01",
+                    "t_min_ms": 0,
+                    "t_max_ms": 30_000,
+                    "mu_ms": 2000.0,
+                    "sigma_ms": 2000.0,
+                },
+            ],
+        }
+    )
+    assoc = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topology, same_cam_max_gap_ms=10_000),
+        gallery=InMemoryVectorGallery(embedding_dim=512),
+        config=OnlineAssociatorConfig(
+            tau_online=0.45,
+            alpha_st=0.0,
+            ambiguous_cost_margin=0.10,
+            ambiguous_contention_margin=0.08,
+            allow_cross_cam_tiebreak=False,
+            allow_same_cam_relink=True,
+        ),
+    )
+    v_c1 = _unit_vec(101)
+    v_c2 = _blend_vec(v_c1, _unit_vec(102), cos_target=0.80)
+    gid1 = assoc.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=1000,
+        embedding=v_c1, quality_score=0.9, world_xy=(0.0, 0.0), frame_id=1,
+    )
+    gid1_c2 = assoc.process_keyframe(
+        cam_id="C02", local_id=2, cls_name="car", ts_ms=1500,
+        embedding=v_c2, quality_score=0.9, world_xy=(0.5, 0.0), frame_id=2,
+    )
+    assert gid1_c2 == gid1
+    assoc.mark_closed("C01", 1, end_ts_ms=2000)
+
+    # Query vector aligns well with C02 hit (cos~0.85 -> cost~0.15 <= 0.45),
+    # and falls in cost_margin for C01 hit (cos~0.50 -> cost~0.50 in (0.45, 0.55]).
+    # Winner on C02 takes gid1 cleanly; runner-up on C01 loses gid1 via Hungarian
+    # and must classify its same-cam C01 hit as cost_margin (not cross-cam contention).
+    v_query_c1 = _blend_vec(v_c2, _unit_vec(103), cos_target=0.85)
+    # Adjust v_query_c1's dot with v_c1 if needed by mocking search hits deterministically
+    v_winner = v_c2
+    assoc.gallery.search = lambda *_a, **_kw: [  # type: ignore[method-assign]
+        SimpleNamespace(
+            tracklet_instance_uid="C02:2#1",
+            tracklet_key="C02:2",
+            global_id=gid1,
+            cam_id="C02",
+            local_id=2,
+            cls_name="car",
+            start_ts_ms=1500,
+            end_ts_ms=1500,
+            received_ms=1,
+            best_quality=0.9,
+            is_occluded=False,
+            score=0.85,  # cross-cam cost=0.15 <= tau_online
+        ),
+        SimpleNamespace(
+            tracklet_instance_uid="C01:1#1",
+            tracklet_key="C01:1",
+            global_id=gid1,
+            cam_id="C01",
+            local_id=1,
+            cls_name="car",
+            start_ts_ms=1000,
+            end_ts_ms=2000,
+            received_ms=1,
+            best_quality=0.9,
+            is_occluded=False,
+            score=0.50,  # same-cam cost=0.50 in (0.45, 0.55]
+        ),
+    ]
+    gids = assoc.process_keyframes_batch(
+        [
+            {
+                "cam_id": "C02",
+                "local_id": 10,
+                "cls_name": "car",
+                "ts_ms": 3000,
+                "embedding": v_winner,
+                "quality_score": 0.9,
+                "world_xy": (1.0, 0.0),
+                "frame_id": 10,
+            },
+            {
+                "cam_id": "C01",
+                "local_id": 11,
+                "cls_name": "car",
+                "ts_ms": 3000,
+                "embedding": v_query_c1,
+                "quality_score": 0.9,
+                "world_xy": (0.2, 0.0),
+                "frame_id": 11,
+            },
+        ]
+    )
+    assert gids[0] == gid1
+    assert gids[1] != gid1
+    cands = assoc.consume_ambiguous_candidates()
+    assert len(cands) == 1
+    assert cands[0].reason == "cost_margin"
+    assert cands[0].target_cam_id == "C01"
+    assert cands[0].cost == pytest.approx(0.50)
+

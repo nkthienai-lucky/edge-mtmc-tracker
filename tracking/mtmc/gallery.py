@@ -19,6 +19,7 @@ from common.logging import StructuredLogger
 
 _MIN_VECTOR_NORM = 1e-6
 _QDRANT_BATCH_SIZE = 64
+_MAX_RECONCILE_ATTEMPTS = 16
 _DEFAULT_PAYLOAD_INDEXES: tuple[tuple[str, str], ...] = (
     ("cam_id", "keyword"),
     ("cls_name", "keyword"),
@@ -357,6 +358,7 @@ class QdrantVectorGallery(VectorGallery):
         self._pending_clear: bool = False
         self._conn_epoch: int = 0
         self._clear_epoch: int = 0
+        self._mutation_epoch: int = 0
         self._lock = threading.RLock()
         self._is_healthy = client is not None
 
@@ -498,15 +500,112 @@ class QdrantVectorGallery(VectorGallery):
         with self._lock:
             return self._shadow.size()
 
+    def _resync_if_mutated_off_lock(
+        self,
+        *,
+        uids: Sequence[str],
+        written_gid: str,
+        written_entry: GalleryEntry | None,
+        snap_mutation_epoch: int,
+        epoch: int,
+        clear_epoch: int,
+    ) -> None:
+        curr_mutation_epoch = snap_mutation_epoch
+        last_written_gid = {uid: written_gid for uid in uids}
+        check_entry_diff = written_entry
+        for _ in range(_MAX_RECONCILE_ATTEMPTS):
+            with self._lock:
+                if (
+                    self._conn_epoch != epoch
+                    or self._clear_epoch != clear_epoch
+                    or self._mutation_epoch == curr_mutation_epoch
+                ):
+                    return
+                curr_mutation_epoch = self._mutation_epoch
+                client = self._client
+                if not self._is_healthy or client is None:
+                    return
+                shadow_by_uid = {e.tracklet_instance_uid: e for e in self._shadow.entries()}
+                deleted_uids = [
+                    uid
+                    for uid in uids
+                    if uid in self._pending_deletes or uid not in shadow_by_uid
+                ]
+                reupserts: list[GalleryEntry] = []
+                rebind_groups: dict[str, list[str]] = {}
+                for uid in uids:
+                    if uid in self._pending_deletes:
+                        continue
+                    cur_entry = shadow_by_uid.get(uid)
+                    if cur_entry is None:
+                        continue
+                    expected_gid = last_written_gid.get(uid, written_gid)
+                    if check_entry_diff is not None and cur_entry is not check_entry_diff:
+                        if (
+                            cur_entry.global_id != expected_gid
+                            or cur_entry.end_ts_ms != check_entry_diff.end_ts_ms
+                            or not np.array_equal(cur_entry.embedding, check_entry_diff.embedding)
+                        ):
+                            reupserts.append(cur_entry)
+                            last_written_gid[uid] = cur_entry.global_id
+                    elif cur_entry.global_id != expected_gid:
+                        rebind_groups.setdefault(cur_entry.global_id, []).append(uid)
+                        last_written_gid[uid] = cur_entry.global_id
+
+            if not deleted_uids and not reupserts and not rebind_groups:
+                return
+
+            if deleted_uids:
+                from qdrant_client import models
+
+                point_ids = [point_id_for_uid(uid) for uid in deleted_uids]
+                for idx in range(0, len(point_ids), _QDRANT_BATCH_SIZE):
+                    client.delete(
+                        collection_name=self._collection_name,
+                        points_selector=models.PointIdsList(
+                            points=point_ids[idx : idx + _QDRANT_BATCH_SIZE]
+                        ),
+                        wait=True,
+                    )
+            if reupserts:
+                for idx in range(0, len(reupserts), _QDRANT_BATCH_SIZE):
+                    chunk_entries = reupserts[idx : idx + _QDRANT_BATCH_SIZE]
+                    client.upsert(
+                        collection_name=self._collection_name,
+                        points=[self._build_point(e) for e in chunk_entries],
+                        wait=True,
+                    )
+            for target_gid, group_uids in rebind_groups.items():
+                point_ids = [point_id_for_uid(uid) for uid in group_uids]
+                for idx in range(0, len(point_ids), _QDRANT_BATCH_SIZE):
+                    client.set_payload(
+                        collection_name=self._collection_name,
+                        payload={"global_id": target_gid},
+                        points=point_ids[idx : idx + _QDRANT_BATCH_SIZE],
+                        wait=True,
+                    )
+            check_entry_diff = None
+
+        with self._lock:
+            if (
+                self._conn_epoch == epoch
+                and self._clear_epoch == clear_epoch
+                and self._mutation_epoch != curr_mutation_epoch
+            ):
+                self._is_healthy = False
+
     def upsert(self, entry: GalleryEntry) -> None:
         """Upsert into shadow RAM first, then Qdrant (non-fatal CV_MTMC_002 fallback)."""
         norm_entry = _normalize_gallery_entry(entry, self.embedding_dim)
         with self._lock:
             self._shadow.upsert(norm_entry)
             self._pending_deletes.discard(norm_entry.tracklet_instance_uid)
+            self._mutation_epoch += 1
+            snap_mutation_epoch = self._mutation_epoch
             client = self._client
             healthy = self._is_healthy and client is not None
             epoch = self._conn_epoch
+            clear_epoch = self._clear_epoch
         if not healthy or client is None:
             return
         try:
@@ -516,9 +615,17 @@ class QdrantVectorGallery(VectorGallery):
                 points=[point],
                 wait=self._upsert_wait,
             )
+            self._resync_if_mutated_off_lock(
+                uids=[norm_entry.tracklet_instance_uid],
+                written_gid=norm_entry.global_id,
+                written_entry=norm_entry,
+                snap_mutation_epoch=snap_mutation_epoch,
+                epoch=epoch,
+                clear_epoch=clear_epoch,
+            )
         except Exception as exc:  # noqa: BLE001
             with self._lock:
-                if self._conn_epoch == epoch:
+                if self._conn_epoch == epoch and self._clear_epoch == clear_epoch:
                     self._is_healthy = False
             self._log_qdrant_error("upsert", exc)
 
@@ -545,6 +652,8 @@ class QdrantVectorGallery(VectorGallery):
         with self._lock:
             healthy = self._is_healthy and self._client is not None
             client = self._client
+            epoch = self._conn_epoch
+            clear_epoch = self._clear_epoch
 
         if not healthy or client is None:
             return self._shadow.search(
@@ -629,7 +738,8 @@ class QdrantVectorGallery(VectorGallery):
             return hits[:top_k]
         except Exception as exc:  # noqa: BLE001
             with self._lock:
-                self._is_healthy = False
+                if self._conn_epoch == epoch and self._clear_epoch == clear_epoch:
+                    self._is_healthy = False
             self._log_qdrant_error("search", exc)
             return self._shadow.search(
                 q_norm,
@@ -647,7 +757,9 @@ class QdrantVectorGallery(VectorGallery):
             return
         with self._lock:
             self._shadow.delete_by_instance_uids(uids)
+            self._mutation_epoch += 1
             client = self._client
+            clear_epoch = self._clear_epoch
             if not self._is_healthy or client is None:
                 self._pending_deletes.update(uids)
                 return
@@ -663,8 +775,9 @@ class QdrantVectorGallery(VectorGallery):
             )
         except Exception as exc:  # noqa: BLE001
             with self._lock:
-                self._pending_deletes.update(uids)
-                if self._conn_epoch == epoch:
+                if self._clear_epoch == clear_epoch:
+                    self._pending_deletes.update(uids)
+                if self._conn_epoch == epoch and self._clear_epoch == clear_epoch:
                     self._is_healthy = False
             self._log_qdrant_error("delete", exc)
 
@@ -681,24 +794,34 @@ class QdrantVectorGallery(VectorGallery):
             shadow_by_uid = {e.tracklet_instance_uid: e for e in self._shadow.entries()}
             if point_uids is None:
                 target_uids = [
-                    uid for uid, e in shadow_by_uid.items() if e.global_id == source_gid
+                    uid
+                    for uid, e in shadow_by_uid.items()
+                    if e.global_id == source_gid and uid not in self._pending_deletes
                 ]
             else:
                 target_uids = [
                     uid
                     for uid in dict.fromkeys(point_uids)
-                    if uid not in shadow_by_uid or shadow_by_uid[uid].global_id == source_gid
+                    if uid in shadow_by_uid
+                    and shadow_by_uid[uid].global_id == source_gid
+                    and uid not in self._pending_deletes
                 ]
+            if not target_uids:
+                return 0
             updated = self._shadow.rebind_global_id(
                 source_gid,
                 target_gid,
                 point_uids=target_uids,
             )
+            if updated > 0:
+                self._mutation_epoch += 1
+            snap_mutation_epoch = self._mutation_epoch
             client = self._client
             healthy = self._is_healthy and client is not None
             epoch = self._conn_epoch
+            clear_epoch = self._clear_epoch
 
-        if not target_uids or not healthy or client is None:
+        if not healthy or client is None:
             return updated
 
         try:
@@ -711,69 +834,90 @@ class QdrantVectorGallery(VectorGallery):
                     points=chunk,
                     wait=True,
                 )
+            self._resync_if_mutated_off_lock(
+                uids=target_uids,
+                written_gid=target_gid,
+                written_entry=None,
+                snap_mutation_epoch=snap_mutation_epoch,
+                epoch=epoch,
+                clear_epoch=clear_epoch,
+            )
         except Exception as exc:  # noqa: BLE001
             with self._lock:
-                if self._conn_epoch == epoch:
+                if self._conn_epoch == epoch and self._clear_epoch == clear_epoch:
                     self._is_healthy = False
             self._log_qdrant_error("rebind_global_id", exc)
         return updated
 
     def reconcile_from_shadow(self) -> bool:
         """Re-sync Qdrant with shadow RAM (prune stale UIDs + restore active points)."""
-        with self._lock:
-            client = self._get_or_create_client()
-            injected_client = client if self._injected_client else None
-            epoch = self._conn_epoch
-            clear_epoch = self._clear_epoch
-            pending_clear = self._pending_clear
-            stale_uids = sorted(self._pending_deletes)
-            active_entries = self._shadow.entries()
+        for _ in range(_MAX_RECONCILE_ATTEMPTS):
+            with self._lock:
+                client = self._get_or_create_client()
+                injected_client = client if self._injected_client else None
+                epoch = self._conn_epoch
+                clear_epoch = self._clear_epoch
+                snap_mutation_epoch = self._mutation_epoch
+                pending_clear = self._pending_clear
+                stale_uids = sorted(self._pending_deletes)
+                active_entries = self._shadow.entries()
 
-        try:
-            def _reconcile_ddl(ddl_client: Any) -> None:
-                if pending_clear and ddl_client.collection_exists(self._collection_name):
-                    ddl_client.delete_collection(collection_name=self._collection_name)
-                self._ensure_collection_unlocked(ddl_client)
+            try:
+                def _reconcile_ddl(
+                    ddl_client: Any, *, should_clear: bool = pending_clear
+                ) -> None:
+                    if should_clear and ddl_client.collection_exists(self._collection_name):
+                        ddl_client.delete_collection(collection_name=self._collection_name)
+                    self._ensure_collection_unlocked(ddl_client)
 
-            self._run_ddl(_reconcile_ddl, injected_client=injected_client)
+                self._run_ddl(_reconcile_ddl, injected_client=injected_client)
 
-            if stale_uids:
-                from qdrant_client import models
+                if stale_uids:
+                    from qdrant_client import models
 
-                for idx in range(0, len(stale_uids), _QDRANT_BATCH_SIZE):
-                    chunk = stale_uids[idx : idx + _QDRANT_BATCH_SIZE]
-                    client.delete(
+                    for idx in range(0, len(stale_uids), _QDRANT_BATCH_SIZE):
+                        chunk = stale_uids[idx : idx + _QDRANT_BATCH_SIZE]
+                        client.delete(
+                            collection_name=self._collection_name,
+                            points_selector=models.PointIdsList(
+                                points=[point_id_for_uid(uid) for uid in chunk]
+                            ),
+                            wait=True,
+                        )
+
+                for idx in range(0, len(active_entries), _QDRANT_BATCH_SIZE):
+                    chunk_entries = active_entries[idx : idx + _QDRANT_BATCH_SIZE]
+                    points = [self._build_point(entry) for entry in chunk_entries]
+                    client.upsert(
                         collection_name=self._collection_name,
-                        points_selector=models.PointIdsList(
-                            points=[point_id_for_uid(uid) for uid in chunk]
-                        ),
+                        points=points,
                         wait=True,
                     )
 
-            for idx in range(0, len(active_entries), _QDRANT_BATCH_SIZE):
-                chunk_entries = active_entries[idx : idx + _QDRANT_BATCH_SIZE]
-                points = [self._build_point(entry) for entry in chunk_entries]
-                client.upsert(
-                    collection_name=self._collection_name,
-                    points=points,
-                    wait=True,
-                )
-
-            with self._lock:
-                if pending_clear and self._clear_epoch == clear_epoch:
-                    self._pending_clear = False
-                if stale_uids:
-                    self._pending_deletes.difference_update(stale_uids)
-                if self._conn_epoch == epoch:
+                with self._lock:
+                    if self._conn_epoch != epoch:
+                        return False
+                    if (
+                        self._clear_epoch != clear_epoch
+                        or self._mutation_epoch != snap_mutation_epoch
+                    ):
+                        continue
+                    if pending_clear:
+                        self._pending_clear = False
+                    if stale_uids:
+                        self._pending_deletes.difference_update(stale_uids)
                     self._is_healthy = True
                     return True
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    if self._conn_epoch == epoch and self._clear_epoch == clear_epoch:
+                        self._is_healthy = False
+                self._log_qdrant_error("reconcile_from_shadow", exc)
                 return False
-        except Exception as exc:  # noqa: BLE001
-            with self._lock:
-                if self._conn_epoch == epoch:
-                    self._is_healthy = False
-            self._log_qdrant_error("reconcile_from_shadow", exc)
-            return False
+
+        with self._lock:
+            self._is_healthy = False
+        return False
 
     def clear(self) -> None:
         """Clear shadow RAM and reset the Qdrant collection if connected."""
@@ -781,6 +925,7 @@ class QdrantVectorGallery(VectorGallery):
             self._shadow.clear()
             self._pending_deletes.clear()
             self._clear_epoch += 1
+            self._mutation_epoch += 1
             clear_epoch = self._clear_epoch
             client = self._client
             if not self._is_healthy or client is None:
@@ -801,7 +946,8 @@ class QdrantVectorGallery(VectorGallery):
                     self._pending_clear = False
         except Exception as exc:  # noqa: BLE001
             with self._lock:
-                self._pending_clear = True
-                if self._conn_epoch == epoch:
+                if self._clear_epoch == clear_epoch:
+                    self._pending_clear = True
+                if self._conn_epoch == epoch and self._clear_epoch == clear_epoch:
                     self._is_healthy = False
             self._log_qdrant_error("clear", exc)
