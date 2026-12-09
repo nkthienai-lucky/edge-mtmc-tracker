@@ -374,4 +374,128 @@ describe("Worker unit modules (auth, vectorize fallback, scheduled prune order)"
     expect(qOpts.topK).toBe(50);
     expect(qOpts.returnMetadata).toBe("all");
   });
+
+  it("preserves D1 closed_tracklets on transient Vectorize delete errors and preserves active target aliases", async () => {
+    const nowMs = 1_700_000_000_000;
+    const oldTs = nowMs - 20 * 24 * 60 * 60 * 1000;
+
+    await db
+      .prepare(
+        `INSERT INTO global_tracks (global_id, cls_name, first_seen_ms, last_seen_ms, last_cam_id, cam_history_json, world_path_json, status, attributes_json, updated_ts_ms)
+         VALUES ('G_ACTIVE_TGT', 'car', ?, ?, 'C01', '["C01"]', '[]', 'active', '{}', ?)`
+      )
+      .bind(oldTs, nowMs, nowMs)
+      .run();
+
+    await db
+      .prepare(
+        `INSERT INTO global_id_aliases (source_global_id, target_global_id, confidence, updated_ts_ms)
+         VALUES ('G_OLD_SRC_KEEP', 'G_ACTIVE_TGT', 0.9, ?),
+                ('G_ORPHAN_SRC', 'G_GONE_TGT', 0.9, ?)`
+      )
+      .bind(oldTs, oldTs)
+      .run();
+
+    await db
+      .prepare(
+        `INSERT INTO global_tracks (global_id, cls_name, first_seen_ms, last_seen_ms, last_cam_id, cam_history_json, world_path_json, status, attributes_json, updated_ts_ms)
+         VALUES ('G_TRANSIENT', 'car', ?, ?, 'C01', '["C01"]', '[]', 'closed', '{}', ?)`
+      )
+      .bind(oldTs, oldTs, oldTs)
+      .run();
+
+    await db
+      .prepare(
+        `INSERT INTO closed_tracklets (tracklet_uid, vec_id, cam_id, local_id, global_id, cls_name, start_ts_ms, end_ts_ms, best_quality_score, emb_f16_b64, updated_ts_ms)
+         VALUES ('T_TRANSIENT', 'VEC_TRANS_1', 'C01', 1, 'G_TRANSIENT', 'car', ?, ?, 0.9, NULL, ?)`
+      )
+      .bind(oldTs, oldTs, oldTs)
+      .run();
+
+    const transientVectorize = {
+      async deleteByIds() {
+        throw new Error("Vectorize upstream timeout");
+      },
+    } as unknown as VectorizeIndex;
+
+    const env = {
+      DB: db,
+      VECTORIZE: transientVectorize,
+      ENABLE_VECTORIZE: "true",
+      RETENTION_DAYS: "14",
+    } as Env;
+
+    await pruneExpiredData(env, nowMs);
+
+    // Closed tracklet + parent track preserved because Vectorize delete failed transiently
+    expect(
+      await db.prepare("SELECT tracklet_uid FROM closed_tracklets WHERE tracklet_uid = 'T_TRANSIENT'").first()
+    ).not.toBeNull();
+    // Alias referencing existing global_track is kept; alias referencing missing track is pruned
+    expect(
+      await db.prepare("SELECT source_global_id FROM global_id_aliases WHERE source_global_id = 'G_OLD_SRC_KEEP'").first()
+    ).not.toBeNull();
+    expect(
+      await db.prepare("SELECT source_global_id FROM global_id_aliases WHERE source_global_id = 'G_ORPHAN_SRC'").first()
+    ).toBeNull();
+  });
+
+  it("returns 400 CV_API_001 on NaN numeric ingest fields and non-array cam_ids", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sign = (raw: Uint8Array) => {
+      const p = new TextEncoder().encode(`${nowSec}.`);
+      const full = new Uint8Array(p.length + raw.length);
+      full.set(p, 0);
+      full.set(raw, p.length);
+      return {
+        "X-Edge-Timestamp": String(nowSec),
+        "X-Edge-Signature": `sha256=${createHmac("sha256", "sec").update(full).digest("hex")}`,
+      };
+    };
+    const env = {
+      DB: db,
+      CLOUD_SYNC_SECRET: "sec",
+      OPERATOR_API_TOKEN: "tok",
+    } as Env;
+
+    const badAlertBody = new TextEncoder().encode(
+      JSON.stringify({
+        alert_id: "alt-nan",
+        rule_type: "ILLEGAL_PARKING",
+        severity: "high",
+        global_id: "G1",
+        cam_id: "C01",
+        zone_id: "z1",
+        state: "CONFIRMED",
+        dwell_sec: "not-a-number",
+      })
+    );
+    const badAlertRes = await worker.fetch(
+      new Request("https://w.test/api/v1/ingest/alert", {
+        method: "POST",
+        headers: sign(badAlertBody),
+        body: badAlertBody,
+      }),
+      env
+    );
+    expect(badAlertRes.status).toBe(400);
+    expect(((await badAlertRes.json()) as { error: { code: string } }).error.code).toBe("CV_API_001");
+
+    const badSearchRes = await worker.fetch(
+      new Request("https://w.test/api/v1/search/reid", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer tok",
+        },
+        body: JSON.stringify({
+          embedding: Array.from({ length: 512 }, (_, i) => (i === 0 ? 1.0 : 0.0)),
+          cam_ids: "C01",
+        }),
+      }),
+      env
+    );
+    expect(badSearchRes.status).toBe(400);
+    expect(((await badSearchRes.json()) as { error: { code: string } }).error.code).toBe("CV_API_001");
+  });
 });

@@ -99,6 +99,7 @@ cleanup() {
 
 parse_json_find_d1_uuid() {
   local target_name="$1"
+  rm -f "${DEPLOY_CONFIG}"
   node -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8").trim();
@@ -114,6 +115,7 @@ if (found && (found.uuid || found.database_id)) {
 
 parse_json_has_named_item() {
   local target_name="$1"
+  rm -f "${DEPLOY_CONFIG}"
   node -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8").trim();
@@ -129,6 +131,7 @@ render_deploy_config() {
   local d1_uuid="$1"
   local with_r2="$2"
   local bucket_name="$3"
+  rm -f "${DEPLOY_CONFIG}"
   node -e '
 const fs = require("fs");
 const [basePath, outPath, dbName, dbUuid, withR2, bucketName] = process.argv.slice(1);
@@ -213,7 +216,8 @@ create_metadata_index_idempotent() {
   out="$(npx wrangler vectorize create-metadata-index "${VECTORIZE_INDEX_NAME}" \
     "--propertyName=${prop_name}" "--type=${prop_type}" 2>&1)" || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
-    if [[ "${out}" == *"already exists"* || "${out}" == *"AlreadyExists"* || "${out}" == *"duplicate"* ]]; then
+    local out_lower="${out,,}"
+    if [[ "${out_lower}" == *"already exists"* || "${out_lower}" == *"alreadyexists"* || "${out_lower}" == *"duplicate"* ]]; then
       echo "Metadata index '${prop_name}' (${prop_type}) already exists on ${VECTORIZE_INDEX_NAME}."
     else
       echo "${out}" >&2
@@ -286,7 +290,8 @@ if [[ "${WITH_R2}" -eq 1 ]]; then
   R2_OUT=""
   R2_RC=0
   R2_OUT="$(npx wrangler r2 bucket create "${R2_BUCKET_NAME}" 2>&1)" || R2_RC=$?
-  if [[ "${R2_RC}" -ne 0 ]] && [[ "${R2_OUT}" != *"already exists"* && "${R2_OUT}" != *"AlreadyExists"* ]]; then
+  R2_OUT_LOWER="${R2_OUT,,}"
+  if [[ "${R2_RC}" -ne 0 ]] && [[ "${R2_OUT_LOWER}" != *"already exists"* && "${R2_OUT_LOWER}" != *"alreadyexists"* ]]; then
     echo "${R2_OUT}" >&2
     exit "${R2_RC}"
   fi

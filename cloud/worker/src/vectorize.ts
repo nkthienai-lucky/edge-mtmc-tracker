@@ -249,23 +249,25 @@ export async function safeVectorizeQuery(
   }
 }
 
+export type VectorizeDeleteStatus = "deleted" | "skipped_local" | "transient_error";
+
 export async function safeVectorizeDeleteByIds(
   env: Env,
   ids: string[]
-): Promise<boolean> {
+): Promise<VectorizeDeleteStatus> {
   const cleanIds = ids.filter((id) => typeof id === "string" && id.length > 0);
   if (cleanIds.length === 0 || !isVectorizeEnabled(env) || !env.VECTORIZE) {
-    return false;
+    return "skipped_local";
   }
   try {
     await env.VECTORIZE.deleteByIds(cleanIds);
-    return true;
+    return "deleted";
   } catch (err) {
     if (isVectorizeRemoteError(err)) {
-      return false;
+      return "skipped_local";
     }
-    console.warn("Vectorize deleteByIds degraded:", err);
-    return false;
+    console.warn("Vectorize deleteByIds transient failure:", err);
+    return "transient_error";
   }
 }
 

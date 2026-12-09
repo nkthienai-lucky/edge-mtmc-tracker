@@ -6,8 +6,8 @@ Tài liệu này **chốt dứt điểm ngăn xếp công nghệ (Tech Stack)** 
 
 > **Phân pha triển khai dứt khoát (`v1` vs `v2`):**
 > - **`v1 (M1–M5 — Đã hoàn tất)`:** `Python 3.12 (uv)` + `MediaMTX` + **1 Native WSL2 Batched Worker** (`FFmpeg NVDEC`/`PyNvVideoCodec`, `CV-CUDA`/`Kornia v0.9.x`, `ORT`/`TensorRT 10.8+ FP16`, `BaseDetector`) + **`NATS JetStream`** + **`Qdrant`** + `SQLite/DuckDB` + **`FastAPI`** + 2D Map / `Rerun.io` `.rrd`.
-> - **`v2 Phase A (M6 — Đã hoàn tất cục bộ)`:** Rust `PyO3 0.28` SCT Core (`crates/sct-rs`, `edge_mtmc_sct_rs`), `EdgeCropBuffer` + `EdgeCropServer` lazy JPEG, Tier-2 `DecisionVerifier` (`gemini-decision-1` + `openai_compat`, `PRIVACY_MODE=strict`) + `apply_retroactive_merge` + `global_id.merged`, same-origin `go2rtc` Live Cameras UI, và `ops/run_live_demo.sh`.
-> - **`v2 Phase B (M7 — Kế tiếp, Optional)`:** `$0/tháng` Cloudflare (`Workers/D1/R2/Vectorize/Tunnel/TURN`), `EMQX Serverless`, `Grafana Cloud`, `Modal`, `iceoryx2`/`Zenoh` `CUDA IPC`, và tùy chọn `Axum` API.
+> - **`v2 Phase A (M6 — Đã hoàn tất)`:** Rust `PyO3 0.28` SCT Core (`crates/sct-rs`, `edge_mtmc_sct_rs`), `EdgeCropBuffer` + `EdgeCropServer` lazy JPEG, Tier-2 `DecisionVerifier` (`gemini-decision-1` + `openai_compat`, `PRIVACY_MODE=strict`) + `apply_retroactive_merge` + `global_id.merged`, same-origin `go2rtc` Live Cameras UI, và `ops/run_live_demo.sh`.
+> - **`v2 Phase B (M7 — Đã hoàn tất & deploy live)`:** `$0/tháng` Cloudflare Control Plane (`cloud/worker/`: Workers Static Assets + D1 `edge-mtmc-db` + Vectorize `edge-mtmc-reid` + R2/D1 fallback, live tại `https://edge-mtmc-cloud.khackho01125.workers.dev`), `CloudSyncBridge` HMAC-SHA256 raw bytes, `GrafanaOtlpExporter` Protobuf-JSON `/v1/metrics`, và `cloudflared` Tunnel (`ops/{deploy_cloudflare,run_cloud_tunnel}.sh`, Compose `--profile cloud`). *(Các mở rộng bare-metal tùy chọn như `iceoryx2`/`Zenoh` `CUDA IPC`, `EMQX`, `Modal`, `Axum` giữ interface ngoài phạm vi WSL2.)*
 
 ---
 
@@ -131,7 +131,7 @@ flowchart LR
 | **Message Bus** | **`NATS` (JetStream + Leaf Nodes)** *(hoặc **`Valkey`** cục bộ; **`EMQX Cloud Serverless`** cho `$0` Cloud MQTT)* | `nats-io/nats-server` (~21.4k), `valkey-io/valkey` | Apache-2.0 / BSD-3 | Thay cho **`HiveMQ Cloud Free`** *(sắp ngừng 31/12/2026)* và **`Redis 8`** *(AGPLv3)* |
 | **Vector Gallery** | **`Qdrant`** *(Filter-aware HNSW cho Spatio-Temporal)* + **`USearch`** *(Embedded SIMD cho sliding window)* | `qdrant/qdrant` (~35.8k), `unum-cloud/usearch` (~4.4k) | Apache-2.0 | Tốt hơn **`FAISS`** (~42.1k) cho dữ liệu MTMC thêm/xóa liên tục + lọc theo `cam_id/timestamp`; giữ FAISS cho batch eval offline |
 | **Central API** | **`FastAPI`** (`M1–M4`) → **`Axum` (Rust)** hoặc **`Gin` (Go)** (`M5`) | `fastapi` (~105k), `axum` (~28.2k), `gin` (~89.7k) | MIT / Apache-2.0 | Tránh `Fiber` (Go) vì `fasthttp` kén middleware WebSocket/HTTP2 chuẩn |
-| **Live UI & Debug** | **React + MapLibre/Leaflet + Canvas** trên **CF Workers (Static Assets)** + **`Rerun.io`** (`.rrd` replay trên R2) | `rerun-io/rerun` (~11.9k) | MIT / Apache-2.0 | Nâng cấp từ CF Pages (maintenance mode) và giải quyết debug trực quan đa camera + bản đồ 3D/BEV |
+| **Live UI, Cloud & Debug (`M5 + M7 DONE`)** | Local 2D Map + `Rerun.io` `.rrd` (`M5`) + **CF Workers Static Assets / D1 / Vectorize / Tunnel (`M7 DONE`)** (`cloud/worker/`, `central/otlp_exporter.py` -> Grafana Cloud OTLP) | `rerun-io/rerun` (~11.9k) | MIT / Apache-2.0 | Triển khai live `$0/tháng` tại `https://edge-mtmc-cloud.khackho01125.workers.dev` |
 | **Tier-2 Decision Verifier (`M6 DONE`)** | **`gemini-decision-1`** (`POST /v1beta/decisions`, `.noul` calibrated probs) + **`openai_compat`** qua `central/verifier.py` & `EdgeCropServer` | `googleapis/python-genai` / pure `httpx` | Google Gemini API (Free `$0` / Paid `$0.10`/1M tok) | **ĐÃ TÍCH HỢP (`M6`):** Alert suppression + MTMC tie-break `apply_retroactive_merge`, kẹp `PRIVACY_MODE=strict` (`CV_CLOUD_001`) |
 
 ---

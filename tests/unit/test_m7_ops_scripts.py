@@ -269,8 +269,13 @@ elif args[:3] == ["wrangler", "vectorize", "create-metadata-index"]:
 elif args[:3] == ["wrangler", "r2", "bucket"]:
     print("ok")
 elif args[:2] == ["wrangler", "deploy"]:
+    import stat as _st
     cfg_idx = args.index("--config") + 1
     cfg_path = Path(args[cfg_idx])
+    mode = _st.S_IMODE(cfg_path.stat().st_mode)
+    if mode != 0o600:
+        print(f"expected mode 0o600 got {{oct(mode)}}", file=sys.stderr)
+        sys.exit(2)
     Path({str(captured_cfg)!r}).write_text(cfg_path.read_text(encoding="utf-8"), encoding="utf-8")
     print("Deployed edge-mtmc-cloud")
 elif args[:3] == ["wrangler", "d1", "migrations"] or args[:3] == ["wrangler", "secret", "put"]:

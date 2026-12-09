@@ -240,10 +240,19 @@ async function handleIngestAlert(
     body.acked_ts_ms !== undefined && body.acked_ts_ms !== null
       ? Number(body.acked_ts_ms)
       : null;
+  if (ackedTs !== null && !Number.isFinite(ackedTs)) {
+    return jsonError(400, "CV_API_001", "Invalid acked_ts_ms");
+  }
   const ackNote = typeof body.ack_note === "string" ? body.ack_note : null;
   const dwellSec =
     body.dwell_sec !== undefined && body.dwell_sec !== null ? Number(body.dwell_sec) : null;
+  if (dwellSec !== null && !Number.isFinite(dwellSec)) {
+    return jsonError(400, "CV_API_001", "Invalid dwell_sec");
+  }
   const updatedTs = Number(body.updated_ts_ms ?? ackedTs ?? confirmedTs ?? nowMs);
+  if (!Number.isFinite(updatedTs)) {
+    return jsonError(400, "CV_API_001", "Invalid updated_ts_ms");
+  }
 
   const resolvedGid = await resolveGlobalId(env.DB, rawGlobalId);
   const rawMeta =
@@ -366,6 +375,9 @@ async function handleIngestTrackClosed(
 
   const bestQuality = Number(body.best_quality_score ?? 0.0);
   const updatedTs = Number(body.updated_ts_ms ?? endTsMs ?? nowMs);
+  if (!Number.isFinite(bestQuality) || !Number.isFinite(updatedTs)) {
+    return jsonError(400, "CV_API_001", "Invalid closed tracklet numeric fields");
+  }
   const status = typeof body.status === "string" && body.status ? body.status : "closed";
   const camHistory = Array.isArray(body.cam_history)
     ? body.cam_history.map((c) => String(c))
@@ -544,7 +556,11 @@ async function handleIngestTrackMerged(
 
   const confidence =
     body.confidence !== undefined && body.confidence !== null ? Number(body.confidence) : 1.0;
-  const tsMs = Math.trunc(Number(body.ts_ms ?? body.updated_ts_ms ?? nowMs));
+  const tsMs = Number(body.ts_ms ?? body.updated_ts_ms ?? nowMs);
+  if (!Number.isFinite(confidence) || !Number.isFinite(tsMs)) {
+    return jsonError(400, "CV_API_001", "Invalid merge numeric fields");
+  }
+  const tsMsInt = Math.trunc(tsMs);
   const specificUids = Array.isArray(body.tracklet_uids)
     ? body.tracklet_uids.filter((u): u is string => typeof u === "string" && u.length > 0)
     : null;
@@ -577,8 +593,8 @@ async function handleIngestTrackMerged(
   let targetCls =
     typeof body.cls_name === "string" && body.cls_name ? body.cls_name : "unknown";
   let targetCam = typeof body.last_cam_id === "string" ? body.last_cam_id : "";
-  let targetFirstSeen = tsMs;
-  let targetLastSeen = tsMs;
+  let targetFirstSeen = tsMsInt;
+  let targetLastSeen = tsMsInt;
   let targetCamHistoryList: string[] = Array.isArray(body.cam_history)
     ? body.cam_history.map((c) => String(c))
     : [];
@@ -666,7 +682,7 @@ async function handleIngestTrackMerged(
       targetCam,
       targetCamHistory,
       targetWorldPath,
-      tsMs
+      tsMsInt
     )
     .run();
 
@@ -700,7 +716,7 @@ async function handleIngestTrackMerged(
              target_global_id = excluded.target_global_id,
              confidence = excluded.confidence,
              updated_ts_ms = MAX(global_id_aliases.updated_ts_ms, excluded.updated_ts_ms)`
-        ).bind(oldGid, resolvedTarget, Number.isFinite(confidence) ? confidence : 1.0, tsMs)
+        ).bind(oldGid, resolvedTarget, Number.isFinite(confidence) ? confidence : 1.0, tsMsInt)
       );
     }
 
@@ -709,7 +725,7 @@ async function handleIngestTrackMerged(
         `UPDATE global_tracks
          SET merged_into = ?, status = 'merged', updated_ts_ms = MAX(updated_ts_ms, ?)
          WHERE global_id IN (SELECT value FROM json_each(?))`
-      ).bind(resolvedTarget, tsMs, oldsJson)
+      ).bind(resolvedTarget, tsMsInt, oldsJson)
     );
 
     if (specificUids && specificUids.length > 0) {
@@ -718,7 +734,7 @@ async function handleIngestTrackMerged(
           `UPDATE closed_tracklets
            SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
            WHERE tracklet_uid IN (SELECT value FROM json_each(?))`
-        ).bind(resolvedTarget, tsMs, JSON.stringify(specificUids))
+        ).bind(resolvedTarget, tsMsInt, JSON.stringify(specificUids))
       );
     } else {
       stmts.push(
@@ -726,7 +742,7 @@ async function handleIngestTrackMerged(
           `UPDATE closed_tracklets
            SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
            WHERE global_id IN (SELECT value FROM json_each(?))`
-        ).bind(resolvedTarget, tsMs, oldsJson)
+        ).bind(resolvedTarget, tsMsInt, oldsJson)
       );
     }
 
@@ -735,14 +751,14 @@ async function handleIngestTrackMerged(
         `UPDATE alerts
          SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
          WHERE global_id IN (SELECT value FROM json_each(?))`
-      ).bind(resolvedTarget, tsMs, oldsJson),
+      ).bind(resolvedTarget, tsMsInt, oldsJson),
       env.DB.prepare(
         `UPDATE alerts
          SET evidence_meta_json = json_set(evidence_meta_json, '$.owner_global_id', ?),
              updated_ts_ms = MAX(updated_ts_ms, ?)
          WHERE json_valid(evidence_meta_json)
            AND json_extract(evidence_meta_json, '$.owner_global_id') IN (SELECT value FROM json_each(?))`
-      ).bind(resolvedTarget, tsMs, oldsJson)
+      ).bind(resolvedTarget, tsMsInt, oldsJson)
     );
 
     await env.DB.batch(stmts);
@@ -1208,6 +1224,9 @@ async function handleSearchReid(request: Request, env: Env): Promise<Response> {
     return jsonError(400, "CV_API_001", "until_ms must be >= since_ms");
   }
 
+  if (req.cam_ids !== undefined && req.cam_ids !== null && !Array.isArray(req.cam_ids)) {
+    return jsonError(400, "CV_API_001", "cam_ids must be an array of camera IDs");
+  }
   const camIds = Array.isArray(req.cam_ids)
     ? req.cam_ids.map((c) => String(c))
     : typeof req.cam_id === "string" && req.cam_id.length > 0

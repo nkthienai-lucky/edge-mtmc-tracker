@@ -18,7 +18,7 @@ _URI_CREDS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#\"']+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
 _BASIC_RE = re.compile(r"(?i)\b(Basic)\s+(\[REDACTED\]|[^\s\"',;)\]}]+)")
 _BASIC_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
-_BASIC_DIGIT_OR_SYM_RE = re.compile(r"[0-9+/=_-]")
+_BASIC_DIGIT_OR_SYM_RE = re.compile(r"[0-9+/=_]")
 _KV_SECRET_RE = re.compile(
     r"""(?i)\b([A-Za-z0-9_.-]*(?:api[-_]?key|authorization|token|password|passwd|secret(?:[-_]?key)?|dsn))(["']?\s*[:=]\s*)"""
     r"""(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+(?:\[REDACTED\]|[^\s"',;)\]}]+)|[^\s,;&"')\]}]+)"""

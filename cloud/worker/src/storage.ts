@@ -258,16 +258,22 @@ export async function pruneExpiredData(env: Env, nowMs: number = Date.now()): Pr
     const vecIds = rows
       .map((r) => r.vec_id)
       .filter((id): id is string => typeof id === "string" && id.length > 0);
+    let deleteD1Batch = true;
     if (vecIds.length > 0) {
-      await safeVectorizeDeleteByIds(env, vecIds);
+      const vecStatus = await safeVectorizeDeleteByIds(env, vecIds);
+      if (vecStatus === "transient_error") {
+        deleteD1Batch = false;
+      }
     }
-    const uids = rows.map((r) => r.tracklet_uid);
-    await env.DB.prepare(
-      `DELETE FROM closed_tracklets
-       WHERE tracklet_uid IN (SELECT value FROM json_each(?))`
-    )
-      .bind(JSON.stringify(uids))
-      .run();
+    if (deleteD1Batch) {
+      const uids = rows.map((r) => r.tracklet_uid);
+      await env.DB.prepare(
+        `DELETE FROM closed_tracklets
+         WHERE tracklet_uid IN (SELECT value FROM json_each(?))`
+      )
+        .bind(JSON.stringify(uids))
+        .run();
+    }
   }
 
   await env.DB.prepare(
@@ -293,6 +299,10 @@ export async function pruneExpiredData(env: Env, nowMs: number = Date.now()): Pr
      WHERE source_global_id IN (
        SELECT source_global_id FROM global_id_aliases
        WHERE updated_ts_ms < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM global_tracks
+           WHERE global_tracks.global_id = global_id_aliases.target_global_id
+         )
        ORDER BY updated_ts_ms ASC
        LIMIT 500
      )`

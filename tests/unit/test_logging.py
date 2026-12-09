@@ -261,6 +261,7 @@ def test_scrub_secrets_redacts_standalone_basic_auth_token() -> None:
     for prose in (
         "Basic summary",
         "basic auth",
+        "Basic non-HTTPS endpoint",
         "Basic info: ready",
         "Basic Authentication failed",
     ):

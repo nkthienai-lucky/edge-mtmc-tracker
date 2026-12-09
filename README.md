@@ -2,13 +2,13 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M6 (v2 Phase A) — Rust PyO3 SCT, Edge Lazy Crop, Tier-2 Verifier & go2rtc Live Stack Complete (All M0–M6 Complete; M7 $0 Cloud Next)` (đã hoàn tất môi trường `Python 3.12 (uv)` trên `RTX 5060 sm_120`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` trên `Synthehicle`, **M4 TensorRT `10.16.1.11` `FP16` + 4-Stream `FFmpeg NVDEC` Live Soak 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`): `29.50 FPS/stream`, Peak VRAM `1,481.56 MiB`, Wire `8.30 KB/s/cam`, Central Keyframe `P95 = 18.00 ms`**, **M5 Smart City Rules + `DualRateMOD` + `SQLite WAL` + `WebhookDispatcher` + 2D Tactical Map UI + `Rerun` `.rrd` (`M5_rules_eval.json`, code `git_sha="fe321cf"`): `100.0%` Controlled FA Reduction, `1.0` Recall / `1.0` Cross-Cam Dedup, `906` Dual-Rate MOD Frames, `RuleEngine P95 = 0.2267 ms`**, và **M6 (`M6_rust_sct_bench.json`, code `git_sha="0e7a063"`): Rust `PyO3 0.28` `edge_mtmc_sct_rs` đạt `exact_id_match_rate = 1.0`, `max_abs_bbox_diff = 9.09e-13`, `28.90x` SCT speedup (`537.92 → 15,548.03 FPS`), `B=4` pipeline `35.48 FPS/stream` (`141.93` total), `EdgeCropServer` lazy JPEG + `DecisionVerifier` (`gemini-decision-1`/`openai_compat`, `PRIVACY_MODE=strict`) + `global_id.merged` WS + same-origin `go2rtc` Live Cameras UI + `./ops/run_live_demo.sh`, `18` Rust + `383` Python unit + `6/6` live integration tests passed**; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
+> **Trạng thái:** `M7 (v2 Phase B — Full v1 + v2) Complete (All M0–M7 Complete · 18 Rust + 412 Python Unit + 16 Cloudflare Worker Tests + 7/7 Live Integration Tests PASSED)` — đã hoàn tất toàn bộ v1 (`M0–M5`) & v2 (`M6–M7`), bao gồm môi trường `Python 3.12 (uv)` trên `RTX 5060 sm_120`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` trên `Synthehicle`, **M4 TensorRT `10.16.1.11` `FP16` + 4-Stream `FFmpeg NVDEC` Live Soak 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`): `29.50 FPS/stream`, Peak VRAM `1,481.56 MiB`, Wire `8.30 KB/s/cam`, Central Keyframe `P95 = 18.00 ms`**, **M5 Smart City Rules + `DualRateMOD` + `SQLite WAL` + `WebhookDispatcher` + 2D Tactical Map UI + `Rerun` `.rrd` (`M5_rules_eval.json`, `git_sha="fe321cf"`): `100.0%` Controlled FA Reduction, `1.0` Recall / `1.0` Cross-Cam Dedup, `906` Dual-Rate MOD Frames, `RuleEngine P95 = 0.2267 ms`**, **M6 (`M6_rust_sct_bench.json`, `git_sha="0e7a063"`): Rust `PyO3 0.28` `edge_mtmc_sct_rs` đạt `exact_id_match_rate = 1.0`, `max_abs_bbox_diff = 9.09e-13`, `28.90x` SCT speedup (`537.92 → 15,548.03 FPS`), `B=4` pipeline `35.48 FPS/stream` (`141.93` total), `EdgeCropServer` + `DecisionVerifier` + `global_id.merged` WS + same-origin `go2rtc` UI + `./ops/run_live_demo.sh`**, và **M7 (`cloud/worker/`, `central/{crop_client,cloud_sync,otlp_exporter}.py`, `ops/{deploy_cloudflare,run_cloud_tunnel}.sh`, live `$0/tháng` Cloudflare Control Plane tại `https://edge-mtmc-cloud.khackho01125.workers.dev`)**; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
 
 ---
 
-## Quickstart (M1–M6)
+## Quickstart (M1–M7)
 
 ```bash
 # 1. Cài đặt môi trường Python 3.12 qua uv, build Rust PyO3 SCT (`edge_mtmc_sct_rs`) & chạy unit tests
@@ -42,6 +42,12 @@ docker compose -p ops -f ops/docker-compose.yml --profile central --profile live
 .venv/bin/python eval/bench_rust_sct.py --out-json eval/results/M6_rust_sct_bench.json --strict-gate
 .venv/bin/python eval/export_rerun.py --seq-dir data/prepared/synthehicle/Town01-O-day --rules-config configs/rules/synthehicle_town01_rules.yaml --out-rrd eval/results/M5_town01_demo.rrd --max-frames 400
 .venv/bin/pytest tests/integration -v
+
+# 6. M7 Cloud Stack: kiểm tra Worker, deploy $0 Cloudflare & chạy cloudflared Tunnel
+./ops/deploy_cloudflare.sh --check
+# CLOUD_SYNC_SECRET=... OPERATOR_API_TOKEN=... ./ops/deploy_cloudflare.sh --deploy
+# CLOUDFLARE_TUNNEL_TOKEN=... docker compose -p ops -f ops/docker-compose.yml --profile central --profile live --profile cloud up -d
+# Hoặc Quick Tunnel cục bộ: ./ops/run_cloud_tunnel.sh --quick --local-url http://127.0.0.1:8000
 ```
 
 ### Tóm tắt kết quả M4 (`aeb9382`), M5 (`fe321cf`) & M6 (`0e7a063`) (`RTX 5060 sm_120`)
@@ -55,6 +61,7 @@ docker compose -p ops -f ops/docker-compose.yml --profile central --profile live
 | **M5 `DualRateMOD` & `Town01-O-day` Replay / `.rrd`** | `DualRateMOD`: **`906`** frames vs single-rate **`5`** (`ghost FA = 0` vs `90`); `Town01-O-day` cached `YOLO11s`+SCT: **`95.73%` ep / `99.93%` fr** (`164 -> 7` alerts); `M5_town01_demo.rrd` (`RRF2`, `532,344` bytes, `400` frames @ `10.0 FPS`) | `>=750` frames, `RRF2` valid |
 | **M6 Rust `PyO3` SCT Parity (`M6_rust_sct_bench.json`)** | `VisDrone2019-MOT-val` (`2,846` frames `E2+CMC`): **`exact_id_match_rate = 1.0`**, **`max_abs_bbox_diff = 9.09e-13`**, `HOTA/IDF1/IDSW` diff `0` (`29.58%`/`29.18%`/`60`), pure SCT **`28.90x`** (`537.92 → 15,548.03 FPS`) | `=1.0`, `<=1e-6`, `0` TrackEval diff |
 | **M6 Pipeline `NVDEC+TRT+Rust SCT` & E2E (`M6_rust_sct_bench.json`)** | `Town01-O-day` `B=1` `83.69 FPS` (`11.90 ms`, `1,775.63 MiB` RAM) / `B=4` `35.48 FPS/stream` (`141.93` total, `28.09 ms/batch`, `1,948.91 MiB` RAM, **`219`** max streams, `nvdec_fallback_cams=[]`); **`6/6` Live Integration E2E PASSED** | `nvdec_fallback_cams == []`, `6/6` E2E |
+| **M7 `$0/month` Cloud Control Plane & OTLP** | `cloud/worker`: **16/16** (`tsc` 0 err), UI XSS/air-gap **5/5**, Python unit **412**, Live Integration **7/7 PASSED** (`wrangler dev --local` + NATS + Qdrant `[]` + OTLP); Live deploy **`https://edge-mtmc-cloud.khackho01125.workers.dev`** (`edge-mtmc-db` + `edge-mtmc-reid`) | `7/7` E2E, `412` unit, live HTTPS smoke |
 
 ---
 
@@ -67,15 +74,16 @@ docker compose -p ops -f ops/docker-compose.yml --profile central --profile live
 4. **Cross-Camera Spatio-Temporal Association:** Kết hợp **Quality-Weighted Tracklet Pooling**, **Camera Topology Transition Window** ($[t_{\min}, t_{\max}]$), **`Qdrant`** (Filter-aware HNSW trên Docker CPU; `USearch` embedded làm phương án nhẹ; `FAISS` chỉ dùng offline eval) và **$k$-Reciprocal Re-ranking / Constrained HAC** để gán **Global ID** xuyên camera.
 5. **Track-based Anti-False-Alarm & Replay:** Lớp nghiệp vụ phía sau Global ID (`SQLite`/`DuckDB` + `FastAPI` REST/WS) lọc báo động giả cho đỗ xe sai quy định, xâm nhập/lảng vảng, vật thể bỏ quên (MOD) và hiển thị trên **2D Map / `Rerun.io` `.rrd` Replay**.
 
-### Mở rộng v2 (`M6` Phase A Complete · `M7` Phase B Next)
+### Mở rộng v2 (`M6` Phase A + `M7` Phase B — Complete)
 - **Đã hoàn tất ở `M6` (`v2` Phase A):**
-  - **Rust `PyO3 0.28` SCT Core (`crates/sct-rs/`, `edge_mtmc_sct_rs`):** Port chuẩn Crouse (2016) LSAP + `4x4` LU/SVD NSA Kalman + `PyRustSCTCore` (`27.34x` SCT speedup trên `VisDrone`, `max_abs_bbox_diff = 9.09e-13`).
+  - **Rust `PyO3 0.28` SCT Core (`crates/sct-rs/`, `edge_mtmc_sct_rs`):** Port chuẩn Crouse (2016) LSAP + `4x4` LU/SVD NSA Kalman + `PyRustSCTCore` (`28.90x` SCT speedup trên `VisDrone`, `max_abs_bbox_diff = 9.09e-13`).
   - **Edge On-Demand Lazy JPEG Crop Server (`edge/crop_buffer.py`):** Ring buffer RAM `TTL=30s` chỉ nén JPEG theo yêu cầu HTTP (`GET /edge/crops/...`), giữ zero raw video trên NATS.
   - **Central Tier-2 Semantic Verifier (`central/verifier.py`) & `global_id.merged`:** Xác minh cảnh báo và giải ca MTMC vùng chi phí mấp mé bằng `gemini-decision-1` (`.noul` calibrated probability) / `openai_compat` dưới `PRIVACY_MODE=strict`, hợp nhất nguyên tử `apply_retroactive_merge` đồng bộ Qdrant/SQLite/RuleEngine/WS.
   - **`go2rtc` Same-Origin Live Cameras UI & `./ops/run_live_demo.sh`:** Xem 4 luồng camera trực tiếp (MSE/WS + JPEG fallback) ngay trên 2D Tactical Map UI.
-- **Tiếp theo ở `M7` (`v2` Phase B — Optional `$0/tháng` Cloud & Bare-Metal IPC):**
-  - **`$0/tháng` Cloud Control Plane:** `Cloudflare Workers (Static Assets)/D1/R2/Vectorize/Tunnel/Realtime TURN` + `EMQX Serverless` + `Grafana Cloud OTLP` + `Modal`.
-  - **`iceoryx2`/`Zenoh` Tier-2 `CUDA IPC`** (Linux bare-metal/Jetson) + tùy chọn **`Axum`** Rust API.
+- **Đã hoàn tất ở `M7` (`v2` Phase B — `$0/tháng` Cloud Control Plane & Observability):**
+  - **Cloudflare Worker (`cloud/worker/`):** `Workers + Static Assets + D1 (edge-mtmc-db) + Vectorize (edge-mtmc-reid, 512-dim cosine) + tùy chọn R2` với fallback D1 `evidence_blobs` (`<= 64 KB`) & D1 cosine fallback khi chạy local (`https://edge-mtmc-cloud.khackho01125.workers.dev`).
+  - **Cloud Tactical Dashboard (`cloud/worker/public/index.html`):** XSS/air-gap safe (`Blob` ObjectURL crops, ACK/FP Bearer auth, `{tracklet_uid}` Re-ID search, optional `go2rtc` Tunnel live streams).
+  - **Central Cloud Sync & Telemetry (`central/{crop_client,cloud_sync,otlp_exporter}.py`):** `CloudSyncBridge` ký HMAC-SHA256 raw bytes (đẩy cảnh báo, crop redacted `?redact=1`, closed tracklet `emb_f16_b64`, merge alias & topology) + `GrafanaOtlpExporter` chuẩn Protobuf-JSON `/v1/metrics` + `ops/{deploy_cloudflare,run_cloud_tunnel}.sh` & Compose `cloudflared` profile `cloud`.
 
 ---
 
@@ -126,7 +134,7 @@ flowchart LR
 
 | Tài liệu | Nội dung chính |
 |---|---|
-| **[STATUS.md](./STATUS.md)** | Trạng thái từng milestone `M0–M6` & `v2`, bảng ghi nhận kết quả thực nghiệm (chỉ điền số đo thật sau khi chạy) |
+| **[STATUS.md](./STATUS.md)** | Trạng thái từng milestone `M0–M7` (`v1 + v2`), bảng ghi nhận kết quả thực nghiệm (chỉ điền số đo thật sau khi chạy) |
 | **[LESSONS.md](./LESSONS.md)** | Nhật ký bài học kỹ thuật append-only (`Pre-Code Research` tách riêng khỏi `Post-Execution Incidents`) |
 | **[01 — PRD & Scope](./docs/01-PRD-AND-SCOPE.md)** | Tầm nhìn sản phẩm, 4 nút thắt Smart City, Persona, Goals/Non-Goals, KPI định lượng |
 | **[02 — System Architecture](./docs/02-ARCHITECTURE.md)** | Kiến trúc Edge-Cloud 4 tầng (v1 `NATS` + `Qdrant` + `Native WSL2 Batched Worker`), luồng dữ liệu, bố cục thư mục |
