@@ -19,8 +19,8 @@ uv sync
 docker compose -p ops -f ops/docker-compose.yml --profile central up -d
 
 # 3. Export TensorRT 10.16 engines trên máy đích (RTX 5060 sm_120)
-.venv/bin/python -m ops.export_trt --task detect --weights models/yolo11s.pt --precision fp16 --imgsz 640 --max-batch 4 --out models/yolo11s_fp16_b4.engine
-.venv/bin/python -m ops.export_trt --task reid --onnx models/resnet34_veri776.onnx --precision fp16 --min-batch 1 --opt-batch 8 --max-batch 32 --out models/resnet34_veri776_fp16.engine
+.venv/bin/python -m ops.export_trt --task detect --weights models/yolo11s.pt --onnx-out models/yolo11s_b4.onnx --engine-out models/yolo11s_fp16_b4.engine --precision fp16 --imgsz 640 --max-batch 4
+.venv/bin/python -m ops.export_trt --task reid --onnx models/resnet34_veri776.onnx --engine-out models/resnet34_veri776_fp16.engine --precision fp16 --min-batch 1 --opt-batch 8 --max-batch 32
 
 # 4. Chạy 4 luồng RTSP demo (cần 4 input video/dir, mặc định dùng Synthehicle Town01-O-day) -> EdgeWorker TRT FP16
 ./ops/stream_demo.sh --cams 4

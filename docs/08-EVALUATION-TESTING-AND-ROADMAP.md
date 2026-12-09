@@ -8,7 +8,7 @@
 
 Để đảm bảo lõi thuật toán Tracking không sai lệch toán học âm thầm và hệ thống Edge-Cloud chạy ổn định khi mở rộng đa luồng, bộ test được chia thành **4 tầng bắt buộc**:
 
-### Tầng 1 — Unit Tests (`tests/unit/`, chạy offline không cần GPU/Docker, ~15–25s cho 222 tests)
+### Tầng 1 — Unit Tests (`tests/unit/`, chạy offline không cần GPU/Docker, ~15–55s cho 222 tests)
 - **SCT & Edge Ingest/Pipeline:** `test_cbiou.py`, `test_nsa_kalman.py`, `test_cmc_and_mod_gate.py`, `test_improved_tracker.py`, `test_bytetrack_adapter.py`, `test_cached_detector.py`, `test_ingest.py`, `test_edge_publisher.py`, `test_logging.py`, `test_schemas.py`.
 - **TensorRT, NVDEC & 4-Stream Edge Worker (`M4`):** `test_trt_runtime_and_export.py`, `test_trt_detector_and_reid.py`, `test_ffmpeg_nvdec_and_bench.py`, `test_edge_worker.py`.
 - **Eval & Datasets (`VisDrone` / `Synthehicle`):** `test_class_mapping.py`, `test_visdrone_eval_ignore.py`, `test_prepare_and_eval_runner.py`, `test_mtmc_metrics.py`, `test_synthehicle_prepare_and_ingest.py`, `test_mtmc_eval_runner.py`.
@@ -18,7 +18,7 @@
 ### Tầng 2 — Integration Tests (`tests/integration/`, 4 tests chạy end-to-end)
 - **2-Cam Walking Skeleton & GPU Smoke (`test_walking_skeleton.py`, M1):** Chạy 2 luồng RTSP `MediaMTX` + `EdgeWorker` GPU + `NATS JetStream` + `FastAPI` + TTL eviction.
 - **Multi-Cam MTMC + `Qdrant` E2E (`test_mtmc_qdrant_e2e.py`, M3):** Chạy dữ liệu đa camera có vector `512-dim float16` Base64 xuyên qua **`NATS JetStream` thật + `Qdrant` thật** → kiểm tra `OnlineMTMCAssociator` hợp nhất `global_id`, `/api/v1/search/reid`, `/api/v1/tracks/global/{id}`, và `P95 <= 50 ms`.
-- **Live 4-Stream TRT `FP16` + `NVDEC` + `NATS` + `Qdrant` E2E (`test_m4_trt_4stream_e2e.py`, M4):** Chạy 4 luồng RTSP `MediaMTX` (`1080p`, `NVDEC` không fallback) qua `TrtDetector` + `TrtReIDEmbedder` (`FP16`) → `NATS JetStream` → `ops-central-mtmc` (`Qdrant`), xác minh `nvdec_fallback_cams == []`, cross-camera association, và wire rate / latency.
+- **Live 4-Stream TRT `FP16` + `NVDEC` + `NATS` + `Qdrant` E2E (`test_m4_trt_4stream_e2e.py`, M4):** Chạy 4 luồng RTSP Docker `MediaMTX` (`C01..C04`, `FFmpegNVDECRTSPSource`) qua `TrtDetector` + `TrtReIDEmbedder` (`FP16`) → Docker `NATS JetStream` → Central server `FastAPI`/`uvicorn` in-process ephemeral (`create_app`) nối Docker `Qdrant`; xác minh `using_opencv_fallback == False`, đủ `C01..C04` trong `TrackletUpdateEvent` (`coord_space == "world"`) và `TrackletKeyframeEvent` (`keyframe_count > 0`), Central `mtmc_keyframe_process_duration_seconds_count > 0` & `nats_messages_consumed_total > 0`, Edge export `edge_fps{cam_id=...}`, và `0 < peak_vram_mb < 6656.0` MiB *(wire bandwidth & Central `P95` latency được kiểm chứng ở Tầng 4 qua `eval/bench_edge.py --mode soak`)*.
 
 ### Tầng 3 — Algorithmic Regression (`eval/run_sct_eval.py` & `eval/run_mtmc_eval.py`)
 - Mọi thay đổi trong `tracking/` phải chạy lại tập validation chuẩn trên `VisDrone-MOT` qua **`TrackEval`** (có NumPy 2.x shim) và `Synthehicle`/`CityFlow`/`Wildtrack` qua **MTMC Evaluator (`eval/mtmc_metrics.py` thuần NumPy/SciPy + `TrackEval` shim)** để đảm bảo không làm tụt `HOTA` hoặc `IDF1` so với mốc đã ghi trong `STATUS.md`.
