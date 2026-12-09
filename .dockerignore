@@ -10,3 +10,9 @@ eval
 tests
 docs
 ops/data
+crates/
+target/
+**/target/
+.cargo/
+*.whl
+*.so
