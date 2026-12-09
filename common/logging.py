@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sys
@@ -15,7 +16,9 @@ from common.errors import ErrorCode
 
 _URI_CREDS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)([^\s/?#\"']+)@")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
-_BASIC_RE = re.compile(r"(?i)\bBasic\s+(?:\[REDACTED\]|[^\s\"',;)\]}]+)")
+_BASIC_RE = re.compile(r"(?i)\b(Basic)\s+(\[REDACTED\]|[^\s\"',;)\]}]+)")
+_BASIC_TOKEN_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_BASIC_DIGIT_OR_SYM_RE = re.compile(r"[0-9+/=_-]")
 _KV_SECRET_RE = re.compile(
     r"""(?i)\b([A-Za-z0-9_.-]*(?:api[-_]?key|authorization|token|password|passwd|secret(?:[-_]?key)?|dsn))(["']?\s*[:=]\s*)"""
     r"""(?:\[REDACTED\]|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:Bearer|Basic)\s+(?:\[REDACTED\]|[^\s"',;)\]}]+)|[^\s,;&"')\]}]+)"""
@@ -27,10 +30,34 @@ _SENSITIVE_KEY_RE = re.compile(
 _RATE_LIMIT_WINDOW_SEC = 10.0
 
 
+def _is_plausible_basic_token(token: str) -> bool:
+    if not _BASIC_TOKEN_CHARS_RE.fullmatch(token):
+        return False
+    if len(token) >= 4 and token.endswith("="):
+        return True
+    if len(token) >= 8:
+        if _BASIC_DIGIT_OR_SYM_RE.search(token):
+            return True
+        padded = token + ("=" * ((-len(token)) % 4))
+        try:
+            decoded = base64.b64decode(padded, validate=True).decode("utf-8")
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return ":" in decoded
+    return False
+
+
+def _scrub_basic_match(match: re.Match[str]) -> str:
+    prefix, token = match.group(1), match.group(2)
+    if token == "[REDACTED]" or _is_plausible_basic_token(token):
+        return f"{prefix} [REDACTED]"
+    return match.group(0)
+
+
 def _scrub_string(text: str) -> str:
     text = _URI_CREDS_RE.sub(r"\1***:***@", text)
     text = _BEARER_RE.sub("Bearer [REDACTED]", text)
-    text = _BASIC_RE.sub("Basic [REDACTED]", text)
+    text = _BASIC_RE.sub(_scrub_basic_match, text)
     text = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", text)
     return text
 

@@ -136,6 +136,15 @@ class GrafanaOtlpConfig:
     service_name: str = "edge-mtmc-central"
 
 
+def _validate_positive_float(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite number > 0, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+    return val
+
+
 class GrafanaOtlpExporter:
     """Periodic async OTLP/HTTP Protobuf-JSON exporter with Privacy Gate and thread offload."""
 
@@ -149,11 +158,8 @@ class GrafanaOtlpExporter:
         clock_ns: Callable[[], int] | None = None,
     ) -> None:
         self._config = config if config is not None else GrafanaOtlpConfig()
-        interval = float(self._config.interval_sec)
-        if not math.isfinite(interval) or interval <= 0.0:
-            raise ValueError(f"interval_sec must be finite and > 0, got {interval!r}")
-        self._interval_sec = interval
-        self._timeout_sec = max(0.1, float(self._config.timeout_sec))
+        self._interval_sec = _validate_positive_float(self._config.interval_sec, "interval_sec")
+        self._timeout_sec = _validate_positive_float(self._config.timeout_sec, "timeout_sec")
         self._snapshot_fn = snapshot_fn
         self._transport = transport
         self._logger = logger if logger is not None else get_logger("central.otlp_exporter")
@@ -161,24 +167,24 @@ class GrafanaOtlpExporter:
 
         raw_endpoint = (self._config.endpoint or "").strip()
         self._raw_endpoint: str | None = raw_endpoint if raw_endpoint else None
-        self._metrics_url: str | None = (
-            normalize_otlp_metrics_url(raw_endpoint) if raw_endpoint else None
-        )
+        self._metrics_url: str | None = None
         self._instance_id = (self._config.instance_id or "").strip() or None
         self._api_token = (self._config.api_token or "").strip() or None
         self._service_name = (self._config.service_name or "").strip() or "edge-mtmc-central"
         self._start_time_unix_nano = str(int(self._clock_ns()))
 
         self._enabled = False
-        if self._metrics_url is not None:
+        if raw_endpoint:
             try:
+                self._metrics_url = normalize_otlp_metrics_url(raw_endpoint)
                 self.validate_privacy()
                 self._enabled = True
-            except AppError as exc:
+            except (AppError, ValueError) as exc:
+                self._metrics_url = None
                 self._logger.warning(
-                    exc.message,
+                    str(exc),
                     error_code=ErrorCode.CV_CLOUD_001,
-                    context={"url": sanitize_url(self._metrics_url)},
+                    context={"url": sanitize_url(raw_endpoint)},
                 )
 
         self._lock = threading.Lock()
@@ -208,12 +214,23 @@ class GrafanaOtlpExporter:
 
     def validate_privacy(self) -> None:
         """Enforce CV_CLOUD_001 privacy rules before any outbound OTLP export."""
-        if self._metrics_url is None:
+        if self._raw_endpoint is None:
             return
-        parsed = urlsplit(self._metrics_url)
+        target_url = self._metrics_url
+        if target_url is None:
+            try:
+                target_url = normalize_otlp_metrics_url(self._raw_endpoint)
+            except ValueError as exc:
+                safe_url = sanitize_url(self._raw_endpoint)
+                raise AppError(
+                    ErrorCode.CV_CLOUD_001,
+                    f"Malformed GRAFANA_OTLP_ENDPOINT {safe_url!r}: {exc}",
+                    details={"url": safe_url},
+                ) from exc
+        parsed = urlsplit(target_url)
         scheme = parsed.scheme.lower()
         if scheme not in {"http", "https"} or not parsed.netloc:
-            safe_url = sanitize_url(self._metrics_url)
+            safe_url = sanitize_url(target_url)
             raise AppError(
                 ErrorCode.CV_CLOUD_001,
                 f"Invalid GRAFANA_OTLP_ENDPOINT {safe_url!r}: must use http/https with host",
@@ -221,8 +238,8 @@ class GrafanaOtlpExporter:
             )
         if self._config.privacy_mode != "strict":
             return
-        if scheme != "https" and not is_private_or_local_host(self._metrics_url):
-            safe_url = sanitize_url(self._metrics_url)
+        if scheme != "https" and not is_private_or_local_host(target_url):
+            safe_url = sanitize_url(target_url)
             raise AppError(
                 ErrorCode.CV_CLOUD_001,
                 f"Non-HTTPS external GRAFANA_OTLP_ENDPOINT {safe_url!r} blocked under PRIVACY_MODE=strict",
@@ -261,19 +278,22 @@ class GrafanaOtlpExporter:
         """Stop background OTLP exporter and close its HTTP client cleanly."""
         if self._stop_event is not None:
             self._stop_event.set()
-        if self._task is not None:
-            try:
-                await asyncio.wait_for(self._task, timeout=timeout_sec)
-            except TimeoutError:
-                self._task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await self._task
+        try:
+            if self._task is not None:
+                try:
+                    await asyncio.wait_for(self._task, timeout=timeout_sec)
+                except TimeoutError:
+                    self._task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await self._task
+        finally:
             self._task = None
-        if self._client is not None:
-            with suppress(Exception):
-                await self._client.aclose()
-            self._client = None
-        self._stop_event = None
+            self._stop_event = None
+            if self._client is not None:
+                client = self._client
+                self._client = None
+                with suppress(Exception):
+                    await client.aclose()
 
     async def _export_loop(self) -> None:
         stop_event = self._stop_event
@@ -285,32 +305,43 @@ class GrafanaOtlpExporter:
                 return
             except TimeoutError:
                 pass
-            await self.export_once()
+            try:
+                await self.export_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                with self._lock:
+                    self._failed_count += 1
+                self._logger.warning(
+                    "Unexpected error in Grafana OTLP export loop",
+                    error_code=ErrorCode.CV_CLOUD_001,
+                    context={"error": scrub_secrets(str(exc))},
+                )
 
     async def export_once(self) -> bool:
         """Collect metrics via ``asyncio.to_thread`` and POST one OTLP JSON batch."""
         if not self._enabled or self._metrics_url is None or self._snapshot_fn is None:
             return False
 
-        snapshot = await asyncio.to_thread(self._snapshot_fn)
-        now_ns = str(int(self._clock_ns()))
-        payload = _build_otlp_payload(
-            snapshot,
-            start_time_unix_nano=self._start_time_unix_nano,
-            time_unix_nano=now_ns,
-            service_name=self._service_name,
-        )
-        if payload is None:
-            return False
-
-        raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         client = self._client
         close_after = False
-        if client is None:
-            client = httpx.AsyncClient(timeout=self._timeout_sec, transport=self._transport)
-            close_after = True
-
         try:
+            snapshot = await asyncio.to_thread(self._snapshot_fn)
+            now_ns = str(int(self._clock_ns()))
+            payload = _build_otlp_payload(
+                snapshot,
+                start_time_unix_nano=self._start_time_unix_nano,
+                time_unix_nano=now_ns,
+                service_name=self._service_name,
+            )
+            if payload is None:
+                return False
+
+            raw_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+            if client is None:
+                client = httpx.AsyncClient(timeout=self._timeout_sec, transport=self._transport)
+                close_after = True
+
             resp = await client.post(
                 self._metrics_url,
                 content=raw_bytes,
@@ -335,7 +366,7 @@ class GrafanaOtlpExporter:
             return False
         except asyncio.CancelledError:
             raise
-        except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001
             with self._lock:
                 self._failed_count += 1
             self._logger.warning(
@@ -348,6 +379,6 @@ class GrafanaOtlpExporter:
             )
             return False
         finally:
-            if close_after:
+            if close_after and client is not None:
                 with suppress(Exception):
                     await client.aclose()

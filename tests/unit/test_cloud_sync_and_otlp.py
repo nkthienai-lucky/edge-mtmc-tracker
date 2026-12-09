@@ -1,4 +1,4 @@
-"""Unit tests for M7 Task 3: crop_client, lock-free store seams, mark_closed, and CloudSyncBridge."""
+"""Unit tests for M7 Tasks 3–4: crop_client, lock-free store seams, CloudSyncBridge, GrafanaOtlpExporter, and central.api wiring."""
 
 from __future__ import annotations
 
@@ -1097,6 +1097,34 @@ def test_otlp_exporter_disabled_privacy_gate_and_url_normalization() -> None:
             assert exp_ok.enabled is True
             exp_ok.validate_privacy()
 
+        # Malformed IPv6 URL fails open cleanly with CV_CLOUD_001
+        buf_mal = io.StringIO()
+        exp_mal = GrafanaOtlpExporter(
+            config=GrafanaOtlpConfig(endpoint="http://[::1", privacy_mode="strict"),
+            logger=StructuredLogger("central.otlp", stream=buf_mal),
+        )
+        assert exp_mal.enabled is False
+        assert "CV_CLOUD_001" in buf_mal.getvalue()
+        with pytest.raises(AppError) as exc_mal:
+            exp_mal.validate_privacy()
+        assert exc_mal.value.code == ErrorCode.CV_CLOUD_001
+
+        # Invalid bounds on GrafanaOtlpConfig & CloudSyncConfig raise TypeError/ValueError
+        for bad_val in (0, -1, float("nan"), float("inf")):
+            with pytest.raises(ValueError):
+                GrafanaOtlpExporter(config=GrafanaOtlpConfig(timeout_sec=bad_val))
+            with pytest.raises(ValueError):
+                GrafanaOtlpExporter(config=GrafanaOtlpConfig(interval_sec=bad_val))
+        with pytest.raises(TypeError):
+            GrafanaOtlpExporter(config=GrafanaOtlpConfig(timeout_sec=True))  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            GrafanaOtlpExporter(config=GrafanaOtlpConfig(interval_sec=True))  # type: ignore[arg-type]
+        for bad_bytes in (0, -1):
+            with pytest.raises(ValueError):
+                CloudSyncBridge(config=CloudSyncConfig(max_crop_bytes=bad_bytes))
+        with pytest.raises(TypeError):
+            CloudSyncBridge(config=CloudSyncConfig(max_crop_bytes=True))  # type: ignore[arg-type]
+
     asyncio.run(_run())
 
 
@@ -1263,6 +1291,41 @@ def test_otlp_exporter_periodic_loop_and_scrubbed_failure_logging() -> None:
         assert "secret-otlp-token" not in logs
         assert "dXNlcjpzZWNyZXQ=" not in logs
 
+        # snapshot_fn raising an exception must NOT kill periodic loop or leak client on stop()
+        snap_calls = [0]
+
+        def _flaky_snapshot() -> dict[str, int]:
+            snap_calls[0] += 1
+            if snap_calls[0] == 1:
+                raise RuntimeError("snapshot boom with Basic dXNlcjpzZWNyZXQ=")
+            return {"active_global_tracks": 7}
+
+        buf_snap = io.StringIO()
+        exp_snap = GrafanaOtlpExporter(
+            config=GrafanaOtlpConfig(
+                endpoint="http://127.0.0.1:4318",
+                interval_sec=0.02,
+            ),
+            snapshot_fn=_flaky_snapshot,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={})),
+            logger=StructuredLogger("central.otlp", stream=buf_snap),
+        )
+        await exp_snap.start()
+        try:
+            deadline = asyncio.get_running_loop().time() + 2.0
+            while exp_snap.delivered_count < 1 and asyncio.get_running_loop().time() < deadline:
+                await asyncio.sleep(0.01)
+            assert exp_snap.failed_count >= 1
+            assert exp_snap.delivered_count >= 1
+        finally:
+            await exp_snap.stop()
+        assert exp_snap._task is None
+        assert exp_snap._client is None
+        assert exp_snap._stop_event is None
+        snap_logs = buf_snap.getvalue()
+        assert "CV_CLOUD_001" in snap_logs
+        assert "dXNlcjpzZWNyZXQ=" not in snap_logs
+
     asyncio.run(_run())
 
 
@@ -1312,6 +1375,8 @@ def test_central_api_env_parsing_and_lifespan_startup_task_order(
     assert app_env.state.cloud_sync._max_crop_bytes == 32768
     assert app_env.state.cloud_sync._default_crop_url is None  # CLOUD_SYNC_CROP_ENABLED=false
     assert app_env.state.otlp_exporter.enabled is True
+    assert app_env.state.otlp_exporter._instance_id == "4242"
+    assert app_env.state.otlp_exporter._api_token == "glc_env_tok"
     assert app_env.state.otlp_exporter._interval_sec == pytest.approx(7.5)
     assert app_env.state.otlp_exporter._metrics_url == "https://otlp-gateway.grafana.net/otlp/v1/metrics"
 

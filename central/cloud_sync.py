@@ -202,7 +202,14 @@ class CloudSyncBridge:
         self._timeout_sec = max(0.1, float(self._config.timeout_sec))
         self._crop_fetch_timeout_sec = max(0.05, float(self._config.crop_fetch_timeout_sec))
         self._queue_maxsize = max(1, int(self._config.queue_maxsize))
-        self._max_crop_bytes = max(1, int(self._config.max_crop_bytes))
+        raw_max_crop_bytes = self._config.max_crop_bytes
+        if isinstance(raw_max_crop_bytes, bool) or not isinstance(raw_max_crop_bytes, int):
+            raise TypeError(
+                f"max_crop_bytes must be a positive integer, got {raw_max_crop_bytes!r}"
+            )
+        if raw_max_crop_bytes <= 0:
+            raise ValueError(f"max_crop_bytes must be > 0, got {raw_max_crop_bytes!r}")
+        self._max_crop_bytes = raw_max_crop_bytes
 
         self._default_crop_url, self._per_cam_crop_urls = parse_edge_crop_urls(
             self._config.edge_crop_urls

@@ -250,7 +250,18 @@ def test_scrub_secrets_redacts_standalone_basic_auth_token() -> None:
     cleaned = scrub_secrets(raw)
     assert "dXNlcjpzZWNyZXQ=" not in cleaned
     assert "Zm9vOmJhcg==" not in cleaned
-    assert cleaned == "upstream rejected header Basic [REDACTED] with 401; retry Basic [REDACTED]"
-    # Idempotent and preserves Authorization: [REDACTED] behavior
+    assert cleaned == "upstream rejected header Basic [REDACTED] with 401; retry basic [REDACTED]"
+    # Pure-alpha unpadded base64 ("user:pass") and already-redacted strings
+    assert scrub_secrets("Basic dXNlcjpwYXNz") == "Basic [REDACTED]"
     assert scrub_secrets(cleaned) == cleaned
+    assert scrub_secrets("Basic [REDACTED]") == "Basic [REDACTED]"
     assert scrub_secrets("Authorization: Basic dXNlcjpzZWNyZXQ=") == "Authorization: [REDACTED]"
+
+    # Negative cases: ordinary English prose after "Basic"/"basic" must stay UNCHANGED
+    for prose in (
+        "Basic summary",
+        "basic auth",
+        "Basic info: ready",
+        "Basic Authentication failed",
+    ):
+        assert scrub_secrets(prose) == prose
