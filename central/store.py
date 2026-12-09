@@ -131,6 +131,7 @@ class CentralTrackRecord:
     timed_trail: deque[tuple[int, list[float]]] = field(
         default_factory=lambda: deque(maxlen=MAX_TRAIL_POINTS)
     )
+    latest_frame_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -545,6 +546,7 @@ class TrackStore:
                     world_xy_tuple,
                     obj.is_occluded,  # type: ignore[attr-defined]
                     received_ms=now_ms,
+                    frame_id=ev.frame_id,
                 )
                 summary = self._associator.snapshot_tracklet_summary(ev.cam_id, obj.local_id)  # type: ignore[attr-defined]
                 if summary is not None:
@@ -594,6 +596,7 @@ class TrackStore:
                         last_seen_ms=ev.ts_ms,
                         received_ms=now_ms,
                         timed_trail=timed_trail,
+                        latest_frame_id=int(ev.frame_id) if ev.frame_id is not None else None,
                     )
                 else:
                     if ev.ts_ms < rec.last_seen_ms:
@@ -602,6 +605,10 @@ class TrackStore:
                     rec.cls_id = obj.cls_id  # type: ignore[attr-defined]
                     rec.cls_name = obj.cls_name  # type: ignore[attr-defined]
                     rec.coord_space = coord_space
+                    if ev.frame_id is not None and (
+                        rec.latest_frame_id is None or ev.ts_ms >= rec.last_seen_ms
+                    ):
+                        rec.latest_frame_id = int(ev.frame_id)
                     rec.last_seen_ms = ev.ts_ms
                     rec.received_ms = now_ms
                     if not rec.cam_history or rec.cam_history[-1] != ev.cam_id:
@@ -642,6 +649,7 @@ class TrackStore:
                 if self._rule_engine is not None:
                     raw_foot = obj.foot_xy  # type: ignore[attr-defined]
                     raw_bbox = obj.bbox_xywh  # type: ignore[attr-defined]
+                    active_rec = self.active_tracks[key]
                     observations.append(
                         RuleObservation(
                             global_id=gid,
@@ -659,6 +667,7 @@ class TrackStore:
                                 float(raw_bbox[3]),
                             ),
                             is_occluded=bool(obj.is_occluded),  # type: ignore[attr-defined]
+                            frame_id=active_rec.latest_frame_id,
                         )
                     )
                 if self._db is not None:
@@ -712,6 +721,7 @@ class TrackStore:
                     rec.last_seen_ms,
                     rec.received_ms,
                     deque(rec.timed_trail, maxlen=MAX_TRAIL_POINTS),
+                    rec.latest_frame_id,
                 )
                 if rec is not None
                 else None
@@ -734,6 +744,7 @@ class TrackStore:
                 world_xy=world_xy_tuple,
                 cls_id=cls_id,
                 received_ms=now_ms,
+                frame_id=ev.frame_id,
             )
             summary = self._associator.snapshot_tracklet_summary(ev.cam_id, ev.local_id)
             if summary is not None:
@@ -794,7 +805,13 @@ class TrackStore:
                     snap_last_seen_ms,
                     snap_received_ms,
                     snap_timed_trail,
+                    snap_latest_frame_id,
                 ) = pre_rec_snapshot
+                latest_frame_id = snap_latest_frame_id
+                if ev.frame_id is not None and (
+                    latest_frame_id is None or ev.ts_ms >= snap_last_seen_ms
+                ):
+                    latest_frame_id = int(ev.frame_id)
                 rec = CentralTrackRecord(
                     global_id=assigned_gid,
                     cam_id=ev.cam_id,
@@ -808,6 +825,7 @@ class TrackStore:
                     last_seen_ms=max(snap_last_seen_ms, ev.ts_ms),
                     received_ms=max(snap_received_ms, now_ms),
                     timed_trail=snap_timed_trail,
+                    latest_frame_id=latest_frame_id,
                 )
                 if world_xy_tuple is not None:
                     wpt = [world_xy_tuple[0], world_xy_tuple[1]]
@@ -821,6 +839,10 @@ class TrackStore:
             elif rec is not None:
                 rec.global_id = assigned_gid
                 rec.received_ms = max(rec.received_ms, now_ms)
+                if ev.frame_id is not None and (
+                    rec.latest_frame_id is None or ev.ts_ms >= rec.last_seen_ms
+                ):
+                    rec.latest_frame_id = int(ev.frame_id)
                 rec.last_seen_ms = max(rec.last_seen_ms, ev.ts_ms)
                 if ev.cls_name:
                     rec.cls_name = ev.cls_name

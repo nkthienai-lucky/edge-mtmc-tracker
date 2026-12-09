@@ -173,6 +173,15 @@ class VectorGallery(ABC):
         """Delete all entries matching the given ``tracklet_instance_uid`` values."""
 
     @abstractmethod
+    def rebind_global_id(
+        self,
+        source_gid: str,
+        target_gid: str,
+        point_uids: Sequence[str] | None = None,
+    ) -> int:
+        """Rebind entries from ``source_gid`` to ``target_gid`` and return updated count."""
+
+    @abstractmethod
     def clear(self) -> None:
         """Remove all entries from the gallery."""
 
@@ -273,6 +282,40 @@ class InMemoryVectorGallery(VectorGallery):
         with self._lock:
             for uid in uids:
                 self._entries.pop(uid, None)
+
+    def rebind_global_id(
+        self,
+        source_gid: str,
+        target_gid: str,
+        point_uids: Sequence[str] | None = None,
+    ) -> int:
+        """Rebind matching entries in memory from ``source_gid`` to ``target_gid``."""
+        if not source_gid or not target_gid or source_gid == target_gid:
+            return 0
+        uid_filter = set(point_uids) if point_uids is not None else None
+        updated = 0
+        with self._lock:
+            for uid, entry in list(self._entries.items()):
+                if uid_filter is not None and uid not in uid_filter:
+                    continue
+                if entry.global_id != source_gid:
+                    continue
+                self._entries[uid] = GalleryEntry(
+                    tracklet_instance_uid=entry.tracklet_instance_uid,
+                    tracklet_key=entry.tracklet_key,
+                    global_id=target_gid,
+                    cam_id=entry.cam_id,
+                    local_id=entry.local_id,
+                    cls_name=entry.cls_name,
+                    start_ts_ms=entry.start_ts_ms,
+                    end_ts_ms=entry.end_ts_ms,
+                    received_ms=entry.received_ms,
+                    best_quality=entry.best_quality,
+                    is_occluded=entry.is_occluded,
+                    embedding=entry.embedding,
+                )
+                updated += 1
+        return updated
 
     def clear(self) -> None:
         """Clear all stored entries."""
@@ -624,6 +667,56 @@ class QdrantVectorGallery(VectorGallery):
                 if self._conn_epoch == epoch:
                     self._is_healthy = False
             self._log_qdrant_error("delete", exc)
+
+    def rebind_global_id(
+        self,
+        source_gid: str,
+        target_gid: str,
+        point_uids: Sequence[str] | None = None,
+    ) -> int:
+        """Update shadow RAM under lock first, then patch Qdrant payload off lock."""
+        if not source_gid or not target_gid or source_gid == target_gid:
+            return 0
+        with self._lock:
+            shadow_by_uid = {e.tracklet_instance_uid: e for e in self._shadow.entries()}
+            if point_uids is None:
+                target_uids = [
+                    uid for uid, e in shadow_by_uid.items() if e.global_id == source_gid
+                ]
+            else:
+                target_uids = [
+                    uid
+                    for uid in dict.fromkeys(point_uids)
+                    if uid not in shadow_by_uid or shadow_by_uid[uid].global_id == source_gid
+                ]
+            updated = self._shadow.rebind_global_id(
+                source_gid,
+                target_gid,
+                point_uids=target_uids,
+            )
+            client = self._client
+            healthy = self._is_healthy and client is not None
+            epoch = self._conn_epoch
+
+        if not target_uids or not healthy or client is None:
+            return updated
+
+        try:
+            point_ids = [point_id_for_uid(uid) for uid in target_uids]
+            for idx in range(0, len(point_ids), _QDRANT_BATCH_SIZE):
+                chunk = point_ids[idx : idx + _QDRANT_BATCH_SIZE]
+                client.set_payload(
+                    collection_name=self._collection_name,
+                    payload={"global_id": target_gid},
+                    points=chunk,
+                    wait=True,
+                )
+        except Exception as exc:  # noqa: BLE001
+            with self._lock:
+                if self._conn_epoch == epoch:
+                    self._is_healthy = False
+            self._log_qdrant_error("rebind_global_id", exc)
+        return updated
 
     def reconcile_from_shadow(self) -> bool:
         """Re-sync Qdrant with shadow RAM (prune stale UIDs + restore active points)."""

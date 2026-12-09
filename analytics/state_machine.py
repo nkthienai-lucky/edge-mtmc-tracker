@@ -47,6 +47,7 @@ class RuleObservation:
     coord_space: CoordSpace = "pixel"
     bbox_xywh: tuple[float, float, float, float] | None = None
     is_occluded: bool = False
+    frame_id: int | None = None
 
     def point_for_zone(self, zone: ZoneROI) -> tuple[float, float] | None:
         """Select coordinates strictly matching the ROI's coordinate space (no mixing)."""

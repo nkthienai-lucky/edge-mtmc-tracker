@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -25,6 +25,7 @@ from tracking.mtmc.topology import (
 )
 
 _DISALLOWED_COST = 1e6
+_AMBIGUOUS_DEQUE_MAXLEN = 256
 
 
 def _validate_bool(value: Any, name: str) -> bool:
@@ -65,6 +66,9 @@ class OnlineAssociatorConfig:
     allow_same_cam_relink: bool = False
     use_cross_cam_st: bool = True
     vehicle_group_compatible: bool = True
+    ambiguous_cost_margin: float = 0.15
+    ambiguous_contention_margin: float = 0.08
+    allow_cross_cam_tiebreak: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tau_online", _validate_nonneg_float(self.tau_online, "tau_online"))
@@ -109,6 +113,62 @@ class OnlineAssociatorConfig:
             "vehicle_group_compatible",
             _validate_bool(self.vehicle_group_compatible, "vehicle_group_compatible"),
         )
+        object.__setattr__(
+            self,
+            "ambiguous_cost_margin",
+            _validate_nonneg_float(self.ambiguous_cost_margin, "ambiguous_cost_margin"),
+        )
+        object.__setattr__(
+            self,
+            "ambiguous_contention_margin",
+            _validate_nonneg_float(
+                self.ambiguous_contention_margin, "ambiguous_contention_margin"
+            ),
+        )
+        object.__setattr__(
+            self,
+            "allow_cross_cam_tiebreak",
+            _validate_bool(self.allow_cross_cam_tiebreak, "allow_cross_cam_tiebreak"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AmbiguousMTMCCandidate:
+    """Deferred ambiguous MTMC match candidate queued off the hot path for Tier-2 verification."""
+
+    source_global_id: str
+    target_global_id: str
+    source_cam_id: str
+    source_local_id: int
+    source_frame_id: int | None
+    target_cam_id: str
+    target_local_id: int
+    target_frame_id: int | None
+    score: float
+    cost: float
+    ts_ms: int
+    reason: str
+    all_cand_gids: tuple[str, ...] = ()
+
+
+class _KeyframeRequired(TypedDict):
+    cam_id: str
+    local_id: int
+    cls_name: str
+    ts_ms: int
+    embedding: np.ndarray
+    quality_score: float
+
+
+class KeyframeInput(_KeyframeRequired, total=False):
+    """Typed mapping accepted by ``OnlineMTMCAssociator.process_keyframes_batch``."""
+
+    is_occluded: bool
+    world_xy: tuple[float, float] | None
+    cls_id: int | None
+    received_ms: int | None
+    clock_skew_slack_ms: int
+    frame_id: int | None
 
 
 @dataclass(slots=True)
@@ -132,6 +192,7 @@ class _TrackletInstanceState:
     end_world_xy: tuple[float, float] | None = None
     last_traj_ts_ms: int | None = None
     global_id: str | None = None
+    frame_id: int | None = None
 
     def record_world_point(
         self,
@@ -235,6 +296,10 @@ class OnlineMTMCAssociator:
         self._active_uid: dict[tuple[str, int], str] = {}
         self._instances: dict[str, _TrackletInstanceState] = {}
         self._global_to_instances: dict[str, set[str]] = {}
+        self._merged_aliases: OrderedDict[str, str] = OrderedDict()
+        self._ambiguous_candidates: deque[AmbiguousMTMCCandidate] = deque(
+            maxlen=_AMBIGUOUS_DEQUE_MAXLEN
+        )
         self._next_global_seq: int = 1
 
     @property
@@ -253,6 +318,103 @@ class OnlineMTMCAssociator:
         if callable(reconcile_fn):
             return bool(reconcile_fn())
         return self.gallery.is_healthy
+
+    def _resolve_alias_unlocked(self, global_id: str) -> str:
+        curr = global_id
+        seen: set[str] = set()
+        while curr in self._merged_aliases and curr not in seen:
+            seen.add(curr)
+            self._merged_aliases.move_to_end(curr)
+            curr = self._merged_aliases[curr]
+        return curr
+
+    def consume_ambiguous_candidates(self) -> list[AmbiguousMTMCCandidate]:
+        """Atomically drain and return all queued ambiguous MTMC candidates."""
+        with self._lock:
+            out = list(self._ambiguous_candidates)
+            self._ambiguous_candidates.clear()
+            return out
+
+    def merge_global_ids_off_hot_path(self, source_gid: str, target_gid: str) -> int:
+        """Rebind RAM associator state under lock, release lock, then update gallery off lock."""
+        if not source_gid or not target_gid:
+            return 0
+        with self._lock:
+            resolved_src = self._resolve_alias_unlocked(source_gid)
+            resolved_dst = self._resolve_alias_unlocked(target_gid)
+            if resolved_src == resolved_dst:
+                return 0
+
+            self._merged_aliases[resolved_src] = resolved_dst
+            self._merged_aliases.move_to_end(resolved_src)
+            for alias_k, alias_v in list(self._merged_aliases.items()):
+                if alias_v == resolved_src:
+                    self._merged_aliases[alias_k] = resolved_dst
+            while len(self._merged_aliases) > self._max_generation_entries:
+                self._merged_aliases.popitem(last=False)
+
+            src_uids = self._global_to_instances.pop(resolved_src, set())
+            dst_uids = self._global_to_instances.setdefault(resolved_dst, set())
+            point_uids = sorted(src_uids)
+            for uid in point_uids:
+                inst = self._instances.get(uid)
+                if inst is not None:
+                    inst.global_id = resolved_dst
+                dst_uids.add(uid)
+
+            for uid, inst in self._instances.items():
+                if inst.global_id == resolved_src:
+                    inst.global_id = resolved_dst
+                    dst_uids.add(uid)
+                    if uid not in src_uids:
+                        point_uids.append(uid)
+
+            if not dst_uids:
+                self._global_to_instances.pop(resolved_dst, None)
+
+            if self._ambiguous_candidates:
+                updated_q: deque[AmbiguousMTMCCandidate] = deque(
+                    maxlen=self._ambiguous_candidates.maxlen
+                )
+                for cand in self._ambiguous_candidates:
+                    s_gid = (
+                        resolved_dst
+                        if cand.source_global_id == resolved_src
+                        else cand.source_global_id
+                    )
+                    t_gid = (
+                        resolved_dst
+                        if cand.target_global_id == resolved_src
+                        else cand.target_global_id
+                    )
+                    if s_gid == t_gid:
+                        continue
+                    if s_gid != cand.source_global_id or t_gid != cand.target_global_id:
+                        new_cands = tuple(
+                            dict.fromkeys(
+                                resolved_dst if g == resolved_src else g
+                                for g in cand.all_cand_gids
+                            )
+                        )
+                        cand = AmbiguousMTMCCandidate(
+                            source_global_id=s_gid,
+                            target_global_id=t_gid,
+                            source_cam_id=cand.source_cam_id,
+                            source_local_id=cand.source_local_id,
+                            source_frame_id=cand.source_frame_id,
+                            target_cam_id=cand.target_cam_id,
+                            target_local_id=cand.target_local_id,
+                            target_frame_id=cand.target_frame_id,
+                            score=cand.score,
+                            cost=cand.cost,
+                            ts_ms=cand.ts_ms,
+                            reason=cand.reason,
+                            all_cand_gids=new_cands,
+                        )
+                    updated_q.append(cand)
+                self._ambiguous_candidates = updated_q
+
+        return self.gallery.rebind_global_id(resolved_src, resolved_dst, point_uids)
 
     def _get_or_create_instance_unlocked(
         self,
@@ -301,6 +463,7 @@ class OnlineMTMCAssociator:
         is_occluded: bool,
         *,
         received_ms: int | None = None,
+        frame_id: int | None = None,
     ) -> None:
         """Update lightweight tracklet temporal & trajectory state in RAM without gallery I/O."""
         ts_val = _validate_int(ts_ms, "ts_ms", min_value=0)
@@ -308,6 +471,9 @@ class OnlineMTMCAssociator:
             self._clock_ms()
             if received_ms is None
             else _validate_int(received_ms, "received_ms", min_value=0)
+        )
+        frame_val = (
+            None if frame_id is None else _validate_int(frame_id, "frame_id", min_value=0)
         )
         with self._lock:
             inst = self._get_or_create_instance_unlocked(
@@ -318,6 +484,8 @@ class OnlineMTMCAssociator:
                 ts_ms=ts_val,
                 received_ms=recv_val,
             )
+            if frame_val is not None and (inst.frame_id is None or ts_val >= inst.end_ts_ms):
+                inst.frame_id = frame_val
             inst.start_ts_ms = min(inst.start_ts_ms, ts_val)
             inst.end_ts_ms = max(inst.end_ts_ms, ts_val)
             inst.last_received_ms = max(inst.last_received_ms, recv_val)
@@ -375,8 +543,20 @@ class OnlineMTMCAssociator:
         *,
         clock_skew_slack_ms: int,
     ) -> dict[str, float]:
+        costs, _ = self._evaluate_candidates_unlocked(
+            inst, hits, clock_skew_slack_ms=clock_skew_slack_ms
+        )
+        return costs
+
+    def _evaluate_candidates_unlocked(
+        self,
+        inst: _TrackletInstanceState,
+        hits: Sequence[GalleryHit],
+        *,
+        clock_skew_slack_ms: int,
+    ) -> tuple[dict[str, float], dict[str, tuple[float, GalleryHit]]]:
         if not hits:
-            return {}
+            return ({}, {})
 
         curr_summary = inst.to_summary()
         use_cross_cam_st = self._effective_cross_cam_st()
@@ -387,9 +567,12 @@ class OnlineMTMCAssociator:
         for hit in hits:
             if hit.tracklet_instance_uid == inst.tracklet_instance_uid:
                 continue
-            hits_by_gid.setdefault(hit.global_id, []).append(hit)
+            resolved_gid = self._resolve_alias_unlocked(hit.global_id)
+            hits_by_gid.setdefault(resolved_gid, []).append(hit)
 
         candidate_costs: dict[str, float] = {}
+        candidate_details: dict[str, tuple[float, GalleryHit]] = {}
+        max_ambig_cost = self.config.tau_online + self.config.ambiguous_cost_margin
         for cand_gid, gid_hits in hits_by_gid.items():
             member_uids = self._global_to_instances.get(cand_gid)
             if not member_uids:
@@ -437,6 +620,9 @@ class OnlineMTMCAssociator:
                 continue
 
             best_cost: float | None = None
+            best_hit: GalleryHit | None = None
+            best_tiebreak_cost: float | None = None
+            best_tiebreak_hit: GalleryHit | None = None
             for hit in gid_hits:
                 st_res = member_results.get(hit.tracklet_instance_uid)
                 if st_res is None:
@@ -445,11 +631,27 @@ class OnlineMTMCAssociator:
                 cost = d_app + self.config.alpha_st * st_res.penalty
                 if best_cost is None or cost < best_cost:
                     best_cost = cost
+                    best_hit = hit
+                if (
+                    self.config.allow_cross_cam_tiebreak or hit.cam_id == inst.cam_id
+                ) and (best_tiebreak_cost is None or cost < best_tiebreak_cost):
+                    best_tiebreak_cost = cost
+                    best_tiebreak_hit = hit
 
-            if best_cost is not None and best_cost <= self.config.tau_online:
+            if (
+                best_cost is not None
+                and best_hit is not None
+                and best_cost <= self.config.tau_online
+            ):
                 candidate_costs[cand_gid] = best_cost
+            if (
+                best_tiebreak_cost is not None
+                and best_tiebreak_hit is not None
+                and best_tiebreak_cost <= max_ambig_cost
+            ):
+                candidate_details[cand_gid] = (best_tiebreak_cost, best_tiebreak_hit)
 
-        return candidate_costs
+        return (candidate_costs, candidate_details)
 
     def process_keyframe(
         self,
@@ -465,6 +667,7 @@ class OnlineMTMCAssociator:
         cls_id: int | None = None,
         received_ms: int | None = None,
         clock_skew_slack_ms: int = 0,
+        frame_id: int | None = None,
     ) -> str:
         """Process a single keyframe event and return its assigned ``global_id``."""
         return self.process_keyframes_batch(
@@ -481,6 +684,7 @@ class OnlineMTMCAssociator:
                     "cls_id": cls_id,
                     "received_ms": received_ms,
                     "clock_skew_slack_ms": clock_skew_slack_ms,
+                    "frame_id": frame_id,
                 }
             ]
         )[0]
@@ -530,6 +734,12 @@ class OnlineMTMCAssociator:
                     "clock_skew_slack_ms",
                     min_value=0,
                 )
+                raw_frame_id = item.get("frame_id")
+                frame_val = (
+                    None
+                    if raw_frame_id is None
+                    else _validate_int(raw_frame_id, "frame_id", min_value=0)
+                )
 
                 inst = self._get_or_create_instance_unlocked(
                     cam_id=cam_id,
@@ -545,6 +755,8 @@ class OnlineMTMCAssociator:
                     [*inst.embeddings, emb],
                     [*inst.qualities, q_score],
                 )
+                if frame_val is not None and (inst.frame_id is None or ts_val >= inst.end_ts_ms):
+                    inst.frame_id = frame_val
                 inst.embeddings.append(emb.astype(np.float32, copy=False))
                 inst.qualities.append(q_score)
                 inst.pooled_embedding = pooled
@@ -566,6 +778,7 @@ class OnlineMTMCAssociator:
 
                 batch_uids.append(inst.tracklet_instance_uid)
                 if inst.global_id is not None:
+                    inst.global_id = self._resolve_alias_unlocked(inst.global_id)
                     assigned_update_uids.append(inst.tracklet_instance_uid)
                 else:
                     unassigned_map[inst.tracklet_instance_uid] = (inst, skew_slack)
@@ -578,6 +791,7 @@ class OnlineMTMCAssociator:
             if unassigned_map:
                 unassigned_items = list(unassigned_map.values())
                 candidate_cost_rows: list[dict[str, float]] = []
+                candidate_detail_rows: list[dict[str, tuple[float, GalleryHit]]] = []
                 all_cand_gids: set[str] = set()
 
                 for inst, skew_slack in unassigned_items:
@@ -589,14 +803,17 @@ class OnlineMTMCAssociator:
                         cam_ids=self._allowed_query_cameras(inst.cam_id),
                         exclude_instance_uids=(inst.tracklet_instance_uid,),
                     )
-                    costs = self._evaluate_candidate_costs(
+                    costs, details = self._evaluate_candidates_unlocked(
                         inst,
                         hits,
                         clock_skew_slack_ms=skew_slack,
                     )
                     candidate_cost_rows.append(costs)
+                    candidate_detail_rows.append(details)
                     all_cand_gids.update(costs.keys())
 
+                matched_rows: set[int] = set()
+                winner_by_cand: dict[str, tuple[int, float]] = {}
                 if all_cand_gids:
                     cand_list = sorted(all_cand_gids)
                     cand_index = {gid: col for col, gid in enumerate(cand_list)}
@@ -616,17 +833,80 @@ class OnlineMTMCAssociator:
                         )
                     row_ind, col_ind = linear_sum_assignment(cost_mat)
                     for r, c in zip(row_ind, col_ind, strict=True):
-                        if cost_mat[r, c] <= self.config.tau_online:
-                            unassigned_items[r][0].global_id = cand_list[c]
+                        c_cost = float(cost_mat[r, c])
+                        if c_cost <= self.config.tau_online:
+                            chosen_gid = self._resolve_alias_unlocked(cand_list[c])
+                            unassigned_items[r][0].global_id = chosen_gid
+                            matched_rows.add(int(r))
+                            winner_by_cand[chosen_gid] = (int(r), c_cost)
 
-                for inst, _ in unassigned_items:
+                newly_created_rows: list[int] = []
+                for row_idx, (inst, _) in enumerate(unassigned_items):
                     if inst.global_id is None:
                         inst.global_id = f"G{self._next_global_seq:06d}"
                         self._next_global_seq += 1
+                        newly_created_rows.append(row_idx)
                     self._global_to_instances.setdefault(inst.global_id, set()).add(
                         inst.tracklet_instance_uid
                     )
                     self.gallery.upsert(inst.to_gallery_entry())
+
+                for row_idx in newly_created_rows:
+                    inst = unassigned_items[row_idx][0]
+                    assigned_gid = str(inst.global_id)
+                    costs = candidate_cost_rows[row_idx]
+                    details = candidate_detail_rows[row_idx]
+                    ambig_options: list[tuple[float, str, str, GalleryHit]] = []
+                    for cand_gid, (cand_cost, best_hit) in details.items():
+                        resolved_cand = self._resolve_alias_unlocked(cand_gid)
+                        if resolved_cand == assigned_gid:
+                            continue
+                        if (
+                            not self.config.allow_cross_cam_tiebreak
+                            and best_hit.cam_id != inst.cam_id
+                        ):
+                            continue
+                        if cand_gid in costs:
+                            winner_info = winner_by_cand.get(resolved_cand)
+                            if winner_info is None:
+                                continue
+                            winner_row, winner_cost = winner_info
+                            if (
+                                winner_row != row_idx
+                                and (cand_cost - winner_cost) <= self.config.ambiguous_contention_margin
+                            ):
+                                ambig_options.append(
+                                    (cand_cost, resolved_cand, "hungarian_contention", best_hit)
+                                )
+                        elif cand_cost > self.config.tau_online:
+                            ambig_options.append(
+                                (cand_cost, resolved_cand, "cost_margin", best_hit)
+                            )
+
+                    if ambig_options:
+                        ambig_options.sort(key=lambda item: (item[0], item[1]))
+                        best_cost, best_cand_gid, best_reason, best_hit = ambig_options[0]
+                        target_inst = self._instances.get(best_hit.tracklet_instance_uid)
+                        target_frame_id = target_inst.frame_id if target_inst is not None else None
+                        self._ambiguous_candidates.append(
+                            AmbiguousMTMCCandidate(
+                                source_global_id=assigned_gid,
+                                target_global_id=best_cand_gid,
+                                source_cam_id=inst.cam_id,
+                                source_local_id=inst.local_id,
+                                source_frame_id=inst.frame_id,
+                                target_cam_id=best_hit.cam_id,
+                                target_local_id=best_hit.local_id,
+                                target_frame_id=target_frame_id,
+                                score=float(best_hit.score),
+                                cost=float(best_cost),
+                                ts_ms=int(inst.end_ts_ms),
+                                reason=best_reason,
+                                all_cand_gids=tuple(
+                                    dict.fromkeys(opt[1] for opt in ambig_options)
+                                ),
+                            )
+                        )
 
             return [str(self._instances[uid].global_id) for uid in batch_uids]
 
@@ -748,7 +1028,9 @@ class OnlineMTMCAssociator:
             if uid is None:
                 return None
             inst = self._instances.get(uid)
-            return None if inst is None else inst.global_id
+            if inst is None or inst.global_id is None:
+                return None
+            return self._resolve_alias_unlocked(inst.global_id)
 
     def snapshot_tracklet_summary(self, cam_id: str, local_id: int) -> TrackletSummary | None:
         """Return an immutable ``TrackletSummary`` snapshot for active ``(cam_id, local_id)``."""
@@ -758,4 +1040,26 @@ class OnlineMTMCAssociator:
             if uid is None:
                 return None
             inst = self._instances.get(uid)
-            return None if inst is None else inst.to_summary()
+            if inst is None:
+                return None
+            summary = inst.to_summary()
+            if summary.global_id is not None:
+                resolved = self._resolve_alias_unlocked(summary.global_id)
+                if resolved != summary.global_id:
+                    return TrackletSummary(
+                        tracklet_instance_uid=summary.tracklet_instance_uid,
+                        cam_id=summary.cam_id,
+                        local_id=summary.local_id,
+                        cls_id=summary.cls_id,
+                        cls_name=summary.cls_name,
+                        start_ts_ms=summary.start_ts_ms,
+                        end_ts_ms=summary.end_ts_ms,
+                        pooled_embedding=summary.pooled_embedding,
+                        best_quality=summary.best_quality,
+                        is_occluded=summary.is_occluded,
+                        world_trajectory=summary.world_trajectory,
+                        start_world_xy=summary.start_world_xy,
+                        end_world_xy=summary.end_world_xy,
+                        global_id=resolved,
+                    )
+            return summary

@@ -185,6 +185,24 @@ class _OwnerHistorySample:
     foot_xy: tuple[float, float] | None
 
 
+def _build_obs_evidence_meta(
+    zone: ZoneROI, obs: RuleObservation, **extra: Any
+) -> dict[str, Any]:
+    """Build standardized AlertRecord evidence_meta preserving int local_id and optional frame_id."""
+    meta: dict[str, Any] = {
+        "zone_type": zone.zone_type,
+        "coord_space": zone.coord_space,
+        "world_xy": list(obs.world_xy) if obs.world_xy is not None else None,
+        "foot_xy": list(obs.foot_xy) if obs.foot_xy is not None else None,
+    }
+    if isinstance(obs.local_id, int) and not isinstance(obs.local_id, bool):
+        meta["local_id"] = int(obs.local_id)
+    if obs.frame_id is not None and not isinstance(obs.frame_id, bool):
+        meta["frame_id"] = int(obs.frame_id)
+    meta.update(extra)
+    return meta
+
+
 def _fence_crossing_with_side(
     prev_pt: tuple[float, float],
     curr_pt: tuple[float, float],
@@ -690,6 +708,9 @@ class RuleEngine:
                     confirm_ms = self._zone_confirm_ms(
                         zone, self._config.abandoned_confirm_sec
                     )
+                    cand_frame_id = getattr(cand, "frame_id", None)
+                    if isinstance(cand_frame_id, bool) or not isinstance(cand_frame_id, int):
+                        cand_frame_id = None
                     alert = self._eval_abandoned_item_unlocked(
                         cam_id=cam_id,
                         member_id=member_id,
@@ -702,6 +723,7 @@ class RuleEngine:
                         required_sep=required_sep,
                         confirm_ms=confirm_ms,
                         blob_id=blob_id,
+                        frame_id=cand_frame_id,
                     )
                     if alert is not None:
                         emitted.append(alert)
@@ -899,13 +921,7 @@ class RuleEngine:
                         )
                         progress_ms = max(0, obs.ts_ms - since_ms)
 
-        meta = {
-            "zone_type": zone.zone_type,
-            "coord_space": zone.coord_space,
-            "local_id": obs.local_id,
-            "world_xy": list(obs.world_xy) if obs.world_xy is not None else None,
-            "foot_xy": list(obs.foot_xy) if obs.foot_xy is not None else None,
-        }
+        meta = _build_obs_evidence_meta(zone, obs)
         return self._update_fsm_member_unlocked(
             fsm_key=fsm_key,
             rule_type="ILLEGAL_PARKING",
@@ -1032,13 +1048,7 @@ class RuleEngine:
         fsm_key = self._make_fsm_key(
             resolved_gid, obs.cam_id, obs.local_id, "INTRUSION", zone.zone_id
         )
-        meta = {
-            "zone_type": zone.zone_type,
-            "coord_space": zone.coord_space,
-            "local_id": obs.local_id,
-            "world_xy": list(obs.world_xy) if obs.world_xy is not None else None,
-            "foot_xy": list(obs.foot_xy) if obs.foot_xy is not None else None,
-        }
+        meta = _build_obs_evidence_meta(zone, obs)
         return self._update_fsm_member_unlocked(
             fsm_key=fsm_key,
             rule_type="INTRUSION",
@@ -1144,14 +1154,7 @@ class RuleEngine:
         fsm_key = self._make_fsm_key(
             resolved_gid, obs.cam_id, obs.local_id, "INTRUSION", zone.zone_id
         )
-        meta = {
-            "zone_type": zone.zone_type,
-            "coord_space": zone.coord_space,
-            "direction": direction,
-            "local_id": obs.local_id,
-            "world_xy": list(obs.world_xy) if obs.world_xy is not None else None,
-            "foot_xy": list(obs.foot_xy) if obs.foot_xy is not None else None,
-        }
+        meta = _build_obs_evidence_meta(zone, obs, direction=direction)
         return self._update_fsm_member_unlocked(
             fsm_key=fsm_key,
             rule_type="INTRUSION",
@@ -1259,13 +1262,7 @@ class RuleEngine:
             if st.last_in_zone_ts_ms is None:
                 reset_requested = True
 
-        meta = {
-            "zone_type": zone.zone_type,
-            "coord_space": zone.coord_space,
-            "local_id": obs.local_id,
-            "world_xy": list(obs.world_xy) if obs.world_xy is not None else None,
-            "foot_xy": list(obs.foot_xy) if obs.foot_xy is not None else None,
-        }
+        meta = _build_obs_evidence_meta(zone, obs)
         return self._update_fsm_member_unlocked(
             fsm_key=fsm_key,
             rule_type="LOITERING",
@@ -1323,6 +1320,7 @@ class RuleEngine:
             required_sep=required_sep,
             confirm_ms=confirm_ms,
             blob_id=None,
+            frame_id=obs.frame_id,
         )
 
     def _eval_abandoned_item_unlocked(
@@ -1339,6 +1337,7 @@ class RuleEngine:
         required_sep: float,
         confirm_ms: int,
         blob_id: str | None,
+        frame_id: int | None = None,
     ) -> AlertRecord | None:
         state_key = (cam_id, member_id, zone.zone_id)
         ab_state = self._abandoned_states.get(state_key)
@@ -1419,8 +1418,10 @@ class RuleEngine:
         }
         if blob_id is not None:
             meta["blob_id"] = blob_id
-        else:
+        elif isinstance(member_id, int) and not isinstance(member_id, bool):
             meta["local_id"] = member_id
+        if frame_id is not None and not isinstance(frame_id, bool):
+            meta["frame_id"] = int(frame_id)
 
         subject_gid = existing_fsm.global_id if existing_fsm is not None else default_global_id
         alert = self._update_fsm_member_unlocked(

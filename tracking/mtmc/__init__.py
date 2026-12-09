@@ -19,6 +19,8 @@ if TYPE_CHECKING:
         OfflineMTMCAssociator,
     )
     from tracking.mtmc.online_associator import (
+        AmbiguousMTMCCandidate,
+        KeyframeInput,
         OnlineAssociatorConfig,
         OnlineMTMCAssociator,
     )
@@ -33,11 +35,13 @@ if TYPE_CHECKING:
     )
 
 __all__ = [
+    "AmbiguousMTMCCandidate",
     "CameraCalib",
     "CameraTopology",
     "GalleryEntry",
     "GalleryHit",
     "InMemoryVectorGallery",
+    "KeyframeInput",
     "OfflineAssociatorConfig",
     "OfflineDistanceMatrices",
     "OfflineMTMCAssociator",
@@ -67,6 +71,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "QdrantVectorGallery": ("tracking.mtmc.gallery", "QdrantVectorGallery"),
     "OnlineAssociatorConfig": ("tracking.mtmc.online_associator", "OnlineAssociatorConfig"),
     "OnlineMTMCAssociator": ("tracking.mtmc.online_associator", "OnlineMTMCAssociator"),
+    "AmbiguousMTMCCandidate": ("tracking.mtmc.online_associator", "AmbiguousMTMCCandidate"),
+    "KeyframeInput": ("tracking.mtmc.online_associator", "KeyframeInput"),
     "OfflineAssociatorConfig": ("tracking.mtmc.offline_associator", "OfflineAssociatorConfig"),
     "OfflineDistanceMatrices": ("tracking.mtmc.offline_associator", "OfflineDistanceMatrices"),
     "OfflineMTMCAssociator": ("tracking.mtmc.offline_associator", "OfflineMTMCAssociator"),
