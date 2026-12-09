@@ -1004,8 +1004,10 @@
         reidSearchResults: null,
         reidSearchError: null,
         reidSearching: false,
+        reidSearchSeq: 0,
         reidFilterCls: "",
         reidFilterCams: "",
+        reidManualInput: "",
         filterRuleType: "",
         filterState: "",
         filterTrackStatus: "all",
@@ -1541,6 +1543,10 @@
         const manualInput = el("input");
         manualInput.type = "text";
         manualInput.placeholder = "optional emb_b64 or [512 floats]";
+        manualInput.value = state.reidManualInput;
+        manualInput.addEventListener("input", () => {
+          state.reidManualInput = manualInput.value;
+        });
         manualInput.addEventListener("keydown", (ev) => {
           if (ev.key === "Enter") {
             const raw = manualInput.value.trim();
@@ -1831,6 +1837,8 @@
         state.selectedInspectorData = null;
         state.selectedInspectorError = null;
         state.selectedInspectorOwnerId = ownerGlobalId || null;
+        state.reidSearchSeq += 1;
+        state.reidSearching = false;
         state.reidSearchResults = null;
         state.reidSearchError = null;
         renderTracksList();
@@ -1879,6 +1887,7 @@
           showToast("No tracklet_uid or embedding provided", "error");
           return;
         }
+        const seq = ++state.reidSearchSeq;
         state.reidSearching = true;
         state.reidSearchError = null;
         state.reidSearchResults = null;
@@ -1913,16 +1922,21 @@
             headers: authHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify(payload)
           });
+          if (seq !== state.reidSearchSeq) return;
           if (!res.ok) {
             throw new Error(await extractErrorMessage(res));
           }
           const data = await res.json();
+          if (seq !== state.reidSearchSeq) return;
           state.reidSearchResults = Array.isArray(data.hits) ? data.hits : [];
         } catch (err) {
+          if (seq !== state.reidSearchSeq) return;
           state.reidSearchError = "Re-ID search failed (" + err.message + ")";
         } finally {
-          state.reidSearching = false;
-          renderTrackInspector();
+          if (seq === state.reidSearchSeq) {
+            state.reidSearching = false;
+            renderTrackInspector();
+          }
         }
       }
 

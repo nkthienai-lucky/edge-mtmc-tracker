@@ -232,6 +232,26 @@ export async function pruneExpiredData(env: Env, nowMs: number = Date.now()): Pr
     .bind(cutoffMs)
     .run();
 
+  if (env.EVIDENCE_BUCKET) {
+    const expiredAlertKeys = await env.DB.prepare(
+      `SELECT DISTINCT evidence_key FROM alerts
+       WHERE updated_ts_ms < ? AND evidence_key IS NOT NULL
+       LIMIT 500`
+    )
+      .bind(cutoffMs)
+      .all<{ evidence_key: string }>();
+    const r2Keys = (expiredAlertKeys.results ?? [])
+      .map((r) => r.evidence_key)
+      .filter((k) => typeof k === "string" && k.length > 0);
+    if (r2Keys.length > 0) {
+      try {
+        await env.EVIDENCE_BUCKET.delete(r2Keys);
+      } catch (err) {
+        console.warn("R2 evidence prune degraded:", err);
+      }
+    }
+  }
+
   await env.DB.prepare(
     `DELETE FROM alerts
      WHERE alert_id IN (

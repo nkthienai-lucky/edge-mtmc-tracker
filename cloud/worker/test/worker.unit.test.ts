@@ -498,4 +498,179 @@ describe("Worker unit modules (auth, vectorize fallback, scheduled prune order)"
     expect(badSearchRes.status).toBe(400);
     expect(((await badSearchRes.json()) as { error: { code: string } }).error.code).toBe("CV_API_001");
   });
+
+  it("preserves remaining tracklets/alerts on partial tracklet_uids merge and updates attributes/cam_history on conflict", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const sign = (raw: Uint8Array) => {
+      const p = new TextEncoder().encode(`${nowSec}.`);
+      const full = new Uint8Array(p.length + raw.length);
+      full.set(p, 0);
+      full.set(raw, p.length);
+      return {
+        "X-Edge-Timestamp": String(nowSec),
+        "X-Edge-Signature": `sha256=${createHmac("sha256", "sec").update(full).digest("hex")}`,
+      };
+    };
+    const env = {
+      DB: db,
+      CLOUD_SYNC_SECRET: "sec",
+      OPERATOR_API_TOKEN: "tok",
+    } as Env;
+
+    // 1) Alert pre-creates G_TGT with attributes_json='{}', then pixel-space track-closed updates coord_space='pixel'
+    const alRaw = new TextEncoder().encode(
+      JSON.stringify({
+        alert_id: "alt-pixel",
+        rule_type: "INTRUSION",
+        severity: "high",
+        global_id: "G_TGT",
+        cam_id: "C01",
+        zone_id: "z1",
+        state: "CONFIRMED",
+        triggered_ts_ms: 1000,
+        confirmed_ts_ms: 2000,
+      })
+    );
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://w.test/api/v1/ingest/alert", {
+            method: "POST",
+            headers: sign(alRaw),
+            body: alRaw,
+          }),
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    const trkTgtRaw = new TextEncoder().encode(
+      JSON.stringify({
+        tracklet_uid: "C01:1:gen1",
+        global_id: "G_TGT",
+        cam_id: "C01",
+        local_id: 1,
+        cls_name: "person",
+        start_ts_ms: 1000,
+        end_ts_ms: 2500,
+        coord_space: "pixel",
+        world_path: [[100, 200]],
+      })
+    );
+    expect(
+      (
+        await worker.fetch(
+          new Request("https://w.test/api/v1/ingest/track-closed", {
+            method: "POST",
+            headers: sign(trkTgtRaw),
+            body: trkTgtRaw,
+          }),
+          env
+        )
+      ).status
+    ).toBe(200);
+
+    const tgtDetail = await (
+      await worker.fetch(
+        new Request("https://w.test/api/v1/tracks/global/G_TGT", {
+          headers: { Authorization: "Bearer tok" },
+        }),
+        env
+      )
+    ).json() as { coord_space: string };
+    expect(tgtDetail.coord_space).toBe("pixel");
+
+    // 2) Partial tracklet_uids merge from G_SRC (which owns T_MOVE and T_STAY + alert alt-stay) into G_TGT
+    for (const [uid, lid] of [
+      ["T_MOVE", 10],
+      ["T_STAY", 11],
+    ] as const) {
+      const raw = new TextEncoder().encode(
+        JSON.stringify({
+          tracklet_uid: uid,
+          global_id: "G_SRC",
+          cam_id: "C02",
+          local_id: lid,
+          cls_name: "person",
+          start_ts_ms: 3000,
+          end_ts_ms: 4000,
+        })
+      );
+      await worker.fetch(
+        new Request("https://w.test/api/v1/ingest/track-closed", {
+          method: "POST",
+          headers: sign(raw),
+          body: raw,
+        }),
+        env
+      );
+    }
+    const srcAlert = new TextEncoder().encode(
+      JSON.stringify({
+        alert_id: "alt-stay",
+        rule_type: "LOITERING",
+        severity: "medium",
+        global_id: "G_SRC",
+        cam_id: "C02",
+        zone_id: "z2",
+        state: "CONFIRMED",
+        triggered_ts_ms: 3100,
+        confirmed_ts_ms: 3500,
+      })
+    );
+    await worker.fetch(
+      new Request("https://w.test/api/v1/ingest/alert", {
+        method: "POST",
+        headers: sign(srcAlert),
+        body: srcAlert,
+      }),
+      env
+    );
+
+    const partialMerge = new TextEncoder().encode(
+      JSON.stringify({
+        source_global_id: "G_SRC",
+        target_global_id: "G_TGT",
+        tracklet_uids: ["T_MOVE"],
+        cam_history: ["C01", "C02"],
+        world_path: [[100, 200], [110, 210]],
+        ts_ms: 5000,
+      })
+    );
+    const mRes = await worker.fetch(
+      new Request("https://w.test/api/v1/ingest/track-merged", {
+        method: "POST",
+        headers: sign(partialMerge),
+        body: partialMerge,
+      }),
+      env
+    );
+    expect(mRes.status).toBe(200);
+
+    // G_SRC must remain active with T_STAY and alt-stay intact
+    const srcTrackAfter = await db
+      .prepare("SELECT status, merged_into FROM global_tracks WHERE global_id = 'G_SRC'")
+      .first<{ status: string; merged_into: string | null }>();
+    expect(srcTrackAfter?.merged_into).toBeNull();
+    expect(srcTrackAfter?.status).not.toBe("merged");
+    expect(
+      await db.prepare("SELECT target_global_id FROM global_id_aliases WHERE source_global_id = 'G_SRC'").first()
+    ).toBeNull();
+    const stayAlertAfter = await db
+      .prepare("SELECT global_id FROM alerts WHERE alert_id = 'alt-stay'")
+      .first<{ global_id: string }>();
+    expect(stayAlertAfter?.global_id).toBe("G_SRC");
+
+    // G_TGT should have updated cam_history=["C01","C02"] and moved T_MOVE
+    const tgtAfter = await (
+      await worker.fetch(
+        new Request("https://w.test/api/v1/tracks/global/G_TGT", {
+          headers: { Authorization: "Bearer tok" },
+        }),
+        env
+      )
+    ).json() as { cam_history: string[]; local_tracklets: Array<{ tracklet_instance_uid: string }> };
+    expect(tgtAfter.cam_history).toEqual(["C01", "C02"]);
+    expect(tgtAfter.local_tracklets.map((t) => t.tracklet_instance_uid)).toContain("T_MOVE");
+  });
 });

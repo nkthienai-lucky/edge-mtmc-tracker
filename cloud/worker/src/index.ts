@@ -457,6 +457,12 @@ async function handleIngestTrackClosed(
            WHEN excluded.last_seen_ms >= global_tracks.last_seen_ms THEN excluded.status
            ELSE global_tracks.status
          END,
+         attributes_json = CASE
+           WHEN excluded.attributes_json != '{}'
+                AND (excluded.last_seen_ms >= global_tracks.last_seen_ms OR global_tracks.attributes_json = '{}')
+             THEN excluded.attributes_json
+           ELSE global_tracks.attributes_json
+         END,
          updated_ts_ms = MAX(global_tracks.updated_ts_ms, excluded.updated_ts_ms)`
     ).bind(
       resolvedGid,
@@ -595,27 +601,43 @@ async function handleIngestTrackMerged(
   let targetCam = typeof body.last_cam_id === "string" ? body.last_cam_id : "";
   let targetFirstSeen = tsMsInt;
   let targetLastSeen = tsMsInt;
-  let targetCamHistoryList: string[] = Array.isArray(body.cam_history)
-    ? body.cam_history.map((c) => String(c))
+  const hasExplicitCamHistory = Array.isArray(body.cam_history) && body.cam_history.length > 0;
+  const hasExplicitWorldPath = Array.isArray(body.world_path) && body.world_path.length > 0;
+  let targetCamHistoryList: string[] = hasExplicitCamHistory
+    ? (body.cam_history as unknown[]).map((c) => String(c))
     : [];
-  let targetWorldPathList: unknown[] = Array.isArray(body.world_path) ? body.world_path : [];
+  let targetWorldPathList: unknown[] = hasExplicitWorldPath
+    ? (body.world_path as unknown[])
+    : [];
+  const targetAttributes: Record<string, unknown> =
+    body.attributes && typeof body.attributes === "object" && !Array.isArray(body.attributes)
+      ? { ...(body.attributes as Record<string, unknown>) }
+      : {};
+  if (typeof body.coord_space === "string" && body.coord_space) {
+    targetAttributes.coord_space = body.coord_space;
+  }
 
-  if (allOlds.length > 0) {
+  const lookupGids = Array.from(new Set([resolvedTarget, ...allOlds]));
+  if (lookupGids.length > 0) {
     const srcTracksRes = await env.DB.prepare(
-      `SELECT cls_name, first_seen_ms, last_seen_ms, last_cam_id, cam_history_json, world_path_json
+      `SELECT global_id, cls_name, first_seen_ms, last_seen_ms, last_cam_id,
+              cam_history_json, world_path_json, attributes_json
        FROM global_tracks
        WHERE global_id IN (SELECT value FROM json_each(?))
        ORDER BY last_seen_ms DESC`
     )
-      .bind(JSON.stringify(allOlds))
+      .bind(JSON.stringify(lookupGids))
       .all<{
+        global_id: string;
         cls_name: string;
         first_seen_ms: number;
         last_seen_ms: number;
         last_cam_id: string;
         cam_history_json: string;
         world_path_json: string;
+        attributes_json: string;
       }>();
+    const camSet = new Set<string>(targetCamHistoryList);
     for (const srcRow of srcTracksRes.results ?? []) {
       if (targetCls === "unknown" && srcRow.cls_name && srcRow.cls_name !== "unknown") {
         targetCls = srcRow.cls_name;
@@ -625,16 +647,28 @@ async function handleIngestTrackMerged(
       }
       targetFirstSeen = Math.min(targetFirstSeen, Number(srcRow.first_seen_ms));
       targetLastSeen = Math.max(targetLastSeen, Number(srcRow.last_seen_ms));
-      if (targetCamHistoryList.length === 0) {
+      if (!hasExplicitCamHistory) {
         const parsedCam = parseJsonSafe<string[]>(srcRow.cam_history_json, []);
-        if (Array.isArray(parsedCam) && parsedCam.length > 0) {
-          targetCamHistoryList = parsedCam;
+        if (Array.isArray(parsedCam)) {
+          for (const c of parsedCam) {
+            const cStr = String(c);
+            if (cStr && !camSet.has(cStr)) {
+              camSet.add(cStr);
+              targetCamHistoryList.push(cStr);
+            }
+          }
         }
       }
-      if (targetWorldPathList.length === 0) {
+      if (!hasExplicitWorldPath && targetWorldPathList.length === 0) {
         const parsedPath = parseJsonSafe<unknown[]>(srcRow.world_path_json, []);
         if (Array.isArray(parsedPath) && parsedPath.length > 0) {
           targetWorldPathList = parsedPath;
+        }
+      }
+      if (Object.keys(targetAttributes).length === 0) {
+        const parsedAttrs = parseJsonSafe<Record<string, unknown>>(srcRow.attributes_json, {});
+        if (parsedAttrs && typeof parsedAttrs === "object" && Object.keys(parsedAttrs).length > 0) {
+          Object.assign(targetAttributes, parsedAttrs);
         }
       }
     }
@@ -642,35 +676,41 @@ async function handleIngestTrackMerged(
 
   const targetCamHistory = JSON.stringify(targetCamHistoryList);
   const targetWorldPath = JSON.stringify(targetWorldPathList);
+  const targetAttributesJson = JSON.stringify(targetAttributes);
 
-  // Ensure parent target row exists (and inherits cls/history if unknown) BEFORE updating FK children
+  // Ensure parent target row exists (and merges/updates metadata) BEFORE updating FK children
   await env.DB.prepare(
     `INSERT INTO global_tracks (
        global_id, cls_name, first_seen_ms, last_seen_ms, last_cam_id,
        cam_history_json, world_path_json, status, attributes_json, merged_into, updated_ts_ms
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', '{}', NULL, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, ?)
      ON CONFLICT(global_id) DO UPDATE SET
        cls_name = CASE
-         WHEN global_tracks.cls_name = 'unknown' AND excluded.cls_name != 'unknown'
+         WHEN excluded.cls_name != 'unknown' AND global_tracks.cls_name = 'unknown'
            THEN excluded.cls_name
          ELSE global_tracks.cls_name
        END,
        first_seen_ms = MIN(global_tracks.first_seen_ms, excluded.first_seen_ms),
        last_seen_ms = MAX(global_tracks.last_seen_ms, excluded.last_seen_ms),
        last_cam_id = CASE
-         WHEN global_tracks.last_cam_id = '' AND excluded.last_cam_id != ''
+         WHEN excluded.last_cam_id != '' AND (global_tracks.last_cam_id = '' OR excluded.last_seen_ms >= global_tracks.last_seen_ms)
            THEN excluded.last_cam_id
          ELSE global_tracks.last_cam_id
        END,
        cam_history_json = CASE
-         WHEN global_tracks.cam_history_json = '[]' AND excluded.cam_history_json != '[]'
+         WHEN excluded.cam_history_json != '[]'
            THEN excluded.cam_history_json
          ELSE global_tracks.cam_history_json
        END,
        world_path_json = CASE
-         WHEN global_tracks.world_path_json = '[]' AND excluded.world_path_json != '[]'
+         WHEN excluded.world_path_json != '[]'
            THEN excluded.world_path_json
          ELSE global_tracks.world_path_json
+       END,
+       attributes_json = CASE
+         WHEN global_tracks.attributes_json = '{}' AND excluded.attributes_json != '{}'
+           THEN excluded.attributes_json
+         ELSE global_tracks.attributes_json
        END,
        updated_ts_ms = MAX(global_tracks.updated_ts_ms, excluded.updated_ts_ms)`
   )
@@ -682,6 +722,7 @@ async function handleIngestTrackMerged(
       targetCam,
       targetCamHistory,
       targetWorldPath,
+      targetAttributesJson,
       tsMsInt
     )
     .run();
@@ -706,62 +747,78 @@ async function handleIngestTrackMerged(
     const trackletsRes = await trackletsQuery.all<RebindTrackletRow>();
     reboundRows = trackletsRes.results ?? [];
 
-    const stmts: D1PreparedStatement[] = [];
-    for (const oldGid of allOlds) {
-      stmts.push(
-        env.DB.prepare(
-          `INSERT INTO global_id_aliases (source_global_id, target_global_id, confidence, updated_ts_ms)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(source_global_id) DO UPDATE SET
-             target_global_id = excluded.target_global_id,
-             confidence = excluded.confidence,
-             updated_ts_ms = MAX(global_id_aliases.updated_ts_ms, excluded.updated_ts_ms)`
-        ).bind(oldGid, resolvedTarget, Number.isFinite(confidence) ? confidence : 1.0, tsMsInt)
-      );
-    }
-
-    stmts.push(
-      env.DB.prepare(
-        `UPDATE global_tracks
-         SET merged_into = ?, status = 'merged', updated_ts_ms = MAX(updated_ts_ms, ?)
-         WHERE global_id IN (SELECT value FROM json_each(?))`
-      ).bind(resolvedTarget, tsMsInt, oldsJson)
-    );
-
+    // 1) Rebind the requested tracklets (all on oldGids, or only specificUids)
     if (specificUids && specificUids.length > 0) {
-      stmts.push(
-        env.DB.prepare(
-          `UPDATE closed_tracklets
-           SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
-           WHERE tracklet_uid IN (SELECT value FROM json_each(?))`
-        ).bind(resolvedTarget, tsMsInt, JSON.stringify(specificUids))
-      );
+      await env.DB.prepare(
+        `UPDATE closed_tracklets
+         SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
+         WHERE tracklet_uid IN (SELECT value FROM json_each(?))`
+      )
+        .bind(resolvedTarget, tsMsInt, JSON.stringify(specificUids))
+        .run();
     } else {
-      stmts.push(
-        env.DB.prepare(
-          `UPDATE closed_tracklets
-           SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
-           WHERE global_id IN (SELECT value FROM json_each(?))`
-        ).bind(resolvedTarget, tsMsInt, oldsJson)
-      );
-    }
-
-    stmts.push(
-      env.DB.prepare(
-        `UPDATE alerts
+      await env.DB.prepare(
+        `UPDATE closed_tracklets
          SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
          WHERE global_id IN (SELECT value FROM json_each(?))`
-      ).bind(resolvedTarget, tsMsInt, oldsJson),
-      env.DB.prepare(
-        `UPDATE alerts
-         SET evidence_meta_json = json_set(evidence_meta_json, '$.owner_global_id', ?),
-             updated_ts_ms = MAX(updated_ts_ms, ?)
-         WHERE json_valid(evidence_meta_json)
-           AND json_extract(evidence_meta_json, '$.owner_global_id') IN (SELECT value FROM json_each(?))`
-      ).bind(resolvedTarget, tsMsInt, oldsJson)
-    );
+      )
+        .bind(resolvedTarget, tsMsInt, oldsJson)
+        .run();
+    }
 
-    await env.DB.batch(stmts);
+    // 2) Only retire/alias oldGid and move its alerts once NO tracklets still reference it
+    let fullyMergedOlds = allOlds;
+    if (specificUids && specificUids.length > 0) {
+      const remainingRes = await env.DB.prepare(
+        `SELECT DISTINCT global_id FROM closed_tracklets
+         WHERE global_id IN (SELECT value FROM json_each(?))`
+      )
+        .bind(oldsJson)
+        .all<{ global_id: string }>();
+      const stillReferenced = new Set(
+        (remainingRes.results ?? []).map((row) => row.global_id)
+      );
+      fullyMergedOlds = allOlds.filter((gid) => !stillReferenced.has(gid));
+    }
+
+    if (fullyMergedOlds.length > 0) {
+      const fullyMergedJson = JSON.stringify(fullyMergedOlds);
+      const stmts: D1PreparedStatement[] = [];
+      for (const oldGid of fullyMergedOlds) {
+        stmts.push(
+          env.DB.prepare(
+            `INSERT INTO global_id_aliases (source_global_id, target_global_id, confidence, updated_ts_ms)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(source_global_id) DO UPDATE SET
+               target_global_id = excluded.target_global_id,
+               confidence = excluded.confidence,
+               updated_ts_ms = MAX(global_id_aliases.updated_ts_ms, excluded.updated_ts_ms)`
+          ).bind(oldGid, resolvedTarget, Number.isFinite(confidence) ? confidence : 1.0, tsMsInt)
+        );
+      }
+
+      stmts.push(
+        env.DB.prepare(
+          `UPDATE global_tracks
+           SET merged_into = ?, status = 'merged', updated_ts_ms = MAX(updated_ts_ms, ?)
+           WHERE global_id IN (SELECT value FROM json_each(?))`
+        ).bind(resolvedTarget, tsMsInt, fullyMergedJson),
+        env.DB.prepare(
+          `UPDATE alerts
+           SET global_id = ?, updated_ts_ms = MAX(updated_ts_ms, ?)
+           WHERE global_id IN (SELECT value FROM json_each(?))`
+        ).bind(resolvedTarget, tsMsInt, fullyMergedJson),
+        env.DB.prepare(
+          `UPDATE alerts
+           SET evidence_meta_json = json_set(evidence_meta_json, '$.owner_global_id', ?),
+               updated_ts_ms = MAX(updated_ts_ms, ?)
+           WHERE json_valid(evidence_meta_json)
+             AND json_extract(evidence_meta_json, '$.owner_global_id') IN (SELECT value FROM json_each(?))`
+        ).bind(resolvedTarget, tsMsInt, fullyMergedJson)
+      );
+
+      await env.DB.batch(stmts);
+    }
   }
 
   // Re-sync Vectorize metadata with new target_global_id
@@ -1292,12 +1349,17 @@ async function handleSearchReid(request: Request, env: Env): Promise<Response> {
   );
 
   const hits: ReIDSearchHit[] = [];
+  const aliasCache = new Map<string, string>();
   for (const m of matchList) {
     const dbRow = byVecId.get(m.id);
     const meta = (m.metadata ?? {}) as Record<string, unknown>;
     const rawGid = dbRow?.global_id ?? String(meta.global_id ?? "");
     if (!rawGid) continue;
-    const globalId = await resolveGlobalId(env.DB, rawGid);
+    let globalId = aliasCache.get(rawGid);
+    if (!globalId) {
+      globalId = await resolveGlobalId(env.DB, rawGid);
+      aliasCache.set(rawGid, globalId);
+    }
     const camId = dbRow?.cam_id ?? String(meta.cam_id ?? "");
     const camHistory = parseJsonSafe<string[]>(dbRow?.cam_history_json, []);
     hits.push({

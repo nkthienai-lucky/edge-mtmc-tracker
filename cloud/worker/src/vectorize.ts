@@ -180,8 +180,11 @@ export async function safeVectorizeUpsert(
   if (vectors.length === 0 || !isVectorizeEnabled(env) || !env.VECTORIZE) {
     return false;
   }
+  const chunkSize = 100;
   try {
-    await env.VECTORIZE.upsert(vectors);
+    for (let i = 0; i < vectors.length; i += chunkSize) {
+      await env.VECTORIZE.upsert(vectors.slice(i, i + chunkSize));
+    }
     return true;
   } catch (err) {
     if (isVectorizeRemoteError(err)) {

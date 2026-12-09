@@ -191,6 +191,18 @@ def test_run_cloud_tunnel_token_mode_fails_without_token_or_missing_binary(
     assert no_token.returncode != 0
     assert "TUNNEL_TOKEN" in no_token.stderr
 
+    bad_url = subprocess.run(
+        [str(RUN_TUNNEL_SH), "--local-url", "-malicious-flag"],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert bad_url.returncode != 0
+    assert "http://" in bad_url.stderr
+
 
 def test_deploy_cloudflare_help_and_unknown_flag() -> None:
     for flag in ("--help", "-h"):
@@ -254,6 +266,7 @@ if args[:2] == ["wrangler", "--version"]:
 elif args[:2] == ["wrangler", "whoami"]:
     print("Logged in as test@example.com")
 elif args[:3] == ["wrangler", "d1", "list"]:
+    print("[warn] noisy wrangler prefix")
     print(json.dumps([
         {{"uuid": "00000000-0000-0000-0000-000000000001", "name": "gw-unrelated-db"}},
         {{"uuid": "11111111-2222-3333-4444-555555555555", "name": "edge-mtmc-db"}},

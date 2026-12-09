@@ -102,8 +102,16 @@ parse_json_find_d1_uuid() {
   node -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8").trim();
-const start = raw.search(/[\[{]/);
-const data = JSON.parse(start >= 0 ? raw.slice(start) : raw);
+let data = null;
+const re = /^\s*[\[{]/gm;
+let m;
+while ((m = re.exec(raw)) !== null) {
+  try {
+    data = JSON.parse(raw.slice(m.index));
+    break;
+  } catch {}
+}
+if (data === null) data = JSON.parse(raw);
 const items = Array.isArray(data) ? data : (Array.isArray(data.result) ? data.result : []);
 const found = items.find((item) => item && item.name === process.argv[1]);
 if (found && (found.uuid || found.database_id)) {
@@ -117,8 +125,16 @@ parse_json_has_named_item() {
   node -e '
 const fs = require("fs");
 const raw = fs.readFileSync(0, "utf8").trim();
-const start = raw.search(/[\[{]/);
-const data = JSON.parse(start >= 0 ? raw.slice(start) : raw);
+let data = null;
+const re = /^\s*[\[{]/gm;
+let m;
+while ((m = re.exec(raw)) !== null) {
+  try {
+    data = JSON.parse(raw.slice(m.index));
+    break;
+  } catch {}
+}
+if (data === null) data = JSON.parse(raw);
 const items = Array.isArray(data) ? data : (Array.isArray(data.result) ? data.result : []);
 const found = items.some((item) => item && item.name === process.argv[1]);
 process.stdout.write(found ? "1" : "0");

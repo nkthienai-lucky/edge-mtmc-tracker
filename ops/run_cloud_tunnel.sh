@@ -63,6 +63,11 @@ while [[ "$#" -gt 0 ]]; do
   esac
 done
 
+if [[ "${MODE}" == "quick" ]] && [[ ! "${LOCAL_URL}" =~ ^https?://[^[:space:]]+$ ]]; then
+  echo "Error: --local-url must start with http:// or https://" >&2
+  exit 1
+fi
+
 if ! command -v cloudflared >/dev/null 2>&1; then
   echo "Error: 'cloudflared' is required but not installed in PATH" >&2
   exit 1

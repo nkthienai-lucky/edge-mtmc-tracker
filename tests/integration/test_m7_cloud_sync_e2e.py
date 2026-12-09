@@ -693,16 +693,21 @@ def test_m7_cloud_sync_otlp_and_worker_local_e2e(tmp_path: Path) -> None:
                     assert merged_ev is not None
                     assert await app.state.cloud_sync.flush(timeout_sec=10.0)
 
-                    # Worker GET /api/v1/tracks/global/{source_gid} must resolve to target_gid
+                    # Worker GET /api/v1/tracks/global/{source_gid} must resolve to target_gid with merged cams
                     alias_ok = False
                     deadline = time.monotonic() + 10.0
                     while time.monotonic() < deadline:
                         a_resp = await cloud_client.get(f"/api/v1/tracks/global/{source_gid}")
-                        if a_resp.status_code == 200 and a_resp.json().get("global_id") == target_gid:
-                            alias_ok = True
-                            break
+                        if a_resp.status_code == 200:
+                            a_json = a_resp.json()
+                            if (
+                                a_json.get("global_id") == target_gid
+                                and {"C01", "C02"}.issubset(set(a_json.get("cam_history") or []))
+                            ):
+                                alias_ok = True
+                                break
                         await asyncio.sleep(0.1)
-                    assert alias_ok, "Merged track alias did not resolve to target_gid in Worker D1"
+                    assert alias_ok, "Merged track alias or cam_history did not resolve to target_gid in Worker D1"
 
                     # 7) Phase 4: Operator Bearer PATCH /api/v1/alerts/:id
                     assert (

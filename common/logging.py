@@ -35,15 +35,17 @@ def _is_plausible_basic_token(token: str) -> bool:
         return False
     if len(token) >= 4 and token.endswith("="):
         return True
-    if len(token) >= 8:
-        if _BASIC_DIGIT_OR_SYM_RE.search(token):
-            return True
+    if len(token) >= 8 and _BASIC_DIGIT_OR_SYM_RE.search(token):
+        return True
+    if len(token) >= 4:
         padded = token + ("=" * ((-len(token)) % 4))
         try:
             decoded = base64.b64decode(padded, validate=True).decode("utf-8")
         except (ValueError, UnicodeDecodeError):
             return False
-        return ":" in decoded
+        if ":" in decoded:
+            user, secret = decoded.split(":", 1)
+            return bool(user and secret)
     return False
 
 
