@@ -466,31 +466,26 @@ impl RustSCTCore {
         let mut closed_events: Vec<ClosedEventOut> = Vec::new();
 
         for (cls_id, (high_dets, low_dets)) in per_class_dets.into_iter().enumerate() {
-            let mut cls_tracks = std::mem::take(&mut self.tracks[cls_id]);
-
-            // Step 2: Predict & CMC-warp every track.
-            for trk in &mut cls_tracks {
-                let is_lost = trk.state == TrackLifecycle::Lost;
-                let (m_pred, c_pred) = self.kalman.predict(trk.mean, trk.cov, is_lost, None)?;
-                if let (true, Some(w)) = (apply_warp, validated_warp) {
-                    let (m_w, c_w) = warp_kalman_state(m_pred, c_pred, w)?;
-                    trk.mean = m_w;
-                    trk.cov = c_w;
-                } else {
-                    trk.mean = m_pred;
-                    trk.cov = c_pred;
-                }
-            }
-
-            // Step 3: Deterministic 4-stage C-BIoU cascade matching.
+            // Step 2 & 3: Predict & CMC-warp into lifecycle buckets without clearing `self.tracks[cls_id]`
+            // until all fallible operations for this class succeed.
             let mut confirmed_active = Vec::new();
             let mut lost_tracks = Vec::new();
             let mut unconfirmed_tracks = Vec::new();
-            for trk in cls_tracks {
-                match trk.state {
-                    TrackLifecycle::Tracked => confirmed_active.push(trk),
-                    TrackLifecycle::Lost => lost_tracks.push(trk),
-                    TrackLifecycle::Tentative => unconfirmed_tracks.push(trk),
+            for trk in &self.tracks[cls_id] {
+                let is_lost = trk.state == TrackLifecycle::Lost;
+                let (m_pred, c_pred) = self.kalman.predict(trk.mean, trk.cov, is_lost, None)?;
+                let (mean, cov) = if let (true, Some(w)) = (apply_warp, validated_warp) {
+                    warp_kalman_state(m_pred, c_pred, w)?
+                } else {
+                    (m_pred, c_pred)
+                };
+                let mut next_trk = trk.clone();
+                next_trk.mean = mean;
+                next_trk.cov = cov;
+                match next_trk.state {
+                    TrackLifecycle::Tracked => confirmed_active.push(next_trk),
+                    TrackLifecycle::Lost => lost_tracks.push(next_trk),
+                    TrackLifecycle::Tentative => unconfirmed_tracks.push(next_trk),
                 }
             }
 

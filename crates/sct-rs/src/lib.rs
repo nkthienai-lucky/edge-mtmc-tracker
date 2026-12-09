@@ -101,7 +101,7 @@ fn has_bool_element(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
 }
 
 fn extract_finite_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<f64> {
-    if is_bool_scalar(obj) {
+    if has_bool_element(obj)? {
         return Err(PyTypeError::new_err(format!(
             "{name} must be a finite float, got boolean"
         )));
@@ -124,8 +124,10 @@ fn extract_bool_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<bool> {
     obj.is_truthy()
 }
 
+const I64_MAX_BOUND_F64: f64 = 9223372036854775808.0;
+
 fn extract_i64_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
-    if is_bool_scalar(obj) {
+    if has_bool_element(obj)? {
         return Err(PyTypeError::new_err(format!(
             "{name} must be an integer, got boolean"
         )));
@@ -141,7 +143,7 @@ fn extract_i64_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
                 "{name} must be an integer, got {fv}"
             )));
         }
-        if fv < (i64::MIN as f64) || fv > (i64::MAX as f64) {
+        if fv < (i64::MIN as f64) || fv >= I64_MAX_BOUND_F64 {
             return Err(PyValueError::new_err(format!(
                 "{name} is out of i64 range"
             )));
@@ -149,6 +151,64 @@ fn extract_i64_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
         return Ok(fv as i64);
     }
     Err(PyTypeError::new_err(format!("{name} must be an integer")))
+}
+
+struct StrictF64(f64);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictF64 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(extract_finite_f64(&obj, "argument")?))
+    }
+}
+
+struct StrictOptF64(Option<f64>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictOptF64 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        if obj.is_none() {
+            Ok(Self(None))
+        } else {
+            Ok(Self(Some(extract_finite_f64(&obj, "argument")?)))
+        }
+    }
+}
+
+struct StrictBool(bool);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictBool {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(extract_bool_strict(&obj, "argument")?))
+    }
+}
+
+struct StrictI64(i64);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictI64 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        Ok(Self(extract_i64_strict(&obj, "argument")?))
+    }
+}
+
+struct StrictOptI64(Option<i64>);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for StrictOptI64 {
+    type Error = PyErr;
+
+    fn extract(obj: Borrowed<'a, 'py, PyAny>) -> Result<Self, Self::Error> {
+        if obj.is_none() {
+            Ok(Self(None))
+        } else {
+            Ok(Self(Some(extract_i64_strict(&obj, "argument")?)))
+        }
+    }
 }
 
 fn to_f64_ndarray<'py>(
@@ -503,22 +563,18 @@ fn compute_iou_matrix<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (boxes_a, boxes_b, beta=None))]
+#[pyo3(signature = (boxes_a, boxes_b, beta = StrictF64(0.0)))]
 fn compute_biou_matrix<'py>(
     py: Python<'py>,
     boxes_a: &Bound<'py, PyAny>,
     boxes_b: &Bound<'py, PyAny>,
-    beta: Option<&Bound<'py, PyAny>>,
+    beta: StrictF64,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     let a = extract_boxes_nx4(py, boxes_a, "boxes_a")?;
     let b = extract_boxes_nx4(py, boxes_b, "boxes_b")?;
-    let beta_val = match beta {
-        None => 0.0,
-        Some(obj) => extract_finite_f64(obj, "beta")?,
-    };
     let n = a.len();
     let m = b.len();
-    let data = cbiou::compute_biou_matrix(&a, &b, beta_val).map_err(PyValueError::new_err)?;
+    let data = cbiou::compute_biou_matrix(&a, &b, beta.0).map_err(PyValueError::new_err)?;
     let arr = Array2::from_shape_vec((n, m), data)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
@@ -529,49 +585,33 @@ fn compute_size_ratio_rejection<'py>(
     py: Python<'py>,
     boxes_a: &Bound<'py, PyAny>,
     boxes_b: &Bound<'py, PyAny>,
-    size_ratio_max: &Bound<'py, PyAny>,
+    size_ratio_max: StrictOptF64,
 ) -> PyResult<Bound<'py, PyArray2<bool>>> {
     let a = extract_boxes_nx4(py, boxes_a, "boxes_a")?;
     let b = extract_boxes_nx4(py, boxes_b, "boxes_b")?;
-    let limit = if size_ratio_max.is_none() {
-        None
-    } else {
-        Some(extract_finite_f64(size_ratio_max, "size_ratio_max")?)
-    };
     let n = a.len();
     let m = b.len();
-    let data = cbiou::compute_size_ratio_rejection(&a, &b, limit).map_err(PyValueError::new_err)?;
+    let data = cbiou::compute_size_ratio_rejection(&a, &b, size_ratio_max.0)
+        .map_err(PyValueError::new_err)?;
     let arr = Array2::from_shape_vec((n, m), data)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
 }
 
 #[pyfunction]
-#[pyo3(signature = (boxes_a, boxes_b, beta=None, min_biou=None, size_ratio_max=None))]
+#[pyo3(signature = (boxes_a, boxes_b, beta = StrictF64(0.0), min_biou = StrictF64(0.20), size_ratio_max = StrictOptF64(Some(2.5))))]
 fn linear_match<'py>(
     py: Python<'py>,
     boxes_a: &Bound<'py, PyAny>,
     boxes_b: &Bound<'py, PyAny>,
-    beta: Option<&Bound<'py, PyAny>>,
-    min_biou: Option<&Bound<'py, PyAny>>,
-    size_ratio_max: Option<&Bound<'py, PyAny>>,
+    beta: StrictF64,
+    min_biou: StrictF64,
+    size_ratio_max: StrictOptF64,
 ) -> PyResult<PyMatchOutput> {
     let a = extract_boxes_nx4(py, boxes_a, "boxes_a")?;
     let b = extract_boxes_nx4(py, boxes_b, "boxes_b")?;
-    let beta_val = match beta {
-        None => 0.0,
-        Some(obj) => extract_finite_f64(obj, "beta")?,
-    };
-    let min_biou_val = match min_biou {
-        None => 0.20,
-        Some(obj) => extract_finite_f64(obj, "min_biou")?,
-    };
-    let ratio_val = match size_ratio_max {
-        None => Some(2.5),
-        Some(obj) if obj.is_none() => None,
-        Some(obj) => Some(extract_finite_f64(obj, "size_ratio_max")?),
-    };
-    cbiou::linear_match(&a, &b, beta_val, min_biou_val, ratio_val).map_err(PyValueError::new_err)
+    cbiou::linear_match(&a, &b, beta.0, min_biou.0, size_ratio_max.0)
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
@@ -598,61 +638,42 @@ pub struct PyKalmanEngine {
 impl PyKalmanEngine {
     #[new]
     #[pyo3(signature = (
-        use_nsa_kalman=None,
-        nsa_alpha_min=None,
-        nsa_alpha_max=None,
-        coasting_velocity_damping=None,
-        sigma_p=None,
-        sigma_s=None,
-        sigma_qp=None,
-        sigma_qs=None,
-        sigma_qv=None,
-        sigma_qvs=None
+        use_nsa_kalman = StrictBool(true),
+        nsa_alpha_min = StrictF64(0.15),
+        nsa_alpha_max = StrictF64(4.0),
+        coasting_velocity_damping = StrictF64(0.5),
+        sigma_p = StrictF64(0.05),
+        sigma_s = StrictF64(0.05),
+        sigma_qp = StrictF64(0.05),
+        sigma_qs = StrictF64(0.05),
+        sigma_qv = StrictF64(0.00625),
+        sigma_qvs = StrictF64(0.00625)
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
-        use_nsa_kalman: Option<&Bound<'_, PyAny>>,
-        nsa_alpha_min: Option<&Bound<'_, PyAny>>,
-        nsa_alpha_max: Option<&Bound<'_, PyAny>>,
-        coasting_velocity_damping: Option<&Bound<'_, PyAny>>,
-        sigma_p: Option<&Bound<'_, PyAny>>,
-        sigma_s: Option<&Bound<'_, PyAny>>,
-        sigma_qp: Option<&Bound<'_, PyAny>>,
-        sigma_qs: Option<&Bound<'_, PyAny>>,
-        sigma_qv: Option<&Bound<'_, PyAny>>,
-        sigma_qvs: Option<&Bound<'_, PyAny>>,
+        use_nsa_kalman: StrictBool,
+        nsa_alpha_min: StrictF64,
+        nsa_alpha_max: StrictF64,
+        coasting_velocity_damping: StrictF64,
+        sigma_p: StrictF64,
+        sigma_s: StrictF64,
+        sigma_qp: StrictF64,
+        sigma_qs: StrictF64,
+        sigma_qv: StrictF64,
+        sigma_qvs: StrictF64,
     ) -> PyResult<Self> {
-        let mut cfg = KalmanConfig::default();
-        if let Some(v) = use_nsa_kalman {
-            cfg.use_nsa_kalman = extract_bool_strict(v, "use_nsa_kalman")?;
-        }
-        if let Some(v) = nsa_alpha_min {
-            cfg.nsa_alpha_min = extract_finite_f64(v, "nsa_alpha_min")?;
-        }
-        if let Some(v) = nsa_alpha_max {
-            cfg.nsa_alpha_max = extract_finite_f64(v, "nsa_alpha_max")?;
-        }
-        if let Some(v) = coasting_velocity_damping {
-            cfg.coasting_velocity_damping = extract_finite_f64(v, "coasting_velocity_damping")?;
-        }
-        if let Some(v) = sigma_p {
-            cfg.sigma_p = extract_finite_f64(v, "sigma_p")?;
-        }
-        if let Some(v) = sigma_s {
-            cfg.sigma_s = extract_finite_f64(v, "sigma_s")?;
-        }
-        if let Some(v) = sigma_qp {
-            cfg.sigma_qp = extract_finite_f64(v, "sigma_qp")?;
-        }
-        if let Some(v) = sigma_qs {
-            cfg.sigma_qs = extract_finite_f64(v, "sigma_qs")?;
-        }
-        if let Some(v) = sigma_qv {
-            cfg.sigma_qv = extract_finite_f64(v, "sigma_qv")?;
-        }
-        if let Some(v) = sigma_qvs {
-            cfg.sigma_qvs = extract_finite_f64(v, "sigma_qvs")?;
-        }
+        let cfg = KalmanConfig {
+            use_nsa_kalman: use_nsa_kalman.0,
+            nsa_alpha_min: nsa_alpha_min.0,
+            nsa_alpha_max: nsa_alpha_max.0,
+            coasting_velocity_damping: coasting_velocity_damping.0,
+            sigma_p: sigma_p.0,
+            sigma_s: sigma_s.0,
+            sigma_qp: sigma_qp.0,
+            sigma_qs: sigma_qs.0,
+            sigma_qv: sigma_qv.0,
+            sigma_qvs: sigma_qvs.0,
+        };
         let engine = KalmanEngine::new(cfg).map_err(PyValueError::new_err)?;
         Ok(Self { engine })
     }
@@ -667,52 +688,39 @@ impl PyKalmanEngine {
         mean_cov_to_py(py, m, c)
     }
 
-    #[pyo3(signature = (mean, cov, is_lost=None, coasting_velocity_damping=None))]
+    #[pyo3(signature = (mean, cov, is_lost = StrictBool(false), coasting_velocity_damping = StrictOptF64(None)))]
     fn predict<'py>(
         &self,
         py: Python<'py>,
         mean: &Bound<'py, PyAny>,
         cov: &Bound<'py, PyAny>,
-        is_lost: Option<&Bound<'py, PyAny>>,
-        coasting_velocity_damping: Option<&Bound<'py, PyAny>>,
+        is_lost: StrictBool,
+        coasting_velocity_damping: StrictOptF64,
     ) -> PyResult<PyMeanCov<'py>> {
         let m = extract_vec8(py, mean, "mean")?;
         let c = extract_cov_8x8(py, cov, "cov")?;
-        let lost_flag = match is_lost {
-            None => false,
-            Some(v) => extract_bool_strict(v, "is_lost")?,
-        };
-        let damping = match coasting_velocity_damping {
-            None => None,
-            Some(v) if v.is_none() => None,
-            Some(v) => Some(extract_finite_f64(v, "coasting_velocity_damping")?),
-        };
         let (m_out, c_out) = self
             .engine
-            .predict(m, c, lost_flag, damping)
+            .predict(m, c, is_lost.0, coasting_velocity_damping.0)
             .map_err(PyValueError::new_err)?;
         mean_cov_to_py(py, m_out, c_out)
     }
 
-    #[pyo3(signature = (mean, cov, z_xc_yc_w_h, conf=None))]
+    #[pyo3(signature = (mean, cov, z_xc_yc_w_h, conf = StrictF64(1.0)))]
     fn update<'py>(
         &self,
         py: Python<'py>,
         mean: &Bound<'py, PyAny>,
         cov: &Bound<'py, PyAny>,
         z_xc_yc_w_h: &Bound<'py, PyAny>,
-        conf: Option<&Bound<'py, PyAny>>,
+        conf: StrictF64,
     ) -> PyResult<PyMeanCov<'py>> {
         let m = extract_vec8(py, mean, "mean")?;
         let c = extract_cov_8x8(py, cov, "cov")?;
         let z = extract_vec4(py, z_xc_yc_w_h, "z_xc_yc_w_h")?;
-        let conf_val = match conf {
-            None => 1.0,
-            Some(v) => extract_finite_f64(v, "conf")?,
-        };
         let (m_out, c_out) = self
             .engine
-            .update(m, c, z, conf_val)
+            .update(m, c, z, conf.0)
             .map_err(PyValueError::new_err)?;
         mean_cov_to_py(py, m_out, c_out)
     }
@@ -757,157 +765,107 @@ pub struct PyRustSCTCore {
 impl PyRustSCTCore {
     #[new]
     #[pyo3(signature = (
-        conf_low=None,
-        track_activation_threshold=None,
-        high_conf_det_threshold=None,
-        minimum_consecutive_frames=None,
-        frame_rate=None,
-        lost_track_buffer=None,
-        buffer_seconds=None,
-        cbiou_beta1=None,
-        cbiou_beta2=None,
-        size_ratio_max=None,
-        stage1_iou_threshold=None,
-        stage2_iou_threshold=None,
-        stage3_iou_threshold=None,
-        tentative_iou_threshold=None,
-        occlusion_iou_threshold=None,
-        use_nsa_kalman=None,
-        nsa_alpha_min=None,
-        nsa_alpha_max=None,
-        coasting_velocity_damping=None,
-        sigma_p=None,
-        sigma_s=None,
-        sigma_qp=None,
-        sigma_qs=None,
-        sigma_qv=None,
-        sigma_qvs=None
+        conf_low = StrictF64(0.15),
+        track_activation_threshold = StrictF64(0.55),
+        high_conf_det_threshold = StrictF64(0.55),
+        minimum_consecutive_frames = StrictI64(3),
+        frame_rate = StrictF64(30.0),
+        lost_track_buffer = StrictOptI64(None),
+        buffer_seconds = StrictOptF64(None),
+        cbiou_beta1 = StrictF64(0.50),
+        cbiou_beta2 = StrictF64(0.85),
+        size_ratio_max = StrictOptF64(Some(2.5)),
+        stage1_iou_threshold = StrictF64(0.20),
+        stage2_iou_threshold = StrictF64(0.15),
+        stage3_iou_threshold = StrictF64(0.20),
+        tentative_iou_threshold = StrictF64(0.20),
+        occlusion_iou_threshold = StrictF64(0.30),
+        use_nsa_kalman = StrictBool(true),
+        nsa_alpha_min = StrictF64(0.15),
+        nsa_alpha_max = StrictF64(4.0),
+        coasting_velocity_damping = StrictF64(0.5),
+        sigma_p = StrictF64(0.05),
+        sigma_s = StrictF64(0.05),
+        sigma_qp = StrictF64(0.05),
+        sigma_qs = StrictF64(0.05),
+        sigma_qv = StrictF64(0.00625),
+        sigma_qvs = StrictF64(0.00625)
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
-        conf_low: Option<&Bound<'_, PyAny>>,
-        track_activation_threshold: Option<&Bound<'_, PyAny>>,
-        high_conf_det_threshold: Option<&Bound<'_, PyAny>>,
-        minimum_consecutive_frames: Option<&Bound<'_, PyAny>>,
-        frame_rate: Option<&Bound<'_, PyAny>>,
-        lost_track_buffer: Option<&Bound<'_, PyAny>>,
-        buffer_seconds: Option<&Bound<'_, PyAny>>,
-        cbiou_beta1: Option<&Bound<'_, PyAny>>,
-        cbiou_beta2: Option<&Bound<'_, PyAny>>,
-        size_ratio_max: Option<&Bound<'_, PyAny>>,
-        stage1_iou_threshold: Option<&Bound<'_, PyAny>>,
-        stage2_iou_threshold: Option<&Bound<'_, PyAny>>,
-        stage3_iou_threshold: Option<&Bound<'_, PyAny>>,
-        tentative_iou_threshold: Option<&Bound<'_, PyAny>>,
-        occlusion_iou_threshold: Option<&Bound<'_, PyAny>>,
-        use_nsa_kalman: Option<&Bound<'_, PyAny>>,
-        nsa_alpha_min: Option<&Bound<'_, PyAny>>,
-        nsa_alpha_max: Option<&Bound<'_, PyAny>>,
-        coasting_velocity_damping: Option<&Bound<'_, PyAny>>,
-        sigma_p: Option<&Bound<'_, PyAny>>,
-        sigma_s: Option<&Bound<'_, PyAny>>,
-        sigma_qp: Option<&Bound<'_, PyAny>>,
-        sigma_qs: Option<&Bound<'_, PyAny>>,
-        sigma_qv: Option<&Bound<'_, PyAny>>,
-        sigma_qvs: Option<&Bound<'_, PyAny>>,
+        conf_low: StrictF64,
+        track_activation_threshold: StrictF64,
+        high_conf_det_threshold: StrictF64,
+        minimum_consecutive_frames: StrictI64,
+        frame_rate: StrictF64,
+        lost_track_buffer: StrictOptI64,
+        buffer_seconds: StrictOptF64,
+        cbiou_beta1: StrictF64,
+        cbiou_beta2: StrictF64,
+        size_ratio_max: StrictOptF64,
+        stage1_iou_threshold: StrictF64,
+        stage2_iou_threshold: StrictF64,
+        stage3_iou_threshold: StrictF64,
+        tentative_iou_threshold: StrictF64,
+        occlusion_iou_threshold: StrictF64,
+        use_nsa_kalman: StrictBool,
+        nsa_alpha_min: StrictF64,
+        nsa_alpha_max: StrictF64,
+        coasting_velocity_damping: StrictF64,
+        sigma_p: StrictF64,
+        sigma_s: StrictF64,
+        sigma_qp: StrictF64,
+        sigma_qs: StrictF64,
+        sigma_qv: StrictF64,
+        sigma_qvs: StrictF64,
     ) -> PyResult<Self> {
-        let mut cfg = TrackerConfig::default();
-        if let Some(v) = conf_low {
-            cfg.conf_low = extract_finite_f64(v, "conf_low")?;
+        if minimum_consecutive_frames.0 < 1 {
+            return Err(PyValueError::new_err(format!(
+                "minimum_consecutive_frames must be >= 1, got {}",
+                minimum_consecutive_frames.0
+            )));
         }
-        if let Some(v) = track_activation_threshold {
-            cfg.track_activation_threshold = extract_finite_f64(v, "track_activation_threshold")?;
-        }
-        if let Some(v) = high_conf_det_threshold {
-            cfg.high_conf_det_threshold = extract_finite_f64(v, "high_conf_det_threshold")?;
-        }
-        if let Some(v) = minimum_consecutive_frames {
-            let iv = extract_i64_strict(v, "minimum_consecutive_frames")?;
-            if iv < 1 {
-                return Err(PyValueError::new_err(format!(
-                    "minimum_consecutive_frames must be >= 1, got {iv}"
-                )));
-            }
-            cfg.minimum_consecutive_frames = iv as usize;
-        }
-        if let Some(v) = frame_rate {
-            cfg.frame_rate = extract_finite_f64(v, "frame_rate")?;
-        }
-        if let Some(v) = lost_track_buffer {
-            if !v.is_none() {
-                let iv = extract_i64_strict(v, "lost_track_buffer")?;
+        let ltb = match lost_track_buffer.0 {
+            None => None,
+            Some(iv) => {
                 if iv < 0 {
                     return Err(PyValueError::new_err(format!(
                         "lost_track_buffer must be >= 0, got {iv}"
                     )));
                 }
-                cfg.lost_track_buffer = Some(iv as usize);
+                Some(iv as usize)
             }
-        }
-        if let Some(v) = buffer_seconds {
-            if !v.is_none() {
-                cfg.buffer_seconds = Some(extract_finite_f64(v, "buffer_seconds")?);
-            }
-        }
-        if let Some(v) = cbiou_beta1 {
-            cfg.cbiou_beta1 = extract_finite_f64(v, "cbiou_beta1")?;
-        }
-        if let Some(v) = cbiou_beta2 {
-            cfg.cbiou_beta2 = extract_finite_f64(v, "cbiou_beta2")?;
-        }
-        if let Some(v) = size_ratio_max {
-            cfg.size_ratio_max = if v.is_none() {
-                None
-            } else {
-                Some(extract_finite_f64(v, "size_ratio_max")?)
-            };
-        }
-        if let Some(v) = stage1_iou_threshold {
-            cfg.stage1_iou_threshold = extract_finite_f64(v, "stage1_iou_threshold")?;
-        }
-        if let Some(v) = stage2_iou_threshold {
-            cfg.stage2_iou_threshold = extract_finite_f64(v, "stage2_iou_threshold")?;
-        }
-        if let Some(v) = stage3_iou_threshold {
-            cfg.stage3_iou_threshold = extract_finite_f64(v, "stage3_iou_threshold")?;
-        }
-        if let Some(v) = tentative_iou_threshold {
-            cfg.tentative_iou_threshold = extract_finite_f64(v, "tentative_iou_threshold")?;
-        }
-        if let Some(v) = occlusion_iou_threshold {
-            cfg.occlusion_iou_threshold = extract_finite_f64(v, "occlusion_iou_threshold")?;
-        }
-        if let Some(v) = use_nsa_kalman {
-            cfg.kalman.use_nsa_kalman = extract_bool_strict(v, "use_nsa_kalman")?;
-        }
-        if let Some(v) = nsa_alpha_min {
-            cfg.kalman.nsa_alpha_min = extract_finite_f64(v, "nsa_alpha_min")?;
-        }
-        if let Some(v) = nsa_alpha_max {
-            cfg.kalman.nsa_alpha_max = extract_finite_f64(v, "nsa_alpha_max")?;
-        }
-        if let Some(v) = coasting_velocity_damping {
-            cfg.kalman.coasting_velocity_damping =
-                extract_finite_f64(v, "coasting_velocity_damping")?;
-        }
-        if let Some(v) = sigma_p {
-            cfg.kalman.sigma_p = extract_finite_f64(v, "sigma_p")?;
-        }
-        if let Some(v) = sigma_s {
-            cfg.kalman.sigma_s = extract_finite_f64(v, "sigma_s")?;
-        }
-        if let Some(v) = sigma_qp {
-            cfg.kalman.sigma_qp = extract_finite_f64(v, "sigma_qp")?;
-        }
-        if let Some(v) = sigma_qs {
-            cfg.kalman.sigma_qs = extract_finite_f64(v, "sigma_qs")?;
-        }
-        if let Some(v) = sigma_qv {
-            cfg.kalman.sigma_qv = extract_finite_f64(v, "sigma_qv")?;
-        }
-        if let Some(v) = sigma_qvs {
-            cfg.kalman.sigma_qvs = extract_finite_f64(v, "sigma_qvs")?;
-        }
+        };
+
+        let cfg = TrackerConfig {
+            conf_low: conf_low.0,
+            track_activation_threshold: track_activation_threshold.0,
+            high_conf_det_threshold: high_conf_det_threshold.0,
+            minimum_consecutive_frames: minimum_consecutive_frames.0 as usize,
+            frame_rate: frame_rate.0,
+            lost_track_buffer: ltb,
+            buffer_seconds: buffer_seconds.0,
+            cbiou_beta1: cbiou_beta1.0,
+            cbiou_beta2: cbiou_beta2.0,
+            size_ratio_max: size_ratio_max.0,
+            stage1_iou_threshold: stage1_iou_threshold.0,
+            stage2_iou_threshold: stage2_iou_threshold.0,
+            stage3_iou_threshold: stage3_iou_threshold.0,
+            tentative_iou_threshold: tentative_iou_threshold.0,
+            occlusion_iou_threshold: occlusion_iou_threshold.0,
+            kalman: KalmanConfig {
+                use_nsa_kalman: use_nsa_kalman.0,
+                nsa_alpha_min: nsa_alpha_min.0,
+                nsa_alpha_max: nsa_alpha_max.0,
+                coasting_velocity_damping: coasting_velocity_damping.0,
+                sigma_p: sigma_p.0,
+                sigma_s: sigma_s.0,
+                sigma_qp: sigma_qp.0,
+                sigma_qs: sigma_qs.0,
+                sigma_qv: sigma_qv.0,
+                sigma_qvs: sigma_qvs.0,
+            },
+        };
 
         let core = RustSCTCore::new(cfg).map_err(PyValueError::new_err)?;
         Ok(Self { core })
