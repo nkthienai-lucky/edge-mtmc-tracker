@@ -86,7 +86,30 @@ services:
       OPENAI_COMPAT_API_KEY: ${OPENAI_COMPAT_API_KEY:-}
       PRIVACY_MODE: ${PRIVACY_MODE:-strict}
       ALLOW_PUBLIC_DEMO_VERIFIER: ${ALLOW_PUBLIC_DEMO_VERIFIER:-false}
+      CLOUD_SYNC_URL: ${CLOUD_SYNC_URL:-}
+      CLOUD_SYNC_SECRET: ${CLOUD_SYNC_SECRET:-}
+      CLOUD_SYNC_CROP_ENABLED: ${CLOUD_SYNC_CROP_ENABLED:-true}
+      CLOUD_SYNC_MAX_CROP_BYTES: ${CLOUD_SYNC_MAX_CROP_BYTES:-65536}
+      GRAFANA_OTLP_ENDPOINT: ${GRAFANA_OTLP_ENDPOINT:-}
+      GRAFANA_INSTANCE_ID: ${GRAFANA_INSTANCE_ID:-}
+      GRAFANA_API_TOKEN: ${GRAFANA_API_TOKEN:-}
+      GRAFANA_OTLP_INTERVAL_SEC: ${GRAFANA_OTLP_INTERVAL_SEC:-15}
     mem_limit: 2g
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Optional Cloudflare Tunnel sidecar for secure remote UI + go2rtc live stream access.
+  # Run with both profiles: docker compose --profile central --profile cloud up -d
+  # Configure the tunnel ingress in Cloudflare Zero Trust to point to http://central-mtmc:8000
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.0
+    profiles: ["cloud"]
+    depends_on:
+      - central-mtmc
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: "${CLOUDFLARE_TUNNEL_TOKEN:-}"
+      NO_AUTOUPDATE: "true"
     restart: unless-stopped
     logging: *default-logging
 
