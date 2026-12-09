@@ -2,20 +2,20 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
-> **Trạng thái:** `M4 — Edge TensorRT (FP16/INT8) & 4-Stream Batched NVDEC Simulation Complete (M5 Pending)` (đã hoàn tất môi trường `Python 3.12 (uv)` trên `RTX 5060 sm_120`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` trên `Synthehicle`, và **M4 TensorRT `10.16.1.11` `FP16` + 4-Stream `FFmpeg NVDEC` Live Soak 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`): `29.50 FPS/stream`, Peak VRAM `1,481.56 MiB`, Wire `8.30 KB/s/cam`, Central Keyframe `P95 = 18.00 ms`, 4/4 integration tests passed**; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
+> **Trạng thái:** `M5 — Smart City Rules, Dual-Rate MOD & Demo UI Complete (All M0–M5 v1 Milestones Complete)` (đã hoàn tất môi trường `Python 3.12 (uv)` trên `RTX 5060 sm_120`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` trên `Synthehicle`, **M4 TensorRT `10.16.1.11` `FP16` + 4-Stream `FFmpeg NVDEC` Live Soak 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`): `29.50 FPS/stream`, Peak VRAM `1,481.56 MiB`, Wire `8.30 KB/s/cam`, Central Keyframe `P95 = 18.00 ms`**, và **M5 Smart City Rules + `DualRateMOD` + `SQLite WAL` + `WebhookDispatcher` + 2D Tactical Map UI + `Rerun` `.rrd` (`M5_rules_eval.json`, code `git_sha="fe321cf"`): `100.0%` Controlled FA Reduction, `1.0` Recall / `1.0` Cross-Cam Dedup, `906` Dual-Rate MOD Frames, `RuleEngine P95 = 0.2267 ms`, `317` unit + `5/5` live integration tests passed**; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md)).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
 
 ---
 
-## Quickstart (M1–M4)
+## Quickstart (M1–M5)
 
 ```bash
 # 1. Cài đặt môi trường Python 3.12 qua uv & chạy unit tests
 uv sync
 .venv/bin/pytest tests/unit -q
 
-# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream + Qdrant + Central MTMC (Docker CPU)
+# 2. Khởi chạy hạ tầng MediaMTX + NATS JetStream + Qdrant + Central MTMC (Docker CPU, có 2D Tactical Map UI tại http://127.0.0.1:8000/ui)
 docker compose -p ops -f ops/docker-compose.yml --profile central up -d
 
 # 3. Export TensorRT 10.16 engines trên máy đích (RTX 5060 sm_120)
@@ -28,22 +28,26 @@ docker compose -p ops -f ops/docker-compose.yml --profile central up -d
 ./ops/stream_demo.sh --cams 4
 .venv/bin/python -m edge.main --config configs/edge/sim_4cam_trt_fp16.yaml
 
-# 5. Chạy lại SCT/MTMC Ablation (M1–M3) & M4 Edge TensorRT Benchmarks / 15-min Soak + Integration Tests
+# 5. Chạy lại SCT/MTMC Ablation (M1–M3), M4 Edge TRT Benchmarks & M5 Anti-False-Alarm Suite + Rerun .rrd + Integration Tests
 .venv/bin/python -m eval.run_sct_eval --config configs/trackers/e2_cmc_visdrone.yaml
 .venv/bin/python -m eval.run_mtmc_eval --config configs/mtmc/e5_rerank_hac_synthehicle.yaml
 .venv/bin/python -m eval.bench_edge --mode precision --out eval/results/M4_precision.json
 .venv/bin/python -m eval.bench_edge --mode pipeline --out eval/results/M4_pipeline.json
 .venv/bin/python -m eval.bench_edge --mode soak --duration-sec 900 --sample-interval-sec 10 --central-url http://127.0.0.1:8000 --out eval/results/M4_soak_15m.json
+.venv/bin/python eval/bench_rules.py --out-json eval/results/M5_rules_eval.json --strict-gate
+.venv/bin/python eval/export_rerun.py --seq-dir data/prepared/synthehicle/Town01-O-day --rules-config configs/rules/synthehicle_town01_rules.yaml --out-rrd eval/results/M5_town01_demo.rrd --max-frames 400
 .venv/bin/pytest tests/integration -v
 ```
 
-### Tóm tắt kết quả M4 (`RTX 5060 sm_120`, `git_sha="aeb9382"`)
+### Tóm tắt kết quả M4 (`RTX 5060 sm_120`, `git_sha="aeb9382"`) & M5 (`code git_sha="fe321cf"`)
 
-| Hạng mục (`eval/results/M4_*.json`) | Kết quả đo được | Ngưỡng đạt |
+| Hạng mục (`eval/results/M4_*.json` & `M5_*.{json,rrd}`) | Kết quả đo được | Ngưỡng đạt |
 |---|---|---|
-| **Precision Gate (`M4_precision.json`)** | `TRT FP16` VisDrone `HOTA=29.37%` (`+0.83%` vs `FP32 28.54%`); Re-ID cosine `min=0.999770, mean=0.999926`; `INT8`/`INT8-Mixed` (`HOTA=11.83%/15.89%`) bị `CV_MODEL_004` từ chối & fallback về `FP16` | `ΔHOTA <= 1.5%`, `cos >= 0.995` |
-| **Pipeline `B=4` (`M4_pipeline.json`)** | `v1_target` (`NVDEC` + GPU Preprocess + `TRT FP16`): `27.11 FPS/stream` (`108.44` total, `36.79 ms/batch`, `nvdec_fallback_cams=[]`), `max_streams = 216` (`24.0 MiB/stream`) vs `Baseline 67` (`78.67 MiB/stream`) | `nvdec_fallback_cams == []` |
-| **15-min Live 4-Stream Soak (`M4_soak_15m.json`)** | **`29.50 FPS/stream`**, Peak VRAM **`1,481.56 MiB`**, Wire **`8.30 KB/s/cam`**, Central Keyframe **`P95 = 18.00 ms`** (`delta = 13,196`), `rss_stable = true`, `tracks_stable = true` | `>=25 FPS`, `<6,656 MiB`, `<=10 KB/s`, `P95<=50 ms` |
+| **M4 Precision Gate (`M4_precision.json`)** | `TRT FP16` VisDrone `HOTA=29.37%` (`+0.83%` vs `FP32 28.54%`); Re-ID cosine `min=0.999770, mean=0.999926`; `INT8`/`INT8-Mixed` (`HOTA=11.83%/15.89%`) bị `CV_MODEL_004` từ chối & fallback về `FP16` | `ΔHOTA <= 1.5%`, `cos >= 0.995` |
+| **M4 Pipeline `B=4` (`M4_pipeline.json`)** | `v1_target` (`NVDEC` + GPU Preprocess + `TRT FP16`): `27.11 FPS/stream` (`108.44` total, `36.79 ms/batch`, `nvdec_fallback_cams=[]`), `max_streams = 216` (`24.0 MiB/stream`) vs `Baseline 67` (`78.67 MiB/stream`) | `nvdec_fallback_cams == []` |
+| **M4 15-min Live 4-Stream Soak (`M4_soak_15m.json`)** | **`29.50 FPS/stream`**, Peak VRAM **`1,481.56 MiB`**, Wire **`8.30 KB/s/cam`**, Central Keyframe **`P95 = 18.00 ms`** (`delta = 13,196`), `rss_stable = true`, `tracks_stable = true` | `>=25 FPS`, `<6,656 MiB`, `<=10 KB/s`, `P95<=50 ms` |
+| **M5 Controlled 4-Rule Suite (`M5_rules_eval.json`)** | **`episode_false_alarm_reduction_pct = 100.0%`** (`13 -> 0`), **`frame_false_alarm_reduction_pct = 100.0%`** (`1,248 -> 0`), **`true_event_recall = 1.0`** (`5/5`), **`cross_cam_dedup_rate = 1.0`** (`5/5`), `rule_eval` **`P95 = 0.2267 ms`** (`n=9,527`) | `>=70%`, `>=0.95`, `=1.0`, `P95<=5.0 ms` |
+| **M5 `DualRateMOD` & `Town01-O-day` Replay / `.rrd`** | `DualRateMOD`: **`906`** frames vs single-rate **`5`** (`ghost FA = 0` vs `90`); `Town01-O-day` cached `YOLO11s`+SCT: **`95.73%` ep / `99.93%` fr** (`164 -> 7` alerts); `M5_town01_demo.rrd` (`RRF2`, `532,344` bytes, `400` frames @ `10.0 FPS`) | `>=750` frames, `RRF2` valid |
 
 ---
 
