@@ -292,6 +292,11 @@ def test_associator_mark_closed_returns_copied_summary_and_respects_expected_uid
     )
     uid1 = assoc.snapshot_tracklet_summary("C01", 1).tracklet_instance_uid  # type: ignore[union-attr]
 
+    # Invalid end_ts_ms must fail before popping _active_uid or closing inst
+    with pytest.raises(ValueError, match="end_ts_ms"):
+        assoc.mark_closed("C01", 1, end_ts_ms=-1, expected_uid=uid1)
+    assert assoc.get_global_id("C01", 1) == gid1
+
     # Mismatched expected_uid must NOT close or pop the active tracklet!
     ignored = assoc.mark_closed("C01", 1, end_ts_ms=1500, expected_uid="C01:1#999")
     assert ignored is None
@@ -679,16 +684,17 @@ def test_cloud_sync_wire_hmac_json_and_binary_crop_redaction_and_ordering() -> N
             )
             bridge.enqueue_topology(TopologyResponse(cameras=[], overlap_pairs=[], transition_edges=[]))
 
-            await bridge.flush(timeout_sec=2.0)
+            assert await bridge.flush(timeout_sec=2.0) is True
+            paths = [p for _, p, _, _ in requests_log]
+            assert paths[0] == "/api/v1/ingest/alert"
+            assert paths[1].startswith("/api/v1/ingest/evidence/crop/")
+            assert "/api/v1/ingest/track-closed" in paths
+            assert "/api/v1/ingest/track-merged" in paths
+            assert "/api/v1/ingest/topology" in paths
+            assert bridge.delivered_count == 4
+            assert bridge.failed_count == 0
         finally:
             await bridge.stop()
-
-        paths = [p for _, p, _, _ in requests_log]
-        assert paths[0] == "/api/v1/ingest/alert"
-        assert paths[1].startswith("/api/v1/ingest/evidence/crop/")
-        assert "/api/v1/ingest/track-closed" in paths
-        assert "/api/v1/ingest/track-merged" in paths
-        assert "/api/v1/ingest/topology" in paths
 
         # Crop fetch had ?redact=1 in strict non-public-demo mode
         assert edge_queries == ["http://127.0.0.1:8081/edge/crops/C01/4/99?redact=1"]
@@ -707,8 +713,6 @@ def test_cloud_sync_wire_hmac_json_and_binary_crop_redaction_and_ordering() -> N
         assert len(tc_body["emb_f16_b64"]) == 1368
         decoded = decode_embedding_f16_b64(tc_body["emb_f16_b64"], expected_dim=512)
         assert float(decoded @ _unit_vec(9)) > 0.999
-        assert bridge.delivered_count == 4
-        assert bridge.failed_count == 0
 
     asyncio.run(_run())
 
@@ -751,19 +755,22 @@ def test_cloud_sync_retry_policy_non_retryable_vs_transient_and_crop_resilience(
             await bridge.start()
             try:
                 bridge.enqueue_topology(TopologyResponse())
-                await bridge.flush(timeout_sec=2.0)
+                assert await bridge.flush(timeout_sec=2.0) is True
+                assert cnt[0] == 1, f"Status {sc} must not retry, got {cnt[0]} attempts"
+                assert bridge.failed_count == 1
             finally:
                 await bridge.stop()
-            assert cnt[0] == 1, f"Status {sc} must not retry, got {cnt[0]} attempts"
-            assert bridge.failed_count == 1
 
         asyncio.run(_run_non_retry())
 
-    # Case B: 501 on crop upload after CONFIRMED alert succeeds -> 1 crop attempt, alert stays delivered!
+    # Case B: 501 on crop upload -> 1 crop attempt, r2_enabled=False, subsequent >65_536B crop skipped without POST
     crop_attempts = [0]
+    oversized_jpeg = b"\xff\xd8\xff\xe0" + (b"\x01" * 70_000) + b"\xff\xd9"
 
     def _r2_disabled_crop_handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "127.0.0.1" and request.url.port == 8081:
+            if "/C01/2/" in request.url.path:
+                return httpx.Response(200, content=oversized_jpeg)
             return httpx.Response(200, content=_SAMPLE_JPEG)
         if request.url.path.startswith("/api/v1/ingest/evidence/crop/"):
             crop_attempts[0] += 1
@@ -797,13 +804,33 @@ def test_cloud_sync_retry_policy_non_retryable_vs_transient_and_crop_resilience(
                     evidence_meta={"local_id": 1, "frame_id": 2},
                 )
             )
-            await bridge.flush(timeout_sec=2.0)
+            assert await bridge.flush(timeout_sec=2.0) is True
+            assert crop_attempts[0] == 1
+            assert bridge.delivered_count == 1
+            assert bridge.failed_count == 0
+            assert bridge.r2_enabled is False
+
+            # Subsequent alert with >65_536B crop must skip crop POST while still delivering alert
+            bridge.enqueue_alert(
+                AlertItem(
+                    alert_id="al_r2_skip_large",
+                    rule_type="INTRUSION",
+                    severity="high",
+                    global_id="G2",
+                    cam_id="C01",
+                    zone_id="z1",
+                    state="CONFIRMED",
+                    triggered_ts_ms=30,
+                    confirmed_ts_ms=40,
+                    evidence_meta={"local_id": 2, "frame_id": 3},
+                )
+            )
+            assert await bridge.flush(timeout_sec=2.0) is True
+            assert crop_attempts[0] == 1
+            assert bridge.delivered_count == 2
+            assert bridge.failed_count == 0
         finally:
             await bridge.stop()
-        assert crop_attempts[0] == 1
-        assert bridge.delivered_count == 1
-        assert bridge.failed_count == 0
-        assert bridge.r2_enabled is False
 
     asyncio.run(_run_crop_501())
 
@@ -841,12 +868,12 @@ def test_cloud_sync_retry_policy_non_retryable_vs_transient_and_crop_resilience(
             await bridge.start()
             try:
                 bridge.enqueue_topology(TopologyResponse())
-                await bridge.flush(timeout_sec=2.0)
+                assert await bridge.flush(timeout_sec=2.0) is True
+                assert cnt[0] == 3
+                assert bridge.delivered_count == 1
+                assert bridge.failed_count == 0
             finally:
                 await bridge.stop()
-            assert cnt[0] == 3
-            assert bridge.delivered_count == 1
-            assert bridge.failed_count == 0
 
         asyncio.run(_run_transient())
 
@@ -907,16 +934,78 @@ def test_cloud_sync_retry_policy_non_retryable_vs_transient_and_crop_resilience(
             bridge.enqueue_track_merged(
                 {"source_global_id": "C01:1", "target_global_id": "G1", "ts_ms": 30}
             )
-            await bridge.flush(timeout_sec=2.0)
+            assert await bridge.flush(timeout_sec=2.0) is True
+            assert delivered_paths == [
+                "/api/v1/ingest/alert",
+                "/api/v1/ingest/alert",
+                "/api/v1/ingest/track-merged",
+            ]
+            assert bridge.delivered_count == 2
+            assert bridge.failed_count == 1
         finally:
             await bridge.stop()
 
-        assert delivered_paths == [
-            "/api/v1/ingest/alert",
-            "/api/v1/ingest/alert",
-            "/api/v1/ingest/track-merged",
-        ]
-        assert bridge.delivered_count == 2
-        assert bridge.failed_count == 1
-
     asyncio.run(_run_resilience())
+
+
+def test_cloud_sync_queue_overflow_and_worker_exception_resilience() -> None:
+    delivered: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        delivered.append(request.url.path)
+        return httpx.Response(200, json={"ok": True})
+
+    async def _run() -> None:
+        buf = io.StringIO()
+        logger = StructuredLogger("central.cloud_sync", stream=buf)
+        bridge = CloudSyncBridge(
+            config=CloudSyncConfig(
+                cloud_sync_url="http://127.0.0.1:8787",
+                cloud_sync_secret="secret-overflow",
+                queue_maxsize=2,
+                base_backoff_sec=0.0,
+            ),
+            transport=httpx.MockTransport(_handler),
+            logger=logger,
+        )
+
+        # Bounded queue overflow before start() increments dropped_count cleanly
+        assert bridge.enqueue_topology(TopologyResponse()) is True
+        assert bridge.enqueue_topology(TopologyResponse()) is True
+        assert bridge.enqueue_topology(TopologyResponse()) is False
+        assert bridge.dropped_count == 1
+
+        # Inject unexpected exception on first dispatched item; worker must NOT die
+        orig_dispatch = bridge._dispatch_item
+        calls = [0]
+
+        async def _flaky_dispatch(item: Any) -> None:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise RuntimeError("boom in item 1")
+            await orig_dispatch(item)
+
+        bridge._dispatch_item = _flaky_dispatch  # type: ignore[method-assign]
+        await bridge.start()
+        try:
+            assert await bridge.flush(timeout_sec=2.0) is True
+            assert bridge.failed_count == 1
+            assert bridge.delivered_count == 1
+            assert bridge._worker_task is not None and not bridge._worker_task.done()
+
+            # Enqueue another item after recovery to prove worker loop is still alive
+            assert bridge.enqueue_track_merged(
+                {"source_global_id": "G1", "target_global_id": "G2", "ts_ms": 100}
+            ) is True
+            assert await bridge.flush(timeout_sec=2.0) is True
+            assert bridge.delivered_count == 2
+            assert delivered == [
+                "/api/v1/ingest/topology",
+                "/api/v1/ingest/track-merged",
+            ]
+        finally:
+            await bridge.stop()
+
+        assert "CV_CLOUD_001" in buf.getvalue()
+
+    asyncio.run(_run())

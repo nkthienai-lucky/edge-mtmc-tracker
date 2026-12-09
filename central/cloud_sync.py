@@ -304,15 +304,10 @@ class CloudSyncBridge:
             self._pending.append(item)
             loop = self._loop
             wake_event = self._wake_event
-            drain_event = self._drain_event
 
-        if loop is not None and not loop.is_closed():
-            if drain_event is not None:
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(drain_event.clear)
-            if wake_event is not None:
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(wake_event.set)
+        if loop is not None and not loop.is_closed() and wake_event is not None:
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake_event.set)
         return True
 
     def enqueue_alert(self, alert: AlertItem | Mapping[str, Any]) -> bool:
@@ -395,17 +390,30 @@ class CloudSyncBridge:
 
     async def flush(self, timeout_sec: float = 5.0) -> bool:
         """Wait until all currently queued sync items are processed."""
-        if not self._enabled or self._drain_event is None:
+        if not self._enabled:
             return True
-        with self._buf_lock:
-            if not self._pending and not self._in_flight:
-                return True
-            drain_event = self._drain_event
-        try:
-            await asyncio.wait_for(drain_event.wait(), timeout=timeout_sec)
-            return True
-        except TimeoutError:
-            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, float(timeout_sec))
+        while True:
+            with self._buf_lock:
+                if not self._pending and not self._in_flight:
+                    return True
+                drain_event = self._drain_event
+                wake_event = self._wake_event
+                if drain_event is None:
+                    return False
+                drain_event.clear()
+                if wake_event is not None:
+                    wake_event.set()
+            remaining = deadline - loop.time()
+            if remaining <= 0.0:
+                with self._buf_lock:
+                    return not self._pending and not self._in_flight
+            try:
+                await asyncio.wait_for(drain_event.wait(), timeout=remaining)
+            except TimeoutError:
+                with self._buf_lock:
+                    return not self._pending and not self._in_flight
 
     async def stop(self, timeout_sec: float = 5.0) -> None:
         """Drain pending events, stop the background worker, and close HTTP clients."""
@@ -457,7 +465,18 @@ class CloudSyncBridge:
             if batch:
                 try:
                     for item in batch:
-                        await self._dispatch_item(item)
+                        try:
+                            await self._dispatch_item(item)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:  # noqa: BLE001
+                            with self._buf_lock:
+                                self._failed_count += 1
+                            self._logger.error(
+                                "Unexpected error in CloudSyncBridge worker",
+                                error_code=ErrorCode.CV_CLOUD_001,
+                                context={"kind": item.kind, "error": str(exc)},
+                            )
                 finally:
                     with self._buf_lock:
                         self._in_flight = False

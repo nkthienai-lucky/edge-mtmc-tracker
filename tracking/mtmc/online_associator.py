@@ -985,6 +985,11 @@ class OnlineMTMCAssociator:
         expected_uid: str | None = None,
     ) -> ClosedTrackletSummary | None:
         """Detach active ``(cam_id, local_id)`` and return an immutable closed summary."""
+        end_val = (
+            _validate_int(end_ts_ms, "end_ts_ms", min_value=0)
+            if end_ts_ms is not None
+            else None
+        )
         key = (cam_id, int(local_id))
         with self._lock:
             uid = self._active_uid.get(key)
@@ -997,8 +1002,7 @@ class OnlineMTMCAssociator:
             if inst is None:
                 return None
             inst.is_closed = True
-            if end_ts_ms is not None:
-                end_val = _validate_int(end_ts_ms, "end_ts_ms", min_value=0)
+            if end_val is not None:
                 inst.end_ts_ms = max(inst.end_ts_ms, end_val)
             if inst.global_id is not None:
                 inst.global_id = self._resolve_alias_unlocked(inst.global_id)
