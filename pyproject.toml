@@ -20,6 +20,7 @@ dependencies = [
     "pydantic>=2.9.0",
     "pyyaml>=6.0.2",
     "qdrant-client>=1.12.0",
+    "rerun-sdk>=0.23.0",
     "scipy>=1.14.0",
     "supervision>=0.31.0",
     "tensorrt-cu12>=10.8.0,<11",

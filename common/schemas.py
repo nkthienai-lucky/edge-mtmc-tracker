@@ -320,6 +320,49 @@ class ReIDSearchResponse(BaseModel):
     hits: list[ReIDSearchHit] = Field(default_factory=list)
 
 
+ZoneType = Literal[
+    "no_parking",
+    "restricted_zone",
+    "virtual_fence",
+    "sensitive_zone",
+    "abandon_zone",
+]
+AlertRuleType = Literal[
+    "ILLEGAL_PARKING",
+    "INTRUSION",
+    "LOITERING",
+    "ABANDONED_OBJECT",
+]
+AlertState = Literal["CONFIRMED", "ACKED", "FALSE_POSITIVE", "RESOLVED"]
+AlertAction = Literal["ack", "false_positive"]
+
+
+class ZoneROISchema(BaseModel):
+    """Structural schema for a configured Smart City ROI polygon or virtual fence."""
+
+    zone_id: str = Field(min_length=1)
+    zone_type: ZoneType
+    coord_space: CoordSpace = "world"
+    vertices: list[Point2D]
+    target_classes: list[str] | None = None
+    enabled: bool = True
+    params: dict[str, str | NonBoolInt | FiniteFloat | bool] = Field(default_factory=dict)
+
+
+class CameraROIsUpdateRequest(BaseModel):
+    """Request payload for PUT /api/v1/cameras/{cam_id}/rois."""
+
+    rois: list[ZoneROISchema] = Field(default_factory=list)
+
+
+class CameraROIsUpdateResponse(BaseModel):
+    """Response envelope for PUT /api/v1/cameras/{cam_id}/rois."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    cam_id: str = Field(min_length=1)
+    rois: list[ZoneROISchema] = Field(default_factory=list)
+
+
 class TopologyCameraItem(BaseModel):
     """Camera calibration entry returned by GET /api/v1/cameras/topology."""
 
@@ -327,6 +370,7 @@ class TopologyCameraItem(BaseModel):
     homography_3x3: list[list[FiniteFloat]] | None = None
     ground_z0: FiniteFloat = 0.0
     cam_origin_xyz: list[FiniteFloat] | None = None
+    rois: list[ZoneROISchema] = Field(default_factory=list)
 
 
 class TopologyEdgeItem(BaseModel):
@@ -348,3 +392,63 @@ class TopologyResponse(BaseModel):
     cameras: list[TopologyCameraItem] = Field(default_factory=list)
     overlap_pairs: list[list[str]] = Field(default_factory=list)
     transition_edges: list[TopologyEdgeItem] = Field(default_factory=list)
+
+
+class AlertItem(BaseModel):
+    """Smart City rule alert returned by GET /api/v1/alerts and PATCH responses."""
+
+    alert_id: str = Field(min_length=1)
+    rule_type: AlertRuleType
+    severity: str = Field(min_length=1)
+    global_id: str = Field(min_length=1)
+    cam_id: str = Field(min_length=1)
+    zone_id: str = Field(min_length=1)
+    state: AlertState
+    triggered_ts_ms: NonBoolInt = Field(ge=0)
+    confirmed_ts_ms: NonBoolInt = Field(ge=0)
+    acked_ts_ms: NonBoolInt | None = Field(default=None, ge=0)
+    ack_note: str | None = None
+    dwell_sec: FiniteFloat | None = Field(default=None, ge=0.0)
+    evidence_meta: dict[str, Any] = Field(default_factory=dict)
+
+
+class AlertsListResponse(BaseModel):
+    """Response envelope for GET /api/v1/alerts and candidate evaluations."""
+
+    schema_version: Literal["1.0"] = "1.0"
+    alerts: list[AlertItem] = Field(default_factory=list)
+    total: NonBoolInt = Field(ge=0)
+
+
+class AlertPatchRequest(BaseModel):
+    """Operator acknowledgement / false-positive mark request."""
+
+    action: AlertAction
+    note: str | None = Field(default=None, max_length=500)
+
+
+class AbandonedCandidateItem(BaseModel):
+    """Static foreground blob candidate submitted to POST /api/v1/analytics/candidates."""
+
+    blob_id: str = Field(min_length=1)
+    bbox_xyxy: list[FiniteFloat] = Field(min_length=4, max_length=4)
+    centroid_xy: Point2D
+    foot_xy: Point2D | None = None
+    world_xy: Point2D | None = None
+    coord_space: CoordSpace = "pixel"
+    area_px: FiniteFloat = Field(gt=0.0)
+
+    @field_validator("bbox_xyxy")
+    @classmethod
+    def _validate_bbox_xyxy(cls, value: list[float]) -> list[float]:
+        if value[2] <= value[0] or value[3] <= value[1]:
+            raise ValueError("bbox_xyxy requires x2 > x1 and y2 > y1")
+        return value
+
+
+class AbandonedCandidateBatchRequest(BaseModel):
+    """Batch of static foreground candidates for a camera frame."""
+
+    cam_id: str = Field(min_length=1)
+    ts_ms: NonBoolInt = Field(ge=0)
+    candidates: list[AbandonedCandidateItem] = Field(default_factory=list)

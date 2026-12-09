@@ -67,6 +67,11 @@ wandb/
 eval/cache/
 eval/results/
 eval/tmp/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.rrd
 
 # Docker / Infrastructure Volumes
 ops/data/
