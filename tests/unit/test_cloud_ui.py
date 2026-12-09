@@ -150,10 +150,41 @@ def test_cloud_ui_strict_dom_xss_guards_and_token_hygiene() -> None:
 
     assert len(parser.password_inputs) >= 1, "Expected password input for OPERATOR_API_TOKEN"
     assert not re.search(
-        r"tokenInput\.value\s*=\s*sessionStorage\.getItem",
+        r"\.value\s*=[^;]*sessionStorage\.getItem",
         script_src,
-    ), "Must NEVER auto-fill password input value from sessionStorage on load"
+    ), "Must NEVER auto-fill any input value from sessionStorage"
     assert "Session token active" in html
+
+
+def _extract_js_block(script_src: str, header_pattern: str) -> str:
+    match = re.search(header_pattern, script_src, re.DOTALL)
+    assert match is not None, f"Missing JS block matching: {header_pattern}"
+    start = match.start()
+    brace_start = script_src.find("{", match.end() - 1)
+    assert brace_start != -1, f"Missing opening brace for: {header_pattern}"
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    for idx in range(brace_start, len(script_src)):
+        ch = script_src[idx]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in {'"', "'", "`"}:
+            in_str = ch
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return script_src[start : idx + 1]
+    raise AssertionError(f"Unbalanced braces in JS block: {header_pattern}")
 
 
 def test_cloud_ui_required_endpoints_canvas_evidence_reid_and_mse() -> None:
@@ -173,7 +204,10 @@ def test_cloud_ui_required_endpoints_canvas_evidence_reid_and_mse() -> None:
         "/go2rtc/api/frame.jpeg",
         "sanitizeLiveTunnelUrl",
         "tier2_verdict",
-        "emb_f16_b64",
+        "has_embedding",
+        "tracklet_uid",
+        "alertsRenderSeq",
+        "isConnected",
         "Search Similar",
         "devicePixelRatio",
         "ResizeObserver",
@@ -192,13 +226,7 @@ def test_cloud_ui_required_endpoints_canvas_evidence_reid_and_mse() -> None:
         "Expected Math.max(..., 20.0) world span guard against division-by-zero"
     )
 
-    flush_match = re.search(
-        r"const\s+flushQueue\s*=\s*\(\)\s*=>\s*\{.*?\n\s{8}\};",
-        script_src,
-        re.DOTALL,
-    )
-    assert flush_match is not None, "Expected flushQueue inside MSE stream setup"
-    flush_body = flush_match.group(0)
+    flush_body = _extract_js_block(script_src, r"const\s+flushQueue\s*=\s*\(\)\s*=>\s*\{")
     remove_match = re.search(r"sb\.remove\([^;]+\);\s*return;", flush_body, re.DOTALL)
     append_match = re.search(r"sb\.appendBuffer\(", flush_body)
     assert remove_match is not None, "Expected sb.remove(...); return; in flushQueue"

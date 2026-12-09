@@ -569,15 +569,45 @@ describe("Cloudflare Worker E2E (Miniflare D1 + R2)", () => {
     expect(detailRes.status).toBe(200);
     const detail = (await detailRes.json()) as {
       global_id: string;
-      local_tracklets: Array<{ tracklet_instance_uid: string; emb_f16_b64?: string | null }>;
+      local_tracklets: Array<{
+        tracklet_instance_uid: string;
+        has_embedding?: boolean;
+      }>;
     };
     expect(detail.global_id).toBe("G_FINAL_3");
     expect(detail.local_tracklets.some((t) => t.tracklet_instance_uid === "C01:10:gen1")).toBe(
       true
     );
-    expect(detail.local_tracklets[0].emb_f16_b64).toBe(embA);
+    expect(detail.local_tracklets[0].has_embedding).toBe(true);
+    expect("emb_f16_b64" in detail.local_tracklets[0]).toBe(false);
 
-    // 8. Re-ID search in D1 fallback mode (ENABLE_VECTORIZE=false) via emb_b64 AND embedding[]
+    // 8. Re-ID search in D1 fallback mode (ENABLE_VECTORIZE=false) via tracklet_uid, emb_b64, AND embedding[]
+    const searchUidRes = await mfNoR2.dispatchFetch("http://localhost/api/v1/search/reid", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${OPERATOR_TOKEN}`,
+      },
+      body: JSON.stringify({ tracklet_uid: "C01:10:gen1", top_k: 5, cls_name: "car" }),
+    });
+    expect(searchUidRes.status).toBe(200);
+    const searchUid = (await searchUidRes.json()) as {
+      hits: Array<{ global_id: string; score: number; cam_id: string }>;
+    };
+    expect(searchUid.hits.length).toBeGreaterThanOrEqual(1);
+    expect(searchUid.hits[0].global_id).toBe("G_FINAL_3");
+    expect(searchUid.hits[0].score).toBeGreaterThan(0.99);
+
+    const missingUidRes = await mfNoR2.dispatchFetch("http://localhost/api/v1/search/reid", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${OPERATOR_TOKEN}`,
+      },
+      body: JSON.stringify({ tracklet_uid: "C01:999:missing", top_k: 5 }),
+    });
+    expect(missingUidRes.status).toBe(404);
+
     const searchB64Res = await mfNoR2.dispatchFetch("http://localhost/api/v1/search/reid", {
       method: "POST",
       headers: {

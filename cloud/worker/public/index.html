@@ -1012,6 +1012,7 @@
         viewCoordSpace: "world",
         userTransformedView: false,
         hasAutoFitted: false,
+        alertsRenderSeq: 0,
         evidenceObjectUrls: [],
         liveCamerasOpen: false,
         liveCameraSessions: new Map(),
@@ -1242,27 +1243,38 @@
           .join("/");
       }
 
-      async function loadAuthenticatedCropImage(evidenceKey, imgEl, statusEl) {
+      async function loadAuthenticatedCropImage(evidenceKey, imgEl, statusEl, renderSeq) {
         if (!isValidEvidenceKey(evidenceKey)) {
           statusEl.textContent = "Invalid evidence key";
+          return;
+        }
+        if (renderSeq !== state.alertsRenderSeq || !imgEl.isConnected) {
           return;
         }
         try {
           const res = await fetch("/evidence/" + encodeEvidenceKeyPath(evidenceKey), {
             headers: authHeaders()
           });
+          if (renderSeq !== state.alertsRenderSeq || !imgEl.isConnected) {
+            return;
+          }
           if (!res.ok) {
             statusEl.textContent = "Crop HTTP " + res.status;
             return;
           }
           const blob = await res.blob();
+          if (renderSeq !== state.alertsRenderSeq || !imgEl.isConnected) {
+            return;
+          }
           const objUrl = URL.createObjectURL(blob);
           state.evidenceObjectUrls.push(objUrl);
           imgEl.src = objUrl;
           imgEl.classList.remove("is-hidden");
           statusEl.textContent = evidenceKey;
         } catch (err) {
-          statusEl.textContent = "Crop error: " + err.message;
+          if (renderSeq === state.alertsRenderSeq && imgEl.isConnected) {
+            statusEl.textContent = "Crop error: " + err.message;
+          }
         }
       }
 
@@ -1307,6 +1319,8 @@
       }
 
       function renderAlertsFeed() {
+        state.alertsRenderSeq += 1;
+        const renderSeq = state.alertsRenderSeq;
         revokeAllEvidenceObjectUrls();
         const filtered = state.alerts.filter((item) => {
           if (state.filterRuleType && item.rule_type !== state.filterRuleType) return false;
@@ -1393,7 +1407,7 @@
             evWrap.appendChild(img);
             evWrap.appendChild(caption);
             card.appendChild(evWrap);
-            loadAuthenticatedCropImage(alert.evidence_key, img, caption);
+            loadAuthenticatedCropImage(alert.evidence_key, img, caption, renderSeq);
           }
 
           const actions = el("div", "alert-actions");
@@ -1524,9 +1538,32 @@
           state.reidFilterCams = camsInput.value.trim();
         });
 
+        const manualInput = el("input");
+        manualInput.type = "text";
+        manualInput.placeholder = "optional emb_b64 or [512 floats]";
+        manualInput.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter") {
+            const raw = manualInput.value.trim();
+            if (raw) runManualReidQuery(raw);
+          }
+        });
+        const btnManualSearch = el("button", "", "Search Vector");
+        btnManualSearch.type = "button";
+        btnManualSearch.disabled = state.reidSearching;
+        btnManualSearch.addEventListener("click", () => {
+          const raw = manualInput.value.trim();
+          if (!raw) {
+            showToast("Paste emb_b64 or JSON float array", "error");
+            return;
+          }
+          runManualReidQuery(raw);
+        });
+
         reidToolbar.appendChild(el("span", "kv-label", "Re-ID Filters:"));
         reidToolbar.appendChild(clsInput);
         reidToolbar.appendChild(camsInput);
+        reidToolbar.appendChild(manualInput);
+        reidToolbar.appendChild(btnManualSearch);
         box.appendChild(reidToolbar);
 
         const tracklets = data.local_tracklets || [];
@@ -1552,12 +1589,12 @@
             const btnRow = el("div", "alert-actions");
             const btnSearch = el("button", "btn-primary", "Search Similar (Vectorize / D1)");
             btnSearch.type = "button";
-            btnSearch.disabled = !t.emb_f16_b64 || state.reidSearching;
-            if (!t.emb_f16_b64) {
-              btnSearch.title = "No emb_f16_b64 embedding stored on this tracklet";
+            btnSearch.disabled = !t.has_embedding || state.reidSearching;
+            if (!t.has_embedding) {
+              btnSearch.title = "No stored embedding on this tracklet";
             }
             btnSearch.addEventListener("click", () => {
-              runReidSearch(t.emb_f16_b64);
+              runReidSearch({ trackletUid: t.tracklet_instance_uid });
             });
             btnRow.appendChild(btnSearch);
 
@@ -1710,6 +1747,29 @@
         }
       }
 
+      function clearAuthorizedDataState() {
+        state.topology = { cameras: [] };
+        state.alerts = [];
+        state.tracks = [];
+        state.selectedGlobalId = null;
+        state.selectedInspectorData = null;
+        state.selectedInspectorError = null;
+        state.selectedInspectorOwnerId = null;
+        state.reidSearchResults = null;
+        state.reidSearchError = null;
+        state.reidSearching = false;
+        dom.hudCams.textContent = "Cameras: 0";
+        revokeAllEvidenceObjectUrls();
+        if (state.liveCamerasOpen) {
+          setLiveCamerasOpen(false);
+        }
+        updateCounters();
+        renderAlertsFeed();
+        renderTracksList();
+        renderTrackInspector();
+        drawFrame();
+      }
+
       async function refreshAll(shouldFit) {
         try {
           await Promise.all([
@@ -1721,6 +1781,9 @@
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (msg.includes("401") || msg.includes("CV_CLOUD_UNAUTHORIZED")) {
+            if (!state.uiConfig.cloud_public_read) {
+              clearAuthorizedDataState();
+            }
             setConnStatus("is-warn", "Token Required");
           } else {
             setConnStatus("is-down", "Error");
@@ -1793,9 +1856,27 @@
         }
       }
 
-      async function runReidSearch(embF16B64) {
-        if (!embF16B64) {
-          showToast("Tracklet has no emb_f16_b64 embedding", "error");
+      function runManualReidQuery(rawInput) {
+        if (rawInput.startsWith("[")) {
+          try {
+            const arr = JSON.parse(rawInput);
+            if (!Array.isArray(arr) || arr.length === 0) {
+              showToast("Expected non-empty float array", "error");
+              return;
+            }
+            runReidSearch({ embedding: arr });
+            return;
+          } catch (_err) {
+            showToast("Invalid JSON float array", "error");
+            return;
+          }
+        }
+        runReidSearch({ embB64: rawInput });
+      }
+
+      async function runReidSearch(querySpec) {
+        if (!querySpec || (!querySpec.trackletUid && !querySpec.embB64 && !querySpec.embedding)) {
+          showToast("No tracklet_uid or embedding provided", "error");
           return;
         }
         state.reidSearching = true;
@@ -1805,9 +1886,15 @@
 
         try {
           const payload = {
-            emb_b64: embF16B64,
             top_k: 10
           };
+          if (querySpec.trackletUid) {
+            payload.tracklet_uid = querySpec.trackletUid;
+          } else if (querySpec.embB64) {
+            payload.emb_b64 = querySpec.embB64;
+          } else if (querySpec.embedding) {
+            payload.embedding = querySpec.embedding;
+          }
           if (state.reidFilterCls) {
             payload.cls_name = state.reidFilterCls;
           }
@@ -1844,7 +1931,8 @@
         if (!base) return null;
         const wsProto = window.location.protocol === "http" + "s:" ? "ws" + "s:" : "ws:";
         if (base.startsWith("/")) {
-          const wsPath = base === "/go2rtc" ? "/go2rtc/api/ws" : base + "/api/ws";
+          const prefix = base === "/" ? "/go2rtc" : base;
+          const wsPath = prefix === "/go2rtc" ? "/go2rtc/api/ws" : prefix + "/api/ws";
           return wsProto + "//" + window.location.host + wsPath + "?src=" + encodeURIComponent(camId);
         }
         const parsed = new URL(base);
@@ -1857,7 +1945,8 @@
         const base = sanitizeLiveTunnelUrl(state.uiConfig.live_tunnel_url);
         if (!base) return null;
         if (base.startsWith("/")) {
-          const framePath = base === "/go2rtc" ? "/go2rtc/api/frame.jpeg" : base + "/api/frame.jpeg";
+          const prefix = base === "/" ? "/go2rtc" : base;
+          const framePath = prefix === "/go2rtc" ? "/go2rtc/api/frame.jpeg" : prefix + "/api/frame.jpeg";
           return framePath + "?src=" + encodeURIComponent(camId) + "&t=" + Date.now();
         }
         const parsed = new URL(base);
@@ -2084,6 +2173,9 @@
                 session.mseWatchdog = null;
               }
               session.badge.textContent = "MSE Live";
+              while (queue.length >= 30) {
+                queue.shift();
+              }
               queue.push(ev.data);
               flushQueue();
               if (session.video.paused) {
@@ -2099,7 +2191,7 @@
           };
 
           ws.onclose = () => {
-            if (!session.disposed && session.mode === "mse" && !hasFrame) {
+            if (!session.disposed && session.mode === "mse") {
               startJpegFallback(session);
             }
           };
@@ -2414,8 +2506,13 @@
           }
           dom.operatorTokenInput.value = "";
           updateTokenBadge();
+          clearAuthorizedDataState();
           showToast("Session token cleared", "ok");
-          refreshAll(false);
+          if (state.uiConfig.cloud_public_read) {
+            refreshAll(false);
+          } else {
+            setConnStatus("is-warn", "Token Required");
+          }
         });
 
         dom.btnRefresh.addEventListener("click", () => {

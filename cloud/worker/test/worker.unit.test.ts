@@ -203,7 +203,10 @@ describe("Worker unit modules (auth, vectorize fallback, scheduled prune order)"
 
   it("sanitizes live tunnel URLs strictly and rejects unsafe schemes/userinfo/queries", () => {
     expect(sanitizeLiveTunnelUrl("/go2rtc")).toBe("/go2rtc");
-    expect(sanitizeLiveTunnelUrl("https://live.example.com/go2rtc")).toBe(
+    expect(sanitizeLiveTunnelUrl("/go2rtc/")).toBe("/go2rtc");
+    expect(sanitizeLiveTunnelUrl("/")).toBe("/");
+    expect(sanitizeLiveTunnelUrl("/go2rtc/../etc")).toBeNull();
+    expect(sanitizeLiveTunnelUrl("https://live.example.com/go2rtc/")).toBe(
       "https://live.example.com/go2rtc"
     );
     expect(sanitizeLiveTunnelUrl("https://live.example.com")).toBe("https://live.example.com");

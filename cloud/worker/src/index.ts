@@ -57,7 +57,8 @@ export function sanitizeLiveTunnelUrl(raw: string | undefined | null): string | 
   if (!trimmed) return null;
 
   if (RELATIVE_TUNNEL_RE.test(trimmed) && !trimmed.startsWith("//")) {
-    return trimmed;
+    if (trimmed.includes("..")) return null;
+    return trimmed.replace(/\/+$/, "") || "/";
   }
 
   try {
@@ -65,7 +66,7 @@ export function sanitizeLiveTunnelUrl(raw: string | undefined | null): string | 
     const httpsProto = "http" + "s:";
     if (parsed.protocol !== httpsProto) return null;
     if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-    const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname;
+    const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
     return `${parsed.origin}${cleanPath}`;
   } catch {
     return null;
@@ -1045,7 +1046,7 @@ interface ClosedTrackletDbRow {
   start_ts_ms: number;
   end_ts_ms: number;
   best_quality_score: number;
-  emb_f16_b64: string | null;
+  has_embedding: number;
   evidence_key: string | null;
 }
 
@@ -1061,10 +1062,13 @@ async function handleGetGlobalTrackDetail(rawGid: string, env: Env): Promise<Res
 
   const trackletRows = await env.DB.prepare(
     `SELECT tracklet_uid, cam_id, local_id, global_id, cls_name,
-            start_ts_ms, end_ts_ms, best_quality_score, emb_f16_b64, evidence_key
+            start_ts_ms, end_ts_ms, best_quality_score,
+            (emb_f16_b64 IS NOT NULL AND length(emb_f16_b64) > 0) AS has_embedding,
+            evidence_key
      FROM closed_tracklets
      WHERE global_id = ?
-     ORDER BY start_ts_ms ASC, tracklet_uid ASC`
+     ORDER BY end_ts_ms DESC, tracklet_uid ASC
+     LIMIT 200`
   )
     .bind(resolvedGid)
     .all<ClosedTrackletDbRow>();
@@ -1090,7 +1094,7 @@ async function handleGetGlobalTrackDetail(rawGid: string, env: Env): Promise<Res
     status: "closed",
     world_path: [],
     coord_space: coordSpace,
-    emb_f16_b64: t.emb_f16_b64 ?? null,
+    has_embedding: Boolean(t.has_embedding),
     evidence_key: t.evidence_key ?? null,
   }));
 
@@ -1159,12 +1163,30 @@ async function handleSearchReid(request: Request, env: Env): Promise<Response> {
 
   let queryVec: number[];
   try {
-    if (typeof req.emb_b64 === "string" && req.emb_b64.length > 0) {
+    if (typeof req.tracklet_uid === "string" && req.tracklet_uid.trim().length > 0) {
+      const uid = req.tracklet_uid.trim();
+      const trackletRow = await env.DB.prepare(
+        "SELECT emb_f16_b64 FROM closed_tracklets WHERE tracklet_uid = ? LIMIT 1"
+      )
+        .bind(uid)
+        .first<{ emb_f16_b64: string | null }>();
+      if (!trackletRow) {
+        return jsonError(404, "CV_API_002", `Tracklet ${uid} not found`);
+      }
+      if (!trackletRow.emb_f16_b64) {
+        return jsonError(400, "CV_API_001", `Tracklet ${uid} has no stored embedding`);
+      }
+      queryVec = f16B64ToFloat32(trackletRow.emb_f16_b64);
+    } else if (typeof req.emb_b64 === "string" && req.emb_b64.length > 0) {
       queryVec = f16B64ToFloat32(req.emb_b64);
     } else if (Array.isArray(req.embedding)) {
       queryVec = normalizeVector(req.embedding);
     } else {
-      return jsonError(400, "CV_API_001", "Either emb_b64 or 512-dim embedding array is required");
+      return jsonError(
+        400,
+        "CV_API_001",
+        "Either tracklet_uid, emb_b64, or 512-dim embedding array is required"
+      );
     }
   } catch (err) {
     return jsonError(

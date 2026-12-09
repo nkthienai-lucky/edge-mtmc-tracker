@@ -109,7 +109,7 @@ export interface LocalTrackletSummary {
   status: string;
   world_path: [number, number][];
   coord_space: CoordSpace;
-  emb_f16_b64?: string | null;
+  has_embedding?: boolean;
   evidence_key?: string | null;
 }
 
@@ -127,6 +127,7 @@ export interface GlobalTrackDetailResponse {
 }
 
 export interface ReIDSearchRequest {
+  tracklet_uid?: string;
   emb_b64?: string;
   embedding?: number[];
   emb_dim?: number;
