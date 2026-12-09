@@ -411,7 +411,7 @@ class DecisionVerifier:
             except asyncio.CancelledError:
                 raise
             except (httpx.HTTPError, OSError):
-                return None
+                continue
             if resp.status_code == 200 and resp.content:
                 return bytes(resp.content)
         return None
@@ -697,6 +697,22 @@ class DecisionVerifier:
             ts_ms=ts_ms,
         )
 
+    async def _persist_alert_verdict(
+        self,
+        alert_id: str,
+        *,
+        suppressed: bool,
+        verdict: Tier2VerdictSchema,
+        ts_ms: int,
+    ) -> None:
+        await asyncio.to_thread(
+            self._store.apply_tier2_alert_verdict,
+            alert_id,
+            suppressed=suppressed,
+            verdict_meta=verdict.model_dump(mode="json"),
+            ts_ms=ts_ms,
+        )
+
     async def verify_alert(self, alert: AlertItem) -> Tier2VerdictSchema:
         """Verify a single CONFIRMED alert asynchronously and persist verdict (fail-open)."""
         ts_ms = _now_ms()
@@ -710,10 +726,10 @@ class DecisionVerifier:
                 context={"alert_id": alert.alert_id},
             )
             verdict = self._fallback_verdict(f"{ErrorCode.CV_CLOUD_001.value}:{exc.message}", ts_ms)
-            self._store.apply_tier2_alert_verdict(
+            await self._persist_alert_verdict(
                 alert.alert_id,
                 suppressed=False,
-                verdict_meta=verdict.model_dump(mode="json"),
+                verdict=verdict,
                 ts_ms=ts_ms,
             )
             return verdict
@@ -721,10 +737,10 @@ class DecisionVerifier:
         crop_ref = self._resolve_alert_crop_ref(alert)
         if crop_ref is None:
             verdict = self._fallback_verdict("no_tracklet_crop_ref", ts_ms)
-            self._store.apply_tier2_alert_verdict(
+            await self._persist_alert_verdict(
                 alert.alert_id,
                 suppressed=False,
-                verdict_meta=verdict.model_dump(mode="json"),
+                verdict=verdict,
                 ts_ms=ts_ms,
             )
             return verdict
@@ -744,10 +760,10 @@ class DecisionVerifier:
                 await client.aclose()
 
         suppressed = verdict.decision == "suppressed"
-        self._store.apply_tier2_alert_verdict(
+        await self._persist_alert_verdict(
             alert.alert_id,
             suppressed=suppressed,
-            verdict_meta=verdict.model_dump(mode="json"),
+            verdict=verdict,
             ts_ms=ts_ms,
         )
         return verdict
@@ -935,7 +951,8 @@ class DecisionVerifier:
 
         associator = self._store._associator
         st_graph = associator.st_graph if associator is not None else None
-        return self._store.apply_retroactive_merge(
+        return await asyncio.to_thread(
+            self._store.apply_retroactive_merge,
             src_gid,
             dst_gid,
             confidence=p_same,

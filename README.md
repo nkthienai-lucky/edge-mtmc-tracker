@@ -126,7 +126,7 @@ flowchart LR
 
 | Tài liệu | Nội dung chính |
 |---|---|
-| **[STATUS.md](./STATUS.md)** | Trạng thái từng milestone `M0–M5` & `v2`, bảng ghi nhận kết quả thực nghiệm (chỉ điền số đo thật sau khi chạy) |
+| **[STATUS.md](./STATUS.md)** | Trạng thái từng milestone `M0–M6` & `v2`, bảng ghi nhận kết quả thực nghiệm (chỉ điền số đo thật sau khi chạy) |
 | **[LESSONS.md](./LESSONS.md)** | Nhật ký bài học kỹ thuật append-only (`Pre-Code Research` tách riêng khỏi `Post-Execution Incidents`) |
 | **[01 — PRD & Scope](./docs/01-PRD-AND-SCOPE.md)** | Tầm nhìn sản phẩm, 4 nút thắt Smart City, Persona, Goals/Non-Goals, KPI định lượng |
 | **[02 — System Architecture](./docs/02-ARCHITECTURE.md)** | Kiến trúc Edge-Cloud 4 tầng (v1 `NATS` + `Qdrant` + `Native WSL2 Batched Worker`), luồng dữ liệu, bố cục thư mục |

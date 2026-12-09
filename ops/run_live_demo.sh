@@ -250,6 +250,7 @@ if [[ ! -f "${BASE_EDGE_CFG}" ]]; then
 fi
 
 TEMP_CFG=""
+TEMP_2CAM_DIR=""
 STREAM_PID=""
 EDGE_PID=""
 CLEANED_UP=0
@@ -287,6 +288,9 @@ cleanup() {
   if [[ -n "${TEMP_CFG}" ]]; then
     rm -f "${TEMP_CFG}"
   fi
+  if [[ -n "${TEMP_2CAM_DIR}" ]]; then
+    rm -rf "${TEMP_2CAM_DIR}"
+  fi
   if [[ -d "${RUNTIME_STATE_DIR}" && ! -L "${RUNTIME_STATE_DIR}" && -O "${RUNTIME_STATE_DIR}" ]]; then
     rm -f "${PID_FILE}"
   fi
@@ -311,6 +315,34 @@ trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 
 ensure_runtime_state_dir
+if [[ "${CAMS}" == "2" && -z "${CENTRAL_TOPOLOGY_HOST_PATH:-}" ]]; then
+  TEMP_2CAM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/edge-mtmc-live-2cam-XXXXXX")"
+  chmod 755 "${TEMP_2CAM_DIR}"
+  cat > "${TEMP_2CAM_DIR}/topology.yaml" <<'YAML'
+cameras:
+  cam_01: {}
+  cam_02: {}
+overlap_pairs: []
+transition_edges: []
+YAML
+  chmod 644 "${TEMP_2CAM_DIR}/topology.yaml"
+  export CENTRAL_TOPOLOGY_HOST_PATH="${TEMP_2CAM_DIR}/topology.yaml"
+
+  if [[ -z "${CENTRAL_RULES_DIR_HOST_PATH:-}" ]]; then
+    mkdir -p -m 755 "${TEMP_2CAM_DIR}/rules"
+    cat > "${TEMP_2CAM_DIR}/rules/synthehicle_town01_rules.yaml" <<'YAML'
+schema_version: "1.0"
+dataset: walking_skeleton_2cam
+fps: 15.0
+cameras:
+  cam_01: []
+  cam_02: []
+YAML
+    chmod 644 "${TEMP_2CAM_DIR}/rules/synthehicle_town01_rules.yaml"
+    export CENTRAL_RULES_DIR_HOST_PATH="${TEMP_2CAM_DIR}/rules"
+  fi
+fi
+
 TEMP_CFG="$(mktemp "${RUNTIME_STATE_DIR}/edge_mtmc_live_XXXXXX.yaml")"
 chmod 600 "${TEMP_CFG}"
 

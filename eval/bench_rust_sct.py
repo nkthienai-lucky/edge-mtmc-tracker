@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import tempfile
 import time
@@ -55,23 +56,49 @@ def _make_logger() -> StructuredLogger:
     return get_logger("eval.bench_rust_sct")
 
 
+def _is_finite_number(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(float(value))
+    )
+
+
+def _sanitize_json_payload(value: Any) -> Any:
+    """Recursively convert non-finite floats to None so json.dumps(..., allow_nan=False) is RFC 8259 valid."""
+    if isinstance(value, Mapping):
+        return {str(k): _sanitize_json_payload(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_payload(item) for item in value]
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        val = float(value)
+        return val if math.isfinite(val) else None
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return value
+
+
 def _compare_frame_outputs(
     py_tracks: Sequence[TrackState],
     rs_tracks: Sequence[TrackState],
-) -> tuple[bool, float]:
+) -> tuple[bool, float | None]:
     """Compare active track local_id sets/order and max abs bbox_xywh diff for one frame."""
     py_ids = [tr.local_id for tr in py_tracks]
     rs_ids = [tr.local_id for tr in rs_tracks]
     if py_ids != rs_ids:
-        return False, float("inf")
+        return False, None
     if not py_tracks:
         return True, 0.0
     max_diff = 0.0
     for py_tr, rs_tr in zip(py_tracks, rs_tracks, strict=True):
         if py_tr.cls_id != rs_tr.cls_id or py_tr.is_occluded != rs_tr.is_occluded:
-            return False, float("inf")
+            return False, None
         bbox_diff = float(np.max(np.abs(np.asarray(py_tr.bbox_xywh) - np.asarray(rs_tr.bbox_xywh))))
         foot_diff = float(np.max(np.abs(np.asarray(py_tr.foot_xy) - np.asarray(rs_tr.foot_xy))))
+        if not (math.isfinite(bbox_diff) and math.isfinite(foot_diff)):
+            return False, None
         max_diff = max(max_diff, bbox_diff, foot_diff)
     return True, max_diff
 
@@ -256,7 +283,7 @@ def run_visdrone_parity(
     matched_frames = 0
     matched_closed_steps = 0
     total_closed_steps = 0
-    max_abs_bbox_diff = 0.0
+    max_abs_bbox_diff: float | None = 0.0
     python_sct_ms = 0.0
     rust_sct_ms = 0.0
     all_det_cache_hit = True
@@ -335,17 +362,18 @@ def run_visdrone_parity(
             )
 
             seq_matched_frames = 0
-            seq_max_diff = 0.0
+            seq_max_diff: float | None = 0.0
             seq_matched_closed = 0
             for fr_py, fr_rs, cl_py, cl_rs in zip(
                 py_tracks, rs_tracks, py_closed, rs_closed, strict=True
             ):
                 ok_fr, fr_diff = _compare_frame_outputs(fr_py, fr_rs)
-                if ok_fr:
+                if ok_fr and fr_diff is not None and math.isfinite(fr_diff):
                     seq_matched_frames += 1
-                    seq_max_diff = max(seq_max_diff, fr_diff)
+                    if seq_max_diff is not None:
+                        seq_max_diff = max(seq_max_diff, fr_diff)
                 else:
-                    seq_max_diff = float("inf")
+                    seq_max_diff = None
                 if cl_py == cl_rs:
                     seq_matched_closed += 1
 
@@ -355,7 +383,10 @@ def run_visdrone_parity(
 
             total_frames += seq_length
             matched_frames += seq_matched_frames
-            max_abs_bbox_diff = max(max_abs_bbox_diff, seq_max_diff)
+            if seq_max_diff is None or max_abs_bbox_diff is None:
+                max_abs_bbox_diff = None
+            else:
+                max_abs_bbox_diff = max(max_abs_bbox_diff, seq_max_diff)
             python_sct_ms += py_ms
             rust_sct_ms += rs_ms
 
@@ -488,17 +519,28 @@ def evaluate_rust_sct_gates(
     """Enforce strict M6 Rust SCT parity and NVDEC zero-fallback gates."""
     failed_gates: list[str] = []
     if parity is not None:
-        if float(parity["exact_id_match_rate"]) != 1.0:
+        exact_id = parity.get("exact_id_match_rate")
+        if not _is_finite_number(exact_id) or float(exact_id) != 1.0:
             failed_gates.append("exact_id_match_rate")
-        if float(parity["max_abs_bbox_diff"]) > 1e-6:
+
+        max_diff = parity.get("max_abs_bbox_diff")
+        if not _is_finite_number(max_diff) or float(max_diff) < 0.0 or float(max_diff) > 1e-6:
             failed_gates.append("max_abs_bbox_diff")
-        if float(parity["closed_event_match_rate"]) != 1.0:
+
+        closed_match = parity.get("closed_event_match_rate")
+        if not _is_finite_number(closed_match) or float(closed_match) != 1.0:
             failed_gates.append("closed_event_match_rate")
-        if abs(float(parity["hota_diff"])) > 1e-12:
+
+        hota_diff = parity.get("hota_diff")
+        if not _is_finite_number(hota_diff) or abs(float(hota_diff)) > 1e-12:
             failed_gates.append("hota_diff")
-        if abs(float(parity["idf1_diff"])) > 1e-12:
+
+        idf1_diff = parity.get("idf1_diff")
+        if not _is_finite_number(idf1_diff) or abs(float(idf1_diff)) > 1e-12:
             failed_gates.append("idf1_diff")
-        if int(parity["idsw_diff"]) != 0:
+
+        idsw_diff = parity.get("idsw_diff")
+        if not _is_finite_number(idsw_diff) or float(idsw_diff) != 0.0:
             failed_gates.append("idsw_diff")
 
     if pipeline is not None:
@@ -600,14 +642,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         "pipeline": pipeline_res,
         "strict_gate": gate_res,
     }
-    out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    safe_payload = _sanitize_json_payload(payload)
+    out_path.write_text(json.dumps(safe_payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     if parity_res is not None:
+        raw_max_diff = parity_res.get("max_abs_bbox_diff")
+        max_diff_str = (
+            f"{float(raw_max_diff):.3e}" if _is_finite_number(raw_max_diff) else "null"
+        )
         print(
             "[M6 Parity] "
             f"frames={parity_res['total_frames']} "
             f"exact_id={parity_res['exact_id_match_rate']:.6f} "
-            f"max_bbox_diff={parity_res['max_abs_bbox_diff']:.3e} "
+            f"max_bbox_diff={max_diff_str} "
             f"closed_match={parity_res['closed_event_match_rate']:.6f} "
             f"HOTA={parity_res['rust_trackeval']['HOTA']:.6f} "
             f"IDF1={parity_res['rust_trackeval']['IDF1']:.6f} "

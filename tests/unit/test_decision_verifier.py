@@ -1447,3 +1447,201 @@ def test_retroactive_merge_nan_bool_guard_st_flags_rule_epoch_and_owner_alias(
         assert ab_alert.evidence_meta["owner_global_id"] == gid1
     finally:
         db.close()
+
+
+def test_verifier_offloads_store_mutations_to_worker_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = WarmDatabase(tmp_path / "offload.db")
+    try:
+        topo = CameraTopology.from_dict(
+            {
+                "cameras": {"C01": {}, "C02": {}},
+                "overlap_pairs": [],
+                "transition_edges": [
+                    {
+                        "from_cam": "C01",
+                        "to_cam": "C02",
+                        "t_min_ms": 500,
+                        "t_max_ms": 10000,
+                        "mu_ms": 2000.0,
+                        "sigma_ms": 1000.0,
+                    }
+                ],
+            }
+        )
+        st_graph = SpatioTemporalGraph(topology=topo, use_cross_cam_st=True)
+        associator = OnlineMTMCAssociator(
+            st_graph=st_graph,
+            gallery=InMemoryVectorGallery(),
+            config=OnlineAssociatorConfig(tau_online=0.45),
+        )
+        store = TrackStore(track_ttl_ms=60_000, associator=associator, topology=topo, db=db)
+
+        store.apply_update(_make_update(cam_id="C01", frame_id=10, ts_ms=1000, local_id=1))
+        gid1 = store.apply_keyframe(
+            _make_keyframe(cam_id="C01", local_id=1, frame_id=10, ts_ms=1000, vec=_unit_vec(101))
+        )
+        store.apply_update(_make_update(cam_id="C02", frame_id=20, ts_ms=3000, local_id=2))
+        gid2 = store.apply_keyframe(
+            _make_keyframe(cam_id="C02", local_id=2, frame_id=20, ts_ms=3000, vec=_unit_vec(202))
+        )
+        alert = db.insert_alert(
+            AlertRecord(
+                alert_id="alt_offload",
+                rule_type="INTRUSION",
+                severity="high",
+                global_id=gid1,
+                cam_id="C01",
+                zone_id="rz_1",
+                state="CONFIRMED",
+                triggered_ts_ms=1000,
+                confirmed_ts_ms=1500,
+                evidence_meta={"cls_name": "person", "local_id": 1, "frame_id": 10},
+            )
+        )
+
+        verdict_thread_ids: list[int] = []
+        merge_thread_ids: list[int] = []
+        orig_apply_verdict = store.apply_tier2_alert_verdict
+        orig_apply_merge = store.apply_retroactive_merge
+
+        def spy_apply_verdict(*args: Any, **kwargs: Any) -> Any:
+            verdict_thread_ids.append(threading.get_ident())
+            return orig_apply_verdict(*args, **kwargs)
+
+        def spy_apply_merge(*args: Any, **kwargs: Any) -> Any:
+            merge_thread_ids.append(threading.get_ident())
+            return orig_apply_merge(*args, **kwargs)
+
+        monkeypatch.setattr(store, "apply_tier2_alert_verdict", spy_apply_verdict)
+        monkeypatch.setattr(store, "apply_retroactive_merge", spy_apply_merge)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.startswith("/edge/crops/"):
+                return httpx.Response(200, content=b"\xff\xd8\xff\xe0JPEG")
+            if request.url.path == "/v1beta/decisions":
+                body = json.loads(request.content.decode("utf-8"))
+                if "same_entity" in body.get("questions", {}):
+                    return httpx.Response(
+                        200,
+                        json={"answers": {"same_entity": {"noul": 0.90, "confidence": 0.90}}},
+                    )
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "is_real_violation": {"noul": 0.91, "confidence": 0.91},
+                            "is_authorized_or_emergency": {"noul": 0.05, "confidence": 0.95},
+                            "is_weather_or_shadow_artifact": {"noul": 0.05, "confidence": 0.95},
+                            "severity": {"choice": "high", "confidence": 0.9},
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        async def run_async() -> None:
+            loop_thread_id = threading.get_ident()
+            verifier = DecisionVerifier(
+                store=store,
+                config=DecisionVerifierConfig(
+                    enabled=True,
+                    provider="gemini_decisions",
+                    gemini_api_key="k",
+                    gemini_is_free_tier=False,
+                    edge_crop_urls="http://host.docker.internal:9102",
+                ),
+                transport=httpx.MockTransport(handler),
+            )
+            verdict = await verifier.verify_alert(alert)
+            assert verdict.decision == "confirmed"
+            assert len(verdict_thread_ids) == 1
+            assert verdict_thread_ids[0] != loop_thread_id
+
+            # Privacy fallback path also offloads apply_tier2_alert_verdict
+            verifier_blocked = DecisionVerifier(
+                store=store,
+                config=DecisionVerifierConfig(
+                    enabled=True,
+                    provider="gemini_decisions",
+                    gemini_api_key="k",
+                    gemini_is_free_tier=True,
+                    privacy_mode="strict",
+                    allow_public_demo=False,
+                    edge_crop_urls="http://host.docker.internal:9102",
+                ),
+                transport=httpx.MockTransport(handler),
+            )
+            fb_verdict = await verifier_blocked.verify_alert(alert)
+            assert fb_verdict.decision == "fallback_local"
+            assert len(verdict_thread_ids) == 2
+            assert verdict_thread_ids[1] != loop_thread_id
+
+            cand = AmbiguousMTMCCandidate(
+                source_global_id=gid2,
+                target_global_id=gid1,
+                source_cam_id="C02",
+                source_local_id=2,
+                source_frame_id=20,
+                target_cam_id="C01",
+                target_local_id=1,
+                target_frame_id=10,
+                score=0.65,
+                cost=0.50,
+                ts_ms=3000,
+                reason="cost_margin",
+            )
+            merged = await verifier.evaluate_ambiguous_candidate(cand)
+            assert merged is not None
+            assert len(merge_thread_ids) == 1
+            assert merge_thread_ids[0] != loop_thread_id
+
+        asyncio.run(run_async())
+    finally:
+        db.close()
+
+
+def test_verifier_edge_crop_transient_error_falls_back_to_latest(tmp_path: Path) -> None:
+    db, store, alert = _make_verifier_store_with_alert(tmp_path)
+    requested_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_paths.append(request.url.path)
+        if request.url.path == "/edge/crops/C01/1/12":
+            raise httpx.ReadTimeout("transient timeout on exact frame", request=request)
+        if request.url.path == "/edge/crops/C01/1/latest":
+            return httpx.Response(200, content=b"\xff\xd8\xff\xe0LATEST_AFTER_TIMEOUT")
+        if request.url.path == "/v1beta/decisions":
+            return httpx.Response(
+                200,
+                json={
+                    "answers": {
+                        "is_real_violation": {"noul": 0.90, "confidence": 0.90},
+                        "is_authorized_or_emergency": {"noul": 0.05, "confidence": 0.95},
+                        "is_weather_or_shadow_artifact": {"noul": 0.05, "confidence": 0.95},
+                        "severity": {"choice": "high", "confidence": 0.9},
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    try:
+        verifier = DecisionVerifier(
+            store=store,
+            config=DecisionVerifierConfig(
+                enabled=True,
+                provider="gemini_decisions",
+                gemini_api_key="k",
+                gemini_is_free_tier=False,
+                edge_crop_urls="http://host.docker.internal:9102",
+            ),
+            transport=httpx.MockTransport(handler),
+        )
+        verdict = asyncio.run(verifier.verify_alert(alert))
+        assert verdict.decision == "confirmed"
+        assert requested_paths[:2] == [
+            "/edge/crops/C01/1/12",
+            "/edge/crops/C01/1/latest",
+        ]
+    finally:
+        db.close()
