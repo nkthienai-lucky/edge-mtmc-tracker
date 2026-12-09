@@ -215,3 +215,46 @@ def test_demo_ui_javascript_syntax_valid() -> None:
         assert proc.returncode == 0, f"node --check failed:\n{proc.stderr}\n{proc.stdout}"
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def test_demo_ui_m6_config_and_go2rtc_live_cameras_panel() -> None:
+    html = _fetch_ui_html()
+    parser = _ScriptAndAttrCollector()
+    parser.feed(html)
+    script_src = "\n".join(parser.scripts)
+
+    required_m6_tokens = [
+        "/api/v1/ui/config",
+        "/go2rtc/api/ws",
+        "/go2rtc/api/frame.jpeg",
+        "live-cameras-panel",
+        "liveCamerasGrid",
+        "btn-toggle-cameras",
+        "sanitizeGo2rtcBaseUrl",
+        "stopLiveCameras",
+        "MediaSource",
+    ]
+    for token in required_m6_tokens:
+        assert token in script_src or token in html, f"Missing M6 Live Cameras UI token: {token}"
+
+
+def test_demo_ui_m6_tier2_verdict_and_merged_events() -> None:
+    html = _fetch_ui_html()
+    parser = _ScriptAndAttrCollector()
+    parser.feed(html)
+    script_src = "\n".join(parser.scripts)
+
+    required_m6_tokens = [
+        "tier2_verdict",
+        "Tier-2 Confirmed",
+        "Tier-2 Suppressed",
+        "Tier-2 Local Fallback",
+        "merged_events",
+        "global_id.merged",
+        "source_global_id",
+        "target_global_id",
+        "handleMergedEvents",
+    ]
+    for token in required_m6_tokens:
+        assert token in script_src or token in html, f"Missing M6 Tier-2/Merge UI token: {token}"
+

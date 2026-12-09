@@ -531,6 +531,111 @@
       border-color: var(--warn);
     }
 
+    .badge-tier2-confirmed {
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.5);
+    }
+
+    .badge-tier2-suppressed {
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.5);
+    }
+
+    .badge-tier2-fallback {
+      color: #cbd5e1;
+      background: rgba(148, 163, 184, 0.14);
+      border-color: rgba(148, 163, 184, 0.4);
+    }
+
+    .live-cameras-panel {
+      display: flex;
+      flex-direction: column;
+      background: #0b1220;
+      border-bottom: 1px solid var(--border);
+      max-height: 270px;
+      flex: 0 0 auto;
+    }
+
+    .live-cameras-panel.is-collapsed {
+      display: none;
+    }
+
+    .live-cameras-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 14px;
+      background: #131d31;
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .live-cameras-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+      padding: 8px 14px;
+      overflow-y: auto;
+    }
+
+    .cam-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .cam-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 8px;
+      background: #111a2d;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .cam-card-media {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      max-height: 150px;
+      background: #05080f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .cam-card-media video,
+    .cam-card-media img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .cam-card-media .is-hidden {
+      display: none;
+    }
+
+    .cam-card-placeholder {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      padding: 8px;
+      text-align: center;
+    }
+
     .alert-meta {
       display: flex;
       flex-wrap: wrap;
@@ -661,6 +766,10 @@
           <span>False Positives</span>
           <span id="stat-false-positives" class="pill-value">0</span>
         </span>
+        <span id="tier2-status-pill" class="pill">
+          <span>Tier-2</span>
+          <span id="stat-tier2-mode" class="pill-value">OFF</span>
+        </span>
       </div>
 
       <div class="controls-group">
@@ -686,6 +795,7 @@
           </select>
         </label>
 
+        <button id="btn-toggle-cameras" type="button">Live Cameras</button>
         <button id="btn-coord-space" type="button">Space: World</button>
         <button id="btn-draw-roi" type="button">Draw ROI</button>
         <button id="btn-reset-view" type="button">Reset View</button>
@@ -729,6 +839,17 @@
       <button id="btn-cancel-roi" type="button">Cancel Draw</button>
       <span id="roi-vertex-hint" class="roi-hint">Click map to add vertices (0 placed)</span>
     </div>
+
+    <section id="live-cameras-panel" class="live-cameras-panel is-collapsed">
+      <div class="live-cameras-header">
+        <span>Live Cameras (go2rtc MSE / JPEG Fallback)</span>
+        <div class="controls-group">
+          <span id="live-cameras-count" class="section-sub">0 streams</span>
+          <button id="btn-collapse-cameras" type="button">Collapse</button>
+        </div>
+      </div>
+      <div id="live-cameras-grid" class="live-cameras-grid"></div>
+    </section>
 
     <main class="main-grid">
       <section class="map-pane" id="map-pane">
@@ -862,7 +983,16 @@
         ws: null,
         wsReconnectAttempt: 0,
         wsReconnectTimer: null,
-        toastTimer: null
+        toastTimer: null,
+        uiConfig: {
+          go2rtc_url: "/go2rtc",
+          tier2_verifier_enabled: false,
+          tier2_provider: null,
+          privacy_mode: "strict"
+        },
+        liveCamerasOpen: false,
+        liveCameraIdsKey: "",
+        liveCameraSessions: new Map()
       };
 
       const dom = {
@@ -871,8 +1001,14 @@
         statActiveTracks: document.getElementById("stat-active-tracks"),
         statConfirmedAlerts: document.getElementById("stat-confirmed-alerts"),
         statFalsePositives: document.getElementById("stat-false-positives"),
+        statTier2Mode: document.getElementById("stat-tier2-mode"),
         filterRuleType: document.getElementById("filter-rule-type"),
         filterState: document.getElementById("filter-state"),
+        btnToggleCameras: document.getElementById("btn-toggle-cameras"),
+        btnCollapseCameras: document.getElementById("btn-collapse-cameras"),
+        liveCamerasPanel: document.getElementById("live-cameras-panel"),
+        liveCamerasCount: document.getElementById("live-cameras-count"),
+        liveCamerasGrid: document.getElementById("live-cameras-grid"),
         btnCoordSpace: document.getElementById("btn-coord-space"),
         btnDrawRoi: document.getElementById("btn-draw-roi"),
         btnResetView: document.getElementById("btn-reset-view"),
@@ -1201,6 +1337,28 @@
           const sevClass = alert.severity === "high" ? "badge badge-sev-high" : "badge badge-sev-medium";
           badges.appendChild(el("span", sevClass, alert.severity || "info"));
           badges.appendChild(el("span", "badge badge-state-" + alert.state, alert.state));
+          const t2 = alert.evidence_meta && alert.evidence_meta.tier2_verdict;
+          if (t2 && typeof t2 === "object" && t2.decision) {
+            let t2Label = "Tier-2 Local Fallback";
+            let t2Class = "badge badge-tier2-fallback";
+            if (t2.decision === "confirmed") {
+              t2Label = "Tier-2 Confirmed";
+              t2Class = "badge badge-tier2-confirmed";
+            } else if (t2.decision === "suppressed") {
+              t2Label = "Tier-2 Suppressed";
+              t2Class = "badge badge-tier2-suppressed";
+            }
+            const t2Badge = el("span", t2Class, t2Label);
+            const parts = [];
+            if (t2.provider) parts.push("provider=" + t2.provider);
+            if (t2.model) parts.push("model=" + t2.model);
+            if (Number.isFinite(t2.confidence)) parts.push("conf=" + Number(t2.confidence).toFixed(2));
+            if (t2.reason) parts.push("reason=" + t2.reason);
+            if (parts.length > 0) {
+              t2Badge.title = parts.join(" | ");
+            }
+            badges.appendChild(t2Badge);
+          }
           top.appendChild(badges);
           card.appendChild(top);
 
@@ -1445,11 +1603,387 @@
           populateCameraSelector();
           renderRoisList();
           updateSpaceHudNote();
+          if (state.liveCamerasOpen) {
+            const camKey = (data.cameras || []).map((c) => c.cam_id).join(",");
+            if (camKey !== state.liveCameraIdsKey) {
+              startLiveCameras();
+            }
+          }
           if (shouldFit || !state.hasAutoFitted) {
             fitViewToBounds(Boolean(shouldFit));
           }
         } catch (err) {
           showToast("Topology fetch error: " + err.message, "error");
+        }
+      }
+
+      function sanitizeGo2rtcBaseUrl(rawUrl) {
+        if (typeof rawUrl !== "string") {
+          return "/go2rtc";
+        }
+        const trimmed = rawUrl.trim().replace(/\/+$/, "");
+        if (!trimmed || !trimmed.startsWith("/") || trimmed.startsWith("//")) {
+          return "/go2rtc";
+        }
+        if (!/^\/[A-Za-z0-9._~/-]*$/.test(trimmed)) {
+          return "/go2rtc";
+        }
+        return trimmed;
+      }
+
+      function buildGo2rtcWsUrl(camId) {
+        const base = sanitizeGo2rtcBaseUrl(state.uiConfig && state.uiConfig.go2rtc_url);
+        const wsPath = base === "/go2rtc" ? "/go2rtc/api/ws" : base + "/api/ws";
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        return proto + "//" + window.location.host + wsPath + "?src=" + encodeURIComponent(camId);
+      }
+
+      function buildGo2rtcFrameUrl(camId) {
+        const base = sanitizeGo2rtcBaseUrl(state.uiConfig && state.uiConfig.go2rtc_url);
+        const framePath = base === "/go2rtc" ? "/go2rtc/api/frame.jpeg" : base + "/api/frame.jpeg";
+        return framePath + "?src=" + encodeURIComponent(camId) + "&t=" + Date.now();
+      }
+
+      async function fetchUiConfig() {
+        try {
+          const res = await fetch("/api/v1/ui/config");
+          if (!res.ok) {
+            return;
+          }
+          const data = await res.json();
+          if (data && typeof data === "object") {
+            state.uiConfig = {
+              go2rtc_url: sanitizeGo2rtcBaseUrl(data.go2rtc_url),
+              tier2_verifier_enabled: Boolean(data.tier2_verifier_enabled),
+              tier2_provider: data.tier2_provider || null,
+              privacy_mode: data.privacy_mode || "strict"
+            };
+          }
+        } catch (_err) {
+          // Keep safe default UI config if unavailable
+        }
+        if (dom.statTier2Mode) {
+          dom.statTier2Mode.textContent = state.uiConfig.tier2_verifier_enabled
+            ? String(state.uiConfig.tier2_provider || "ON").toUpperCase()
+            : "OFF";
+        }
+      }
+
+      function teardownCameraSession(session) {
+        if (!session) {
+          return;
+        }
+        session.disposed = true;
+        if (session.snapshotTimer !== null) {
+          window.clearTimeout(session.snapshotTimer);
+          session.snapshotTimer = null;
+        }
+        if (session.mseWatchdog !== null) {
+          window.clearTimeout(session.mseWatchdog);
+          session.mseWatchdog = null;
+        }
+        if (session.ws) {
+          try {
+            session.ws.onopen = null;
+            session.ws.onmessage = null;
+            session.ws.onerror = null;
+            session.ws.onclose = null;
+            session.ws.close();
+          } catch (_err) {
+            // Ignore close errors
+          }
+          session.ws = null;
+        }
+        if (session.video) {
+          try {
+            session.video.pause();
+            session.video.removeAttribute("src");
+            session.video.load();
+          } catch (_err) {
+            // Ignore video cleanup errors
+          }
+        }
+        if (session.objectUrl) {
+          try {
+            URL.revokeObjectURL(session.objectUrl);
+          } catch (_err) {
+            // Ignore revoke errors
+          }
+          session.objectUrl = null;
+        }
+        if (session.img) {
+          session.img.onload = null;
+          session.img.onerror = null;
+          session.img.removeAttribute("src");
+        }
+      }
+
+      function stopLiveCameras() {
+        for (const session of state.liveCameraSessions.values()) {
+          teardownCameraSession(session);
+        }
+        state.liveCameraSessions.clear();
+        state.liveCameraIdsKey = "";
+        if (dom.liveCamerasGrid) {
+          dom.liveCamerasGrid.replaceChildren();
+        }
+      }
+
+      function startJpegFallback(session) {
+        if (session.disposed || session.mode === "jpeg") {
+          return;
+        }
+        session.mode = "jpeg";
+        if (session.mseWatchdog !== null) {
+          window.clearTimeout(session.mseWatchdog);
+          session.mseWatchdog = null;
+        }
+        if (session.ws) {
+          try {
+            session.ws.onopen = null;
+            session.ws.onmessage = null;
+            session.ws.onerror = null;
+            session.ws.onclose = null;
+            session.ws.close();
+          } catch (_err) {
+            // Ignore WS close errors
+          }
+          session.ws = null;
+        }
+        if (session.objectUrl) {
+          try {
+            URL.revokeObjectURL(session.objectUrl);
+          } catch (_err) {
+            // Ignore revoke errors
+          }
+          session.objectUrl = null;
+        }
+        session.video.classList.add("is-hidden");
+        session.img.classList.remove("is-hidden");
+        session.placeholder.classList.add("is-hidden");
+        session.badge.textContent = "JPEG";
+
+        const scheduleNext = (delayMs) => {
+          if (session.disposed) {
+            return;
+          }
+          session.snapshotTimer = window.setTimeout(pollFrame, delayMs);
+        };
+
+        const pollFrame = () => {
+          if (session.disposed) {
+            return;
+          }
+          session.img.onload = () => {
+            if (session.disposed) return;
+            session.badge.textContent = "JPEG 3Hz";
+            session.placeholder.classList.add("is-hidden");
+            scheduleNext(333);
+          };
+          session.img.onerror = () => {
+            if (session.disposed) return;
+            session.badge.textContent = "Offline";
+            scheduleNext(1500);
+          };
+          session.img.src = buildGo2rtcFrameUrl(session.camId);
+        };
+
+        pollFrame();
+      }
+
+      function startMseCameraStream(session) {
+        const MediaSourceCtor = window.MediaSource;
+        if (typeof MediaSourceCtor !== "function") {
+          startJpegFallback(session);
+          return;
+        }
+        const candidateCodecs = [
+          "video/mp4; codecs=\"avc1.640029\"",
+          "video/mp4; codecs=\"avc1.42E01E\"",
+          "video/mp4; codecs=\"hvc1.1.6.L93.B0\""
+        ].filter((c) => MediaSourceCtor.isTypeSupported(c));
+
+        if (candidateCodecs.length === 0) {
+          startJpegFallback(session);
+          return;
+        }
+
+        const ms = new MediaSourceCtor();
+        const objectUrl = URL.createObjectURL(ms);
+        session.objectUrl = objectUrl;
+        session.video.src = objectUrl;
+        session.video.classList.remove("is-hidden");
+        session.img.classList.add("is-hidden");
+        session.badge.textContent = "MSE";
+
+        const queue = [];
+        let sb = null;
+        let hasFrame = false;
+
+        session.mseWatchdog = window.setTimeout(() => {
+          if (!session.disposed && !hasFrame) {
+            startJpegFallback(session);
+          }
+        }, 4500);
+
+        const flushQueue = () => {
+          if (!sb || sb.updating || queue.length === 0 || ms.readyState !== "open") {
+            return;
+          }
+          try {
+            const chunk = queue.shift();
+            sb.appendBuffer(chunk);
+            if (session.video.buffered.length > 0 && session.video.currentTime > 8) {
+              const trimEnd = session.video.currentTime - 4;
+              if (trimEnd > session.video.buffered.start(0)) {
+                sb.remove(session.video.buffered.start(0), trimEnd);
+              }
+            }
+          } catch (_err) {
+            startJpegFallback(session);
+          }
+        };
+
+        ms.addEventListener("sourceopen", () => {
+          if (session.disposed) {
+            return;
+          }
+          let ws;
+          try {
+            ws = new WebSocket(buildGo2rtcWsUrl(session.camId));
+          } catch (_err) {
+            startJpegFallback(session);
+            return;
+          }
+          ws.binaryType = "arraybuffer";
+          session.ws = ws;
+
+          ws.onopen = () => {
+            if (session.disposed) {
+              ws.close();
+              return;
+            }
+            ws.send(JSON.stringify({ type: "mse", value: candidateCodecs.join(",") }));
+          };
+
+          ws.onmessage = (ev) => {
+            if (session.disposed) {
+              return;
+            }
+            if (typeof ev.data === "string") {
+              try {
+                const msg = JSON.parse(ev.data);
+                if (msg && msg.type === "mse" && typeof msg.value === "string") {
+                  if (!MediaSourceCtor.isTypeSupported(msg.value)) {
+                    startJpegFallback(session);
+                    return;
+                  }
+                  sb = ms.addSourceBuffer(msg.value);
+                  sb.mode = "segments";
+                  sb.addEventListener("updateend", flushQueue);
+                  session.placeholder.classList.add("is-hidden");
+                } else if (msg && msg.type === "error") {
+                  startJpegFallback(session);
+                }
+              } catch (_err) {
+                startJpegFallback(session);
+              }
+              return;
+            }
+            if (ev.data instanceof ArrayBuffer) {
+              hasFrame = true;
+              if (session.mseWatchdog !== null) {
+                window.clearTimeout(session.mseWatchdog);
+                session.mseWatchdog = null;
+              }
+              session.badge.textContent = "MSE Live";
+              queue.push(ev.data);
+              flushQueue();
+              if (session.video.paused) {
+                session.video.play().catch(() => {});
+              }
+            }
+          };
+
+          ws.onerror = () => {
+            startJpegFallback(session);
+          };
+
+          ws.onclose = () => {
+            if (!session.disposed && session.mode !== "jpeg") {
+              startJpegFallback(session);
+            }
+          };
+        });
+      }
+
+      function startLiveCameras() {
+        stopLiveCameras();
+        const cameras = (state.topology.cameras || []).slice().sort((a, b) =>
+          String(a.cam_id).localeCompare(String(b.cam_id))
+        );
+        state.liveCameraIdsKey = cameras.map((c) => c.cam_id).join(",");
+        dom.liveCamerasCount.textContent = cameras.length + " streams";
+
+        if (cameras.length === 0) {
+          dom.liveCamerasGrid.appendChild(
+            el("div", "empty-state", "No cameras registered in topology yet.")
+          );
+          return;
+        }
+
+        for (const cam of cameras) {
+          const card = el("div", "cam-card");
+          const head = el("div", "cam-card-head");
+          head.appendChild(el("span", "", cam.cam_id));
+          const badge = el("span", "badge", "Connecting");
+          head.appendChild(badge);
+          card.appendChild(head);
+
+          const media = el("div", "cam-card-media");
+          const video = el("video", "is-hidden");
+          video.muted = true;
+          video.autoplay = true;
+          video.playsInline = true;
+          const img = el("img", "is-hidden");
+          img.alt = "Live camera " + cam.cam_id;
+          const placeholder = el("div", "cam-card-placeholder", "Connecting stream...");
+          media.appendChild(video);
+          media.appendChild(img);
+          media.appendChild(placeholder);
+          card.appendChild(media);
+          dom.liveCamerasGrid.appendChild(card);
+
+          const session = {
+            camId: cam.cam_id,
+            badge: badge,
+            video: video,
+            img: img,
+            placeholder: placeholder,
+            ws: null,
+            snapshotTimer: null,
+            mseWatchdog: null,
+            objectUrl: null,
+            mode: "mse",
+            disposed: false
+          };
+          state.liveCameraSessions.set(cam.cam_id, session);
+          startMseCameraStream(session);
+        }
+      }
+
+      function setLiveCamerasOpen(open) {
+        state.liveCamerasOpen = Boolean(open);
+        if (state.liveCamerasOpen) {
+          dom.liveCamerasPanel.classList.remove("is-collapsed");
+          dom.btnToggleCameras.classList.add("btn-active");
+          dom.btnToggleCameras.textContent = "Hide Cameras";
+          startLiveCameras();
+        } else {
+          dom.liveCamerasPanel.classList.add("is-collapsed");
+          dom.btnToggleCameras.classList.remove("btn-active");
+          dom.btnToggleCameras.textContent = "Live Cameras";
+          stopLiveCameras();
         }
       }
 
@@ -1647,6 +2181,54 @@
         dom.wsStatusText.textContent = label;
       }
 
+      function handleMergedEvents(events) {
+        if (!Array.isArray(events) || events.length === 0) {
+          return;
+        }
+        let alertsChanged = false;
+        for (const ev of events) {
+          if (!ev || !ev.source_global_id || !ev.target_global_id) {
+            continue;
+          }
+          if (ev.event_type && ev.event_type !== "global_id.merged") {
+            continue;
+          }
+          const srcId = String(ev.source_global_id);
+          const dstId = String(ev.target_global_id);
+
+          for (const alert of state.alertsById.values()) {
+            if (alert.global_id === srcId) {
+              alert.global_id = dstId;
+              alertsChanged = true;
+            }
+            if (alert.evidence_meta && alert.evidence_meta.owner_global_id === srcId) {
+              alert.evidence_meta.owner_global_id = dstId;
+              alertsChanged = true;
+            }
+          }
+          for (const track of state.activeTracks) {
+            if (track && track.global_id === srcId) {
+              track.global_id = dstId;
+            }
+          }
+          if (state.selectedInspectorOwnerId === srcId) {
+            state.selectedInspectorOwnerId = dstId;
+          }
+          if (state.selectedGlobalId === srcId) {
+            inspectGlobalTrack(dstId, state.selectedInspectorOwnerId);
+          }
+
+          const confSuffix = Number.isFinite(ev.confidence)
+            ? " (" + Math.round(Number(ev.confidence) * 100) + "%)"
+            : "";
+          showToast("Identity merged: " + srcId + " -> " + dstId + confSuffix, "ok");
+        }
+        if (alertsChanged) {
+          updateCounters();
+          renderAlertsFeed();
+        }
+      }
+
       function connectWebSocket() {
         if (state.wsReconnectTimer !== null) {
           window.clearTimeout(state.wsReconnectTimer);
@@ -1678,6 +2260,9 @@
               mergeAlertList(snap.new_alerts, true);
             } else {
               updateCounters();
+            }
+            if (Array.isArray(snap.merged_events) && snap.merged_events.length > 0) {
+              handleMergedEvents(snap.merged_events);
             }
           } catch (_err) {
             // Ignore malformed WS frame
@@ -2091,6 +2676,16 @@
           drawFrame(performance.now());
         });
 
+        dom.btnToggleCameras.addEventListener("click", () => {
+          setLiveCamerasOpen(!state.liveCamerasOpen);
+        });
+
+        dom.btnCollapseCameras.addEventListener("click", () => {
+          setLiveCamerasOpen(false);
+        });
+
+        window.addEventListener("beforeunload", stopLiveCameras);
+
         dom.btnCoordSpace.addEventListener("click", () => {
           state.viewCoordSpace = state.viewCoordSpace === "world" ? "pixel" : "world";
           dom.btnCoordSpace.textContent =
@@ -2221,7 +2816,7 @@
         renderAlertsFeed();
         renderTrackInspector();
         updateRoiHint();
-        await Promise.all([fetchTopology(true), fetchAlerts()]);
+        await Promise.all([fetchUiConfig(), fetchTopology(true), fetchAlerts()]);
         connectWebSocket();
         window.requestAnimationFrame(renderLoop);
       }

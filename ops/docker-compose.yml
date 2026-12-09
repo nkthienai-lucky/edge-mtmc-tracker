@@ -34,6 +34,18 @@ services:
     restart: unless-stopped
     logging: *default-logging
 
+  go2rtc:
+    image: alexxit/go2rtc:1.9.8
+    profiles: ["central", "live"]
+    depends_on:
+      - mediamtx
+    ports:
+      - "1984:1984"
+    volumes:
+      - ./go2rtc.yaml:/config/go2rtc.yaml:ro
+    restart: unless-stopped
+    logging: *default-logging
+
   central-mtmc:
     build:
       context: ..
@@ -44,10 +56,12 @@ services:
       - qdrant
     ports:
       - "8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ${CENTRAL_TOPOLOGY_HOST_PATH:-../configs/topology/town01_o_day_topology.yaml}:/app/config/topology.yaml:ro
       - ${CENTRAL_RULES_DIR_HOST_PATH:-../configs/rules}:/app/config/rules:ro
-      - ./data/central:/app/data
+      - central_data:/app/data
     environment:
       NATS_URL: nats://nats:4222
       QDRANT_URL: http://qdrant:6333
@@ -59,6 +73,19 @@ services:
       ST_D_MAX_OCCLUDED_M: "6.5"
       MTMC_TAU_ONLINE: "0.55"
       TRACK_TTL_MS: "60000"
+      GO2RTC_INTERNAL_URL: ${GO2RTC_INTERNAL_URL:-http://go2rtc:1984}
+      GO2RTC_PUBLIC_URL: ${GO2RTC_PUBLIC_URL:-/go2rtc}
+      EDGE_CROP_URLS: ${EDGE_CROP_URLS:-http://host.docker.internal:9102}
+      EDGE_CROP_TOKEN: ${EDGE_CROP_TOKEN:-}
+      ENABLE_DECISION_VERIFIER: ${ENABLE_DECISION_VERIFIER:-false}
+      DECISION_VERIFIER_PROVIDER: ${DECISION_VERIFIER_PROVIDER:-gemini_decisions}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_IS_FREE_TIER: ${GEMINI_IS_FREE_TIER:-true}
+      OPENAI_COMPAT_BASE_URL: ${OPENAI_COMPAT_BASE_URL:-}
+      OPENAI_COMPAT_MODEL: ${OPENAI_COMPAT_MODEL:-gpt-4o-mini}
+      OPENAI_COMPAT_API_KEY: ${OPENAI_COMPAT_API_KEY:-}
+      PRIVACY_MODE: ${PRIVACY_MODE:-strict}
+      ALLOW_PUBLIC_DEMO_VERIFIER: ${ALLOW_PUBLIC_DEMO_VERIFIER:-false}
     mem_limit: 2g
     restart: unless-stopped
     logging: *default-logging
@@ -74,3 +101,6 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
     logging: *default-logging
+
+volumes:
+  central_data:
