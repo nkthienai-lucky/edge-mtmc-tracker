@@ -146,6 +146,31 @@ def test_demo_ui_required_endpoints_canvas_and_ws_resilience() -> None:
     )
     assert "100" in script_src
 
+    # Verify drawTracks filters out non-world tracks (matches collectWorldBoundsPoints/drawRois)
+    draw_tracks_match = re.search(
+        r"function\s+drawTracks\s*\([^)]*\)\s*\{.*?\n {6}\}",
+        script_src,
+        re.DOTALL,
+    )
+    assert draw_tracks_match is not None
+    assert 'coord_space !== "world"' in draw_tracks_match.group(0)
+
+    # Verify fetchAlerts reconciles alertsById unconditionally from unfiltered /api/v1/alerts?limit=500
+    fetch_alerts_match = re.search(
+        r"async\s+function\s+fetchAlerts\s*\(\)\s*\{.*?\n {6}\}",
+        script_src,
+        re.DOTALL,
+    )
+    assert fetch_alerts_match is not None
+    fetch_alerts_body = fetch_alerts_match.group(0)
+    assert "/api/v1/alerts?limit=500" in fetch_alerts_body
+    assert "state.alertsById.clear()" in fetch_alerts_body
+    assert "if (!qs)" not in fetch_alerts_body
+
+    # Verify MONO_FONT is cached once rather than calling getComputedStyle per frame
+    assert "const MONO_FONT" in script_src
+    assert script_src.count("getComputedStyle(") == 1
+
 
 def test_demo_ui_javascript_syntax_valid() -> None:
     html = _fetch_ui_html()

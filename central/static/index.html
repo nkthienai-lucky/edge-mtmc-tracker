@@ -831,6 +831,9 @@
       };
 
       const ctx = dom.canvas.getContext("2d");
+      const MONO_FONT =
+        getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() ||
+        "monospace";
 
       function el(tag, className, text) {
         const node = document.createElement(tag);
@@ -1257,24 +1260,14 @@
 
       async function fetchAlerts() {
         try {
-          const params = new URLSearchParams();
-          if (state.filterRuleType) {
-            params.set("rule_type", state.filterRuleType);
-          }
-          if (state.filterState) {
-            params.set("state", state.filterState);
-          }
-          const qs = params.toString();
-          const url = qs ? "/api/v1/alerts?" + qs : "/api/v1/alerts";
-          const res = await fetch(url);
+          const res = await fetch("/api/v1/alerts?limit=500");
           if (!res.ok) {
             throw new Error(await extractErrorMessage(res));
           }
           const data = await res.json();
-          if (!qs) {
-            state.alertsById.clear();
-          }
+          state.alertsById.clear();
           mergeAlertList(data.alerts || []);
+          drawFrame(performance.now());
         } catch (err) {
           showToast("Alerts fetch error: " + err.message, "error");
         }
@@ -1512,7 +1505,7 @@
 
         ctx.save();
         ctx.lineWidth = 1;
-        ctx.font = "10px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+        ctx.font = "10px " + MONO_FONT;
         ctx.fillStyle = "#475569";
 
         for (let gx = startX; gx <= maxX; gx += step) {
@@ -1650,7 +1643,7 @@
             cx /= screenPts.length;
             cy /= screenPts.length;
             ctx.fillStyle = palette.stroke;
-            ctx.font = "600 11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+            ctx.font = "600 11px " + MONO_FONT;
             ctx.textAlign = "center";
             ctx.fillText(roi.zone_id, cx, cy - 4);
             ctx.restore();
@@ -1677,7 +1670,7 @@
           ctx.stroke();
 
           ctx.fillStyle = "#bae6fd";
-          ctx.font = "700 11px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+          ctx.font = "700 11px " + MONO_FONT;
           ctx.textAlign = "center";
           ctx.fillText(cam.cam_id, sp[0], sp[1] - 12);
         }
@@ -1732,6 +1725,7 @@
         const pulse = 0.5 + 0.5 * Math.sin(nowMs / 210);
 
         for (const track of state.activeTracks) {
+          if (track.coord_space !== "world") continue;
           const color = CLASS_COLORS[track.cls_name] || "#cbd5e1";
           const trail = Array.isArray(track.trail) ? track.trail.filter(isFinitePt) : [];
           if (trail.length >= 2) {
@@ -1795,7 +1789,7 @@
           ctx.stroke();
 
           ctx.fillStyle = "#f8fafc";
-          ctx.font = "600 10px " + getComputedStyle(document.documentElement).getPropertyValue("--mono");
+          ctx.font = "600 10px " + MONO_FONT;
           ctx.textAlign = "left";
           ctx.fillText(track.global_id + " (" + track.cls_name + ")", sp[0] + 9, sp[1] + 3);
           ctx.restore();
@@ -1809,7 +1803,7 @@
         }
       }
 
-      function renderLoop(nowMs) {
+      function drawFrame(nowMs) {
         ctx.clearRect(0, 0, state.view.width, state.view.height);
         drawWorldGrid();
         drawOverlapLinks();
@@ -1817,6 +1811,10 @@
         drawCameraOrigins();
         drawDraftRoi();
         drawTracks(nowMs);
+      }
+
+      function renderLoop(nowMs) {
+        drawFrame(nowMs);
         window.requestAnimationFrame(renderLoop);
       }
 
@@ -1841,11 +1839,17 @@
       function attachListeners() {
         dom.filterRuleType.addEventListener("change", () => {
           state.filterRuleType = dom.filterRuleType.value;
+          renderAlertsFeed();
+          updateCounters();
+          drawFrame(performance.now());
           fetchAlerts();
         });
 
         dom.filterState.addEventListener("change", () => {
           state.filterState = dom.filterState.value;
+          renderAlertsFeed();
+          updateCounters();
+          drawFrame(performance.now());
           fetchAlerts();
         });
 
