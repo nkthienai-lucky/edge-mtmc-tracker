@@ -212,6 +212,15 @@ impl RustSCTCore {
                 return Err("buffer_seconds * frame_rate must be finite".to_string());
             }
             let rounded = buf_frames_raw.round_ties_even();
+            #[cfg(target_pointer_width = "32")]
+            const MAX_BUFFER_FRAMES_F64: f64 = u32::MAX as f64;
+            #[cfg(not(target_pointer_width = "32"))]
+            const MAX_BUFFER_FRAMES_F64: f64 = 9_007_199_254_740_991.0; // (1 << 53) - 1
+            if rounded > MAX_BUFFER_FRAMES_F64 {
+                return Err(format!(
+                    "buffer_seconds * frame_rate exceeds maximum supported buffer frames: {rounded}"
+                ));
+            }
             let rounded_usize = if rounded <= 0.0 { 0 } else { rounded as usize };
             rounded_usize.max(5)
         };
@@ -690,6 +699,19 @@ mod tests {
         };
         let trk = RustSCTCore::new(cfg).unwrap();
         assert_eq!(trk.lost_track_buffer(), 5);
+    }
+
+    #[test]
+    fn extreme_finite_buffer_seconds_is_rejected_cleanly() {
+        for bad_sec in [1e20_f64, 9_007_199_254_740_992.0_f64 / 30.0] {
+            let cfg = TrackerConfig {
+                frame_rate: 30.0,
+                buffer_seconds: Some(bad_sec),
+                ..Default::default()
+            };
+            let res = RustSCTCore::new(cfg);
+            assert!(res.is_err(), "expected Err for buffer_seconds={bad_sec}");
+        }
     }
 
     #[test]

@@ -632,6 +632,13 @@ def test_backend_auto_resolution_and_missing_rust_extension(
     assert type(trk_auto) is ImprovedSCTTracker
     assert trk_auto.backend == "rust"
 
+    # Extreme finite buffer_seconds must fail cleanly with ValueError (not saturate to usize::MAX)
+    for bad_sec in (1e20, float(1 << 53) / 30.0):
+        with pytest.raises(ValueError):
+            rs_sct.PyRustSCTCore(frame_rate=30.0, buffer_seconds=bad_sec)
+        with pytest.raises(ValueError):
+            ImprovedSCTTracker(frame_rate=30.0, buffer_seconds=bad_sec, backend="rust")
+
     # Simulate missing edge_mtmc_sct_rs extension
     monkeypatch.setitem(sys.modules, "edge_mtmc_sct_rs", None)
     assert is_rust_sct_available() is False

@@ -857,3 +857,44 @@ def test_edge_worker_from_config_reads_edge_crop_token_env_fallback(
     w_none = EdgeWorker.from_config(cfg_absent)
     assert w_none._crop_server is not None
     assert w_none._crop_server._auth_token is None
+
+
+@pytest.mark.parametrize(
+    "utf8_token",
+    [
+        "tökén-UTF8-🔐",
+        "mật-khẩu-🔐",
+        "tok-greek-Π",  # UTF-8 ends with 0xA0 (\xce\xa0)
+        "tok-cyrillic-Р",  # UTF-8 ends with 0xA0 (\xd0\xa0)
+    ],
+)
+def test_edge_crop_server_utf8_non_ascii_token_roundtrip(utf8_token: str) -> None:
+    """EdgeCropServer compares raw wire bytes (latin-1 decoded) against UTF-8 auth_token."""
+
+    async def _run() -> None:
+        now_ms = time.time_ns() // 1_000_000
+        buf = EdgeCropBuffer(max_items=8, ttl_ms=30_000, cache_hz=10.0)
+        frame = _make_patterned_frame(320, 240)
+        assert buf.put("C01", 7, 15, now_ms, frame, (20.0, 20.0, 100.0, 100.0)) is True
+
+        server = EdgeCropServer(buf, host="127.0.0.1", port=0, auth_token=utf8_token)
+        await server.start()
+        try:
+            base_url = f"http://127.0.0.1:{server.bound_port}"
+            async with httpx.AsyncClient(base_url=base_url, timeout=3.0) as client:
+                r_ok = await client.get(
+                    "/edge/crops/C01/7/latest",
+                    headers=[(b"X-Edge-Crop-Token", utf8_token.encode("utf-8"))],
+                )
+                assert r_ok.status_code == 200
+                assert r_ok.content[:2] == b"\xff\xd8"
+
+                r_bad = await client.get(
+                    "/edge/crops/C01/7/latest",
+                    headers=[(b"X-Edge-Crop-Token", (utf8_token + "x").encode("utf-8"))],
+                )
+                assert r_bad.status_code == 401
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())

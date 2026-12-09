@@ -203,6 +203,11 @@ if [[ "${MODE}" == "stop" ]]; then
   require_compose
   stop_recorded_pids
   "${COMPOSE_CMD[@]}" down
+  if [[ -d "${RUNTIME_STATE_DIR}" && ! -L "${RUNTIME_STATE_DIR}" && -O "${RUNTIME_STATE_DIR}" ]]; then
+    if [[ -d "${RUNTIME_STATE_DIR}/cams2" && ! -L "${RUNTIME_STATE_DIR}/cams2" ]]; then
+      rm -rf "${RUNTIME_STATE_DIR}/cams2"
+    fi
+  fi
   echo "Stopped live demo processes and Docker Compose services (volumes preserved)."
   exit 0
 fi
@@ -288,7 +293,7 @@ cleanup() {
   if [[ -n "${TEMP_CFG}" ]]; then
     rm -f "${TEMP_CFG}"
   fi
-  if [[ -n "${TEMP_2CAM_DIR}" ]]; then
+  if [[ "${KEEP_INFRA}" -eq 0 && -n "${TEMP_2CAM_DIR}" && ! -L "${TEMP_2CAM_DIR}" ]]; then
     rm -rf "${TEMP_2CAM_DIR}"
   fi
   if [[ -d "${RUNTIME_STATE_DIR}" && ! -L "${RUNTIME_STATE_DIR}" && -O "${RUNTIME_STATE_DIR}" ]]; then
@@ -316,8 +321,13 @@ trap 'on_signal 143' TERM
 
 ensure_runtime_state_dir
 if [[ "${CAMS}" == "2" && -z "${CENTRAL_TOPOLOGY_HOST_PATH:-}" ]]; then
-  TEMP_2CAM_DIR="$(mktemp -d "${TMPDIR:-/tmp}/edge-mtmc-live-2cam-XXXXXX")"
-  chmod 755 "${TEMP_2CAM_DIR}"
+  TEMP_2CAM_DIR="${RUNTIME_STATE_DIR}/cams2"
+  if [[ -L "${TEMP_2CAM_DIR}" ]]; then
+    echo "Error: unsafe symlink at ${TEMP_2CAM_DIR}" >&2
+    exit 1
+  fi
+  rm -rf "${TEMP_2CAM_DIR}"
+  mkdir -p -m 755 "${TEMP_2CAM_DIR}"
   cat > "${TEMP_2CAM_DIR}/topology.yaml" <<'YAML'
 cameras:
   cam_01: {}

@@ -41,7 +41,7 @@ from common.schemas import (
 if TYPE_CHECKING:
     from analytics.rules import RuleEngine
     from central.db import WarmDatabase
-    from tracking.mtmc.online_associator import OnlineMTMCAssociator
+    from tracking.mtmc.online_associator import AmbiguousMTMCCandidate, OnlineMTMCAssociator
     from tracking.mtmc.topology import CameraTopology, SpatioTemporalGraph
 
 MAX_TRAIL_POINTS = 30
@@ -255,6 +255,7 @@ class TrackStore:
         self._global_tracks: dict[str, GlobalTrackRecord] = {}
         self._last_closed_global_id: dict[tuple[str, int], str] = {}
         self._rebound_aliases: OrderedDict[str, tuple[str, int]] = OrderedDict()
+        self._emitted_merge_keys: OrderedDict[tuple[str, str], None] = OrderedDict()
 
         self._recent_alerts: deque[tuple[int, dict[str, Any]]] = deque(maxlen=max_recent_alerts)
         self._recent_merges: deque[tuple[int, GlobalIDMergedEvent]] = deque(
@@ -289,6 +290,21 @@ class TrackStore:
         if self._associator is None:
             return (0, True)
         return (self._associator.gallery_size, self._associator.gallery_healthy)
+
+    @property
+    def st_graph(self) -> SpatioTemporalGraph | None:
+        """Return the active MTMC SpatioTemporalGraph if an associator is attached."""
+        return self._associator.st_graph if self._associator is not None else None
+
+    def get_st_graph(self) -> SpatioTemporalGraph | None:
+        """Return the active MTMC SpatioTemporalGraph if an associator is attached."""
+        return self.st_graph
+
+    def consume_ambiguous_mtmc_candidates(self) -> list[AmbiguousMTMCCandidate]:
+        """Drain and return queued ambiguous MTMC pairs awaiting Tier-2 tie-breaking."""
+        if self._associator is None:
+            return []
+        return self._associator.consume_ambiguous_candidates()
 
     def reconcile_gallery(self) -> bool:
         """Reconcile the backing vector gallery from shadow RAM if unhealthy."""
@@ -325,6 +341,49 @@ class TrackStore:
                 self._rebound_aliases[src] = (target_gid, max(alias_ts, now_ms))
         while len(self._rebound_aliases) > self._max_aliases:
             self._rebound_aliases.popitem(last=False)
+
+    def _has_remaining_refs_unlocked(self, candidate_olds: set[str]) -> bool:
+        if not candidate_olds:
+            return False
+        if any(rec.global_id in candidate_olds for rec in self.active_tracks.values()):
+            return True
+        if any(gid in candidate_olds for gid in self.local_to_global.values()):
+            return True
+        if any(gid in candidate_olds for gid in self._last_closed_global_id.values()):
+            return True
+        if any(lrec.global_id in candidate_olds for lrec in self._local_tracklets.values()):
+            return True
+        if any(old_gid in self._global_tracks for old_gid in candidate_olds):
+            return True
+        for _, payload in self._recent_alerts:
+            if payload.get("global_id") in candidate_olds:
+                return True
+            ev_meta = payload.get("evidence_meta")
+            if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in candidate_olds:
+                return True
+        for item in self._pending_tier2_alerts:
+            if item.global_id in candidate_olds:
+                return True
+            ev_meta = item.evidence_meta
+            if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in candidate_olds:
+                return True
+        return False
+
+    def _record_emitted_merge_key_unlocked(
+        self, candidate_olds: set[str], resolved_dst: str
+    ) -> None:
+        for src, dst in list(self._emitted_merge_keys):
+            if dst in candidate_olds:
+                self._emitted_merge_keys.pop((src, dst), None)
+                if src != resolved_dst:
+                    self._emitted_merge_keys[(src, resolved_dst)] = None
+        for old_gid in candidate_olds:
+            if old_gid != resolved_dst:
+                key = (old_gid, resolved_dst)
+                self._emitted_merge_keys[key] = None
+                self._emitted_merge_keys.move_to_end(key)
+        while len(self._emitted_merge_keys) > self._max_aliases:
+            self._emitted_merge_keys.popitem(last=False)
 
     def _push_recent_alert_unlocked(self, payload: dict[str, Any]) -> None:
         alert_id = payload.get("alert_id")
@@ -1655,52 +1714,59 @@ class TrackStore:
                 now_ms = int(ts_ms) if ts_ms is not None else self._clock_ms()
                 resolved_src = self._resolve_alias_unlocked(source_global_id)
                 resolved_dst = self._resolve_alias_unlocked(target_global_id)
-                if resolved_src == resolved_dst:
-                    if source_global_id != resolved_dst:
-                        self._record_alias_unlocked(source_global_id, resolved_dst, now_ms)
+                if source_global_id == resolved_dst:
                     return None
 
-                old_set = {source_global_id, resolved_src}
-                self._record_alias_unlocked(resolved_src, resolved_dst, now_ms)
-                if source_global_id != resolved_src:
-                    self._record_alias_unlocked(source_global_id, resolved_dst, now_ms)
+                candidate_olds = {source_global_id, resolved_src} - {resolved_dst}
+                if (
+                    (source_global_id, resolved_dst) in self._emitted_merge_keys
+                    and not self._has_remaining_refs_unlocked(candidate_olds)
+                ):
+                    return None
+
+                for old_gid in candidate_olds:
+                    self._record_alias_unlocked(old_gid, resolved_dst, now_ms)
 
                 for rec in self.active_tracks.values():
-                    if rec.global_id in old_set:
+                    if rec.global_id in candidate_olds:
                         rec.global_id = resolved_dst
 
                 for key, gid in list(self.local_to_global.items()):
-                    if gid in old_set:
+                    if gid in candidate_olds:
                         self.local_to_global[key] = resolved_dst
 
                 for key, gid in list(self._last_closed_global_id.items()):
-                    if gid in old_set:
+                    if gid in candidate_olds:
                         self._last_closed_global_id[key] = resolved_dst
 
-                src_grec = self._global_tracks.get(resolved_src)
-                if src_grec is not None:
-                    for uid in list(src_grec.local_uids):
-                        lrec = self._local_tracklets.get(uid)
-                        if lrec is not None:
-                            self._attach_local_to_global_unlocked(lrec, resolved_dst)
+                for old_gid in candidate_olds:
+                    src_grec = self._global_tracks.get(old_gid)
+                    if src_grec is not None:
+                        for uid in list(src_grec.local_uids):
+                            lrec = self._local_tracklets.get(uid)
+                            if lrec is not None:
+                                self._attach_local_to_global_unlocked(lrec, resolved_dst)
 
                 for lrec in list(self._local_tracklets.values()):
-                    if lrec.global_id in old_set:
+                    if lrec.global_id in candidate_olds:
                         self._attach_local_to_global_unlocked(lrec, resolved_dst)
 
-                rem_src = self._global_tracks.get(resolved_src)
-                if rem_src is not None and not rem_src.local_uids:
-                    del self._global_tracks[resolved_src]
+                for old_gid in candidate_olds:
+                    rem_src = self._global_tracks.get(old_gid)
+                    if rem_src is not None and not rem_src.local_uids:
+                        del self._global_tracks[old_gid]
 
-                self._rebind_recent_alerts_unlocked(old_set, resolved_dst)
+                self._rebind_recent_alerts_unlocked(candidate_olds, resolved_dst)
 
+                event_src = resolved_src if resolved_src != resolved_dst else source_global_id
                 merge_event = GlobalIDMergedEvent(
-                    source_global_id=resolved_src,
+                    source_global_id=event_src,
                     target_global_id=resolved_dst,
                     confidence=conf_val,
                     ts_ms=now_ms,
                 )
                 self._push_recent_merge_unlocked(merge_event)
+                self._record_emitted_merge_key_unlocked(candidate_olds, resolved_dst)
 
                 if self._db is not None:
                     dst_grec = self._global_tracks.get(resolved_dst)
@@ -1709,10 +1775,10 @@ class TrackStore:
                         last_cam_id = lrecs[-1].cam_id if lrecs else ""
                         global_row = _snapshot_global_row(dst_grec, last_cam_id)
 
+            ordered_olds = [event_src, *(g for g in sorted(candidate_olds) if g != event_src)]
             if self._rule_engine is not None:
-                self._rule_engine.rebind_global_id(resolved_src, resolved_dst)
-                if source_global_id != resolved_src:
-                    self._rule_engine.rebind_global_id(source_global_id, resolved_dst)
+                for old_gid in ordered_olds:
+                    self._rule_engine.rebind_global_id(old_gid, resolved_dst)
 
             if self._db is not None:
                 if global_row is None:
@@ -1720,7 +1786,11 @@ class TrackStore:
                     if db_dst_row is not None:
                         global_row = db_dst_row
                     else:
-                        db_src_row = self._db.get_global_track(resolved_src)
+                        db_src_row = None
+                        for old_gid in ordered_olds:
+                            db_src_row = self._db.get_global_track(old_gid)
+                            if db_src_row is not None:
+                                break
                         global_row = {
                             "global_id": resolved_dst,
                             "cls_name": db_src_row["cls_name"] if db_src_row else "unknown",
@@ -1734,9 +1804,8 @@ class TrackStore:
                             "attributes": db_src_row["attributes"] if db_src_row else {},
                             "status": db_src_row["status"] if db_src_row else "closed",
                         }
-                self._db.merge_global_track(resolved_src, global_row)
-                if source_global_id != resolved_src:
-                    self._db.merge_global_track(source_global_id, global_row)
+                for old_gid in ordered_olds:
+                    self._db.merge_global_track(old_gid, global_row)
 
             return merge_event
 

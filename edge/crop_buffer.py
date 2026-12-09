@@ -509,7 +509,7 @@ class EdgeCropServer:
             if ":" not in line:
                 return _json_error(400, "Bad Request", "Malformed HTTP header")
             hname, hval = line.split(":", 1)
-            headers[hname.strip().lower()] = hval.strip()
+            headers[hname.strip().lower()] = hval.strip(" \t")
 
         raw_path, _, query_str = target.partition("?")
         if not raw_path.startswith("/"):
@@ -537,7 +537,11 @@ class EdgeCropServer:
 
         if self._auth_token is not None:
             provided = headers.get("x-edge-crop-token", "")
-            if not hmac.compare_digest(provided.encode("utf-8"), self._auth_token.encode("utf-8")):
+            try:
+                provided_bytes = provided.encode("latin-1")
+            except UnicodeEncodeError:
+                return _json_error(401, "Unauthorized", "Invalid or missing X-Edge-Crop-Token")
+            if not hmac.compare_digest(provided_bytes, self._auth_token.encode("utf-8")):
                 return _json_error(401, "Unauthorized", "Invalid or missing X-Edge-Crop-Token")
 
         redact_override: bool | None = None

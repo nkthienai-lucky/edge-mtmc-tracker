@@ -1503,8 +1503,18 @@ def test_verifier_offloads_store_mutations_to_worker_threads(
 
         verdict_thread_ids: list[int] = []
         merge_thread_ids: list[int] = []
+        consume_alerts_thread_ids: list[int] = []
+        consume_cands_thread_ids: list[int] = []
+        find_ref_thread_ids: list[int] = []
+        resolve_gid_thread_ids: list[int] = []
+        set_wake_thread_ids: list[int] = []
+
         orig_apply_verdict = store.apply_tier2_alert_verdict
         orig_apply_merge = store.apply_retroactive_merge
+        orig_consume_alerts = store.consume_pending_tier2_alerts
+        orig_find_ref = store.find_tracklet_ref_for_global_id
+        orig_resolve_gid = store.resolve_global_id
+        orig_set_wake = store.set_tier2_wake_callback
 
         def spy_apply_verdict(*args: Any, **kwargs: Any) -> Any:
             verdict_thread_ids.append(threading.get_ident())
@@ -1514,8 +1524,37 @@ def test_verifier_offloads_store_mutations_to_worker_threads(
             merge_thread_ids.append(threading.get_ident())
             return orig_apply_merge(*args, **kwargs)
 
+        def spy_consume_alerts() -> Any:
+            consume_alerts_thread_ids.append(threading.get_ident())
+            return orig_consume_alerts()
+
+        def spy_find_ref(*args: Any, **kwargs: Any) -> Any:
+            find_ref_thread_ids.append(threading.get_ident())
+            return orig_find_ref(*args, **kwargs)
+
+        def spy_resolve_gid(*args: Any, **kwargs: Any) -> Any:
+            resolve_gid_thread_ids.append(threading.get_ident())
+            return orig_resolve_gid(*args, **kwargs)
+
+        def spy_set_wake(*args: Any, **kwargs: Any) -> Any:
+            set_wake_thread_ids.append(threading.get_ident())
+            return orig_set_wake(*args, **kwargs)
+
         monkeypatch.setattr(store, "apply_tier2_alert_verdict", spy_apply_verdict)
         monkeypatch.setattr(store, "apply_retroactive_merge", spy_apply_merge)
+        monkeypatch.setattr(store, "consume_pending_tier2_alerts", spy_consume_alerts)
+        monkeypatch.setattr(store, "find_tracklet_ref_for_global_id", spy_find_ref)
+        monkeypatch.setattr(store, "resolve_global_id", spy_resolve_gid)
+        monkeypatch.setattr(store, "set_tier2_wake_callback", spy_set_wake)
+
+        if hasattr(store, "consume_ambiguous_mtmc_candidates"):
+            orig_consume_cands = store.consume_ambiguous_mtmc_candidates
+
+            def spy_consume_cands() -> Any:
+                consume_cands_thread_ids.append(threading.get_ident())
+                return orig_consume_cands()
+
+            monkeypatch.setattr(store, "consume_ambiguous_mtmc_candidates", spy_consume_cands)
 
         def handler(request: httpx.Request) -> httpx.Response:
             if request.url.path.startswith("/edge/crops/"):
@@ -1595,6 +1634,45 @@ def test_verifier_offloads_store_mutations_to_worker_threads(
             assert merged is not None
             assert len(merge_thread_ids) == 1
             assert merge_thread_ids[0] != loop_thread_id
+            assert len(resolve_gid_thread_ids) >= 2
+            assert all(tid != loop_thread_id for tid in resolve_gid_thread_ids)
+
+            # Owner fallback alert triggers find_tracklet_ref_for_global_id off-loop
+            mod_alert = db.insert_alert(
+                AlertRecord(
+                    alert_id="alt_offload_owner",
+                    rule_type="ABANDONED_OBJECT",
+                    severity="high",
+                    global_id="blob_11",
+                    cam_id="C01",
+                    zone_id="rz_1",
+                    state="CONFIRMED",
+                    triggered_ts_ms=1100,
+                    confirmed_ts_ms=1500,
+                    evidence_meta={"cls_name": "suitcase", "owner_global_id": gid1},
+                )
+            )
+            mod_verdict = await verifier.verify_alert(mod_alert)
+            assert mod_verdict.decision == "confirmed"
+            assert len(find_ref_thread_ids) == 1
+            assert find_ref_thread_ids[0] != loop_thread_id
+
+            # process_pending() offloads consume_pending_tier2_alerts & consume_ambiguous_mtmc_candidates
+            with store._lock:
+                store._pending_tier2_alerts.append(alert)
+            await verifier.start()
+            try:
+                await verifier.process_pending()
+            finally:
+                await verifier.stop()
+            assert len(consume_alerts_thread_ids) >= 1
+            assert all(tid != loop_thread_id for tid in consume_alerts_thread_ids)
+            assert len(consume_cands_thread_ids) >= 1
+            assert all(tid != loop_thread_id for tid in consume_cands_thread_ids)
+            assert len(set_wake_thread_ids) >= 2
+            assert all(tid != loop_thread_id for tid in set_wake_thread_ids)
+            assert store.st_graph is st_graph
+            assert store.get_st_graph() is st_graph
 
         asyncio.run(run_async())
     finally:
@@ -1643,5 +1721,191 @@ def test_verifier_edge_crop_transient_error_falls_back_to_latest(tmp_path: Path)
             "/edge/crops/C01/1/12",
             "/edge/crops/C01/1/latest",
         ]
+    finally:
+        db.close()
+
+
+def test_verifier_live_edge_crop_server_utf8_token_roundtrip(tmp_path: Path) -> None:
+    """DecisionVerifier sends UTF-8 X-Edge-Crop-Token wire bytes accepted by live EdgeCropServer."""
+    import time
+
+    from edge.crop_buffer import EdgeCropBuffer, EdgeCropServer
+
+    utf8_token = "tökén-UTF8-🔐"
+    db, store, alert = _make_verifier_store_with_alert(tmp_path)
+
+    class _LoopbackOrMockTransport(httpx.AsyncBaseTransport):
+        def __init__(self, crop_base_url: str) -> None:
+            self._crop_base_url = crop_base_url
+            self._real = httpx.AsyncHTTPTransport()
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1beta/decisions":
+                return httpx.Response(
+                    200,
+                    json={
+                        "answers": {
+                            "is_real_violation": {"noul": 0.92, "confidence": 0.92},
+                            "is_authorized_or_emergency": {"noul": 0.05, "confidence": 0.95},
+                            "is_weather_or_shadow_artifact": {"noul": 0.05, "confidence": 0.95},
+                            "severity": {"choice": "high", "confidence": 0.9},
+                        }
+                    },
+                )
+            return await self._real.handle_async_request(request)
+
+        async def aclose(self) -> None:
+            await self._real.aclose()
+
+    async def _run() -> None:
+        buf = EdgeCropBuffer(max_items=8, ttl_ms=60_000, cache_hz=10.0)
+        frame = np.full((120, 160, 3), 180, dtype=np.uint8)
+        now_ms = time.time_ns() // 1_000_000
+        assert buf.put("C01", 1, 12, now_ms, frame, (10.0, 10.0, 60.0, 60.0)) is True
+
+        server = EdgeCropServer(buf, host="127.0.0.1", port=0, auth_token=utf8_token)
+        await server.start()
+        try:
+            crop_url = f"http://127.0.0.1:{server.bound_port}"
+            verifier = DecisionVerifier(
+                store=store,
+                config=DecisionVerifierConfig(
+                    enabled=True,
+                    provider="gemini_decisions",
+                    gemini_api_key="k",
+                    gemini_is_free_tier=False,
+                    edge_crop_urls=crop_url,
+                    edge_crop_token=utf8_token,
+                ),
+                transport=_LoopbackOrMockTransport(crop_url),
+            )
+            verdict = await verifier.verify_alert(alert)
+            assert verdict.decision == "confirmed"
+            assert verdict.reason is None
+        finally:
+            await server.stop()
+
+    try:
+        asyncio.run(_run())
+    finally:
+        db.close()
+
+
+def test_store_retroactive_merge_interlock_race_barrier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent apply_keyframe between Associator merge and Store._lock must not suppress GlobalIDMergedEvent or sibling rebinds."""
+    db = WarmDatabase(tmp_path / "race.db")
+    try:
+        gallery = InMemoryVectorGallery()
+        st_graph = SpatioTemporalGraph(topology=None, use_cross_cam_st=False)
+        associator = OnlineMTMCAssociator(
+            st_graph=st_graph,
+            gallery=gallery,
+            config=OnlineAssociatorConfig(tau_online=0.95),
+        )
+        engine = _make_rule_engine_with_zone("C01")
+        store = TrackStore(
+            track_ttl_ms=60_000,
+            associator=associator,
+            rule_engine=engine,
+            db=db,
+        )
+
+        vec_target = _unit_vec(10)
+        vec_source = _unit_vec(20)
+        # Target GID on C01:1
+        store.apply_update(_make_update(cam_id="C01", frame_id=1, ts_ms=1000, local_id=1))
+        target_gid = store.apply_keyframe(
+            _make_keyframe(cam_id="C01", local_id=1, frame_id=1, ts_ms=1000, vec=vec_target)
+        )
+        assert target_gid == "G000001"
+
+        # Source GID with TWO tracklets (C01:2 triggers alert, C02:3 is sibling on same G000002)
+        for idx, ts in enumerate((1100, 1200, 1400), start=1):
+            store.apply_update(_make_update(cam_id="C01", frame_id=idx, ts_ms=ts, local_id=2))
+        src_gid_a = store.apply_keyframe(
+            _make_keyframe(cam_id="C01", local_id=2, frame_id=3, ts_ms=1400, vec=vec_source)
+        )
+        store.apply_update(_make_update(cam_id="C02", frame_id=1, ts_ms=1500, local_id=3))
+        src_gid_b = store.apply_keyframe(
+            _make_keyframe(cam_id="C02", local_id=3, frame_id=1, ts_ms=1500, vec=vec_source)
+        )
+        assert src_gid_a == "G000002"
+        assert src_gid_b == "G000002"
+
+        # Barrier: right after associator.merge_global_ids_off_hot_path returns, run apply_keyframe on C01:2!
+        orig_assoc_merge = associator.merge_global_ids_off_hot_path
+        raced = {"done": False}
+
+        def barrier_assoc_merge(src: str, dst: str) -> str:
+            res = orig_assoc_merge(src, dst)
+            if not raced["done"]:
+                raced["done"] = True
+                # Concurrent apply_keyframe sees G000001 from associator & writes G000002->G000001 into _rebound_aliases
+                kf_gid = store.apply_keyframe(
+                    _make_keyframe(cam_id="C01", local_id=2, frame_id=4, ts_ms=1600, vec=vec_source)
+                )
+                assert kf_gid == target_gid
+            return res
+
+        monkeypatch.setattr(associator, "merge_global_ids_off_hot_path", barrier_assoc_merge)
+
+        seq_before = store.latest_alert_seq()
+        merged_ev = store.apply_retroactive_merge(
+            "G000002", target_gid, confidence=0.89, ts_ms=1700
+        )
+        assert raced["done"] is True
+        # Must STILL emit GlobalIDMergedEvent!
+        assert merged_ev is not None
+        assert merged_ev.target_global_id == target_gid
+
+        snap, _ = store.build_ws_snapshot_with_cursor(seq_before)
+        assert len(snap.merged_events) == 1
+        assert snap.merged_events[0].target_global_id == target_gid
+
+        # Sibling C02:3 and RuleEngine + WarmDB must ALL be rebound to target_gid!
+        assert store.active_tracks[("C01", 2)].global_id == target_gid
+        assert store.active_tracks[("C02", 3)].global_id == target_gid
+        assert store.local_to_global[("C02", 3)] == target_gid
+        assert "G000002" not in store._global_tracks
+        for lrec in store._local_tracklets.values():
+            assert lrec.global_id == target_gid
+
+        # RuleEngine rebound check: engine alias points to target_gid
+        with engine._lock:
+            assert engine._rebound_aliases["G000002"][0] == target_gid
+
+        # Also verify DecisionVerifier never accesses private TrackStore._associator
+        verifier_src = (Path(__file__).resolve().parents[2] / "central" / "verifier.py").read_text(
+            encoding="utf-8"
+        )
+        assert "._associator" not in verifier_src
+
+        # WarmDB rebound check: zero rows left under G000002, alerts & tracklets under target_gid
+        assert db.resolve_global_id("G000002") == target_gid
+        resolved_row = db.get_global_track("G000002")
+        assert resolved_row is not None and resolved_row["global_id"] == target_gid
+        with db._lock:
+            distinct_global_rows = [
+                r[0]
+                for r in db._conn.execute("SELECT global_id FROM global_tracks").fetchall()
+            ]
+            distinct_gids = [
+                r[0]
+                for r in db._conn.execute(
+                    "SELECT DISTINCT global_id FROM local_tracklets"
+                ).fetchall()
+            ]
+        assert distinct_global_rows == [target_gid]
+        assert distinct_gids == [target_gid]
+        alerts_target, _ = db.list_alerts(global_id=target_gid)
+        assert len(alerts_target) >= 1
+        detail = store.get_global_track_detail(target_gid)
+        assert detail is not None
+        assert len(detail.local_tracklets) == 3
+
+        # Repeat merge is now idempotent (returns None)
+        assert store.apply_retroactive_merge("G000002", target_gid, confidence=0.89, ts_ms=1750) is None
     finally:
         db.close()

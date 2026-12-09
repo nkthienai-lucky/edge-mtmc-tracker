@@ -291,7 +291,7 @@ class DecisionVerifier:
             timeout=max(0.1, float(self._config.timeout_sec)),
             transport=self._transport,
         )
-        self._store.set_tier2_wake_callback(self.wake)
+        await asyncio.to_thread(self._store.set_tier2_wake_callback, self.wake)
         self._worker_task = asyncio.create_task(
             self._worker_loop(), name="central-decision-verifier"
         )
@@ -299,7 +299,7 @@ class DecisionVerifier:
     async def stop(self, timeout_sec: float = 5.0) -> None:
         """Stop the background verifier worker and close its HTTP client cleanly."""
         self._stopping = True
-        self._store.set_tier2_wake_callback(None)
+        await asyncio.to_thread(self._store.set_tier2_wake_callback, None)
         if self._wake_event is not None:
             self._wake_event.set()
         if self._worker_task is not None:
@@ -336,7 +336,7 @@ class DecisionVerifier:
 
     async def process_pending(self) -> None:
         """Drain and process pending alerts and ambiguous MTMC candidates."""
-        alerts = self._store.consume_pending_tier2_alerts()
+        alerts = await asyncio.to_thread(self._store.consume_pending_tier2_alerts)
         for alert in alerts:
             if self._stopping:
                 return
@@ -351,25 +351,24 @@ class DecisionVerifier:
                     context={"alert_id": alert.alert_id, "error": str(exc)},
                 )
 
-        associator = self._store._associator
-        if associator is not None:
-            candidates = associator.consume_ambiguous_candidates()
-            for cand in candidates:
-                if self._stopping:
-                    return
-                try:
-                    await self.evaluate_ambiguous_candidate(cand)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001
-                    self._logger.warning(
-                        "Tier-2 MTMC tie-breaker unexpected error",
-                        cam_id=cand.source_cam_id,
-                        context={
-                            "source_gid": cand.source_global_id,
-                            "target_gid": cand.target_global_id,
-                            "error": str(exc)},
-                    )
+        candidates = await asyncio.to_thread(self._store.consume_ambiguous_mtmc_candidates)
+        for cand in candidates:
+            if self._stopping:
+                return
+            try:
+                await self.evaluate_ambiguous_candidate(cand)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._logger.warning(
+                    "Tier-2 MTMC tie-breaker unexpected error",
+                    cam_id=cand.source_cam_id,
+                    context={
+                        "source_gid": cand.source_global_id,
+                        "target_gid": cand.target_global_id,
+                        "error": str(exc),
+                    },
+                )
 
     async def _with_client(self) -> tuple[httpx.AsyncClient, bool]:
         if self._client is not None:
@@ -392,9 +391,9 @@ class DecisionVerifier:
         base_url = self._resolve_crop_base_url(cam_id)
         if not base_url:
             return None
-        headers: dict[str, str] = {}
+        headers: list[tuple[bytes, bytes]] = []
         if self._config.edge_crop_token:
-            headers["X-Edge-Crop-Token"] = self._config.edge_crop_token
+            headers.append((b"X-Edge-Crop-Token", self._config.edge_crop_token.encode("utf-8")))
 
         cam_seg = quote(cam_id, safe="")
         candidates = (
@@ -416,7 +415,9 @@ class DecisionVerifier:
                 return bytes(resp.content)
         return None
 
-    def _resolve_alert_crop_ref(self, alert: AlertItem) -> tuple[str, int, int | None] | None:
+    async def _resolve_alert_crop_ref(
+        self, alert: AlertItem
+    ) -> tuple[str, int, int | None] | None:
         meta = alert.evidence_meta or {}
         local_id = _parse_int_or_none(meta.get("local_id"))
         frame_id = _parse_int_or_none(meta.get("frame_id"))
@@ -427,7 +428,11 @@ class DecisionVerifier:
         owner_gid = meta.get("owner_global_id")
         lookup_gid = owner_gid if isinstance(owner_gid, str) and owner_gid else alert.global_id
         if isinstance(lookup_gid, str) and lookup_gid and not lookup_gid.startswith("blob_"):
-            ref = self._store.find_tracklet_ref_for_global_id(lookup_gid, cam_id=alert.cam_id)
+            ref = await asyncio.to_thread(
+                self._store.find_tracklet_ref_for_global_id,
+                lookup_gid,
+                cam_id=alert.cam_id,
+            )
             if ref is not None:
                 return ref
         return None
@@ -734,7 +739,7 @@ class DecisionVerifier:
             )
             return verdict
 
-        crop_ref = self._resolve_alert_crop_ref(alert)
+        crop_ref = await self._resolve_alert_crop_ref(alert)
         if crop_ref is None:
             verdict = self._fallback_verdict("no_tracklet_crop_ref", ts_ms)
             await self._persist_alert_verdict(
@@ -922,8 +927,8 @@ class DecisionVerifier:
             )
             return None
 
-        src_gid = self._store.resolve_global_id(cand.source_global_id)
-        dst_gid = self._store.resolve_global_id(cand.target_global_id)
+        src_gid = await asyncio.to_thread(self._store.resolve_global_id, cand.source_global_id)
+        dst_gid = await asyncio.to_thread(self._store.resolve_global_id, cand.target_global_id)
         if src_gid == dst_gid:
             return None
 
@@ -949,8 +954,7 @@ class DecisionVerifier:
         if p_same is None or p_same < self._config.tiebreak_accept_threshold:
             return None
 
-        associator = self._store._associator
-        st_graph = associator.st_graph if associator is not None else None
+        st_graph = self._store.get_st_graph()
         return await asyncio.to_thread(
             self._store.apply_retroactive_merge,
             src_gid,
