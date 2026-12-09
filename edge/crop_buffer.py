@@ -212,10 +212,16 @@ class EdgeCropBuffer:
 
         img_h, img_w = frame_bgr.shape[:2]
         x, y, w, h = xywh
+        if x >= img_w or y >= img_h:
+            return False
         x1 = max(0, math.floor(x))
         y1 = max(0, math.floor(y))
-        x2 = min(img_w, math.ceil(x + w))
-        y2 = min(img_h, math.ceil(y + h))
+        x2_f = min(float(img_w), x + w)
+        y2_f = min(float(img_h), y + h)
+        if x2_f <= 0.0 or y2_f <= 0.0:
+            return False
+        x2 = math.ceil(x2_f)
+        y2 = math.ceil(y2_f)
         if x2 <= x1 or y2 <= y1:
             return False
 
@@ -243,7 +249,7 @@ class EdgeCropBuffer:
                     cv2.resize(crop, (new_w, new_h), interpolation=cv2.INTER_AREA)
                 )
 
-            effective_redact = self._redact_faces if redact is None else bool(redact)
+            effective_redact = self._redact_faces or bool(redact)
             entry_key = (cam_id, local_id_int, frame_id_int)
             if entry_key in self._entries:
                 self._entries.move_to_end(entry_key)
@@ -303,7 +309,7 @@ class EdgeCropBuffer:
                 return None
             self._entries.move_to_end(entry_key)
             crop_copy = entry.crop_bgr.copy()
-            should_redact = entry.redact if redact is None else bool(redact)
+            should_redact = self._redact_faces or entry.redact or bool(redact)
 
         cv2 = _get_cv2()
         if should_redact:
@@ -420,13 +426,17 @@ class EdgeCropServer:
         self._bound_port = None
         if server is not None:
             server.close()
-            with suppress(Exception):
-                await server.wait_closed()
         if self._client_tasks:
             for task in list(self._client_tasks):
                 task.cancel()
             await asyncio.gather(*list(self._client_tasks), return_exceptions=True)
             self._client_tasks.clear()
+        if server is not None:
+            if hasattr(server, "close_clients"):
+                with suppress(Exception):
+                    server.close_clients()
+            with suppress(Exception):
+                await server.wait_closed()
 
     def _on_client_connected(
         self,
@@ -454,12 +464,19 @@ class EdgeCropServer:
                     return None, None
                 return None, _json_error(400, "Bad Request", "Incomplete HTTP request")
             buf.extend(chunk)
-            if len(buf) > self._max_header_bytes:
-                return None, _json_error(431, "Request Header Fields Too Large", "Headers too large")
+            delim_idx = -1
             for delim in (b"\r\n\r\n", b"\n\n"):
                 idx = buf.find(delim)
-                if idx != -1:
-                    return bytes(buf[:idx]), None
+                if idx != -1 and (delim_idx == -1 or idx < delim_idx):
+                    delim_idx = idx
+            if delim_idx != -1:
+                if delim_idx > self._max_header_bytes:
+                    return None, _json_error(
+                        431, "Request Header Fields Too Large", "Headers too large"
+                    )
+                return bytes(buf[:delim_idx]), None
+            if len(buf) > self._max_header_bytes:
+                return None, _json_error(431, "Request Header Fields Too Large", "Headers too large")
 
     def _dispatch_request(self, raw_head: bytes) -> bytes:
         try:
@@ -502,18 +519,6 @@ class EdgeCropServer:
         if ".." in raw_path or ".." in decoded_path or "\\" in decoded_path or "\x00" in decoded_path:
             return _json_error(400, "Bad Request", "Invalid path")
 
-        redact_override: bool | None = None
-        if query_str:
-            qs = parse_qs(query_str, keep_blank_values=True)
-            if "redact" in qs:
-                raw_redact = qs["redact"][-1].strip().lower()
-                if raw_redact in ("1", "true", "yes"):
-                    redact_override = True
-                elif raw_redact in ("0", "false", "no"):
-                    redact_override = False
-                else:
-                    return _json_error(400, "Bad Request", "Invalid redact query parameter")
-
         if raw_path == "/health":
             payload = json.dumps(
                 {"status": "ok", "buffered_crops": self._buffer.count()}
@@ -532,8 +537,20 @@ class EdgeCropServer:
 
         if self._auth_token is not None:
             provided = headers.get("x-edge-crop-token", "")
-            if not hmac.compare_digest(provided, self._auth_token):
+            if not hmac.compare_digest(provided.encode("utf-8"), self._auth_token.encode("utf-8")):
                 return _json_error(401, "Unauthorized", "Invalid or missing X-Edge-Crop-Token")
+
+        redact_override: bool | None = None
+        if query_str:
+            qs = parse_qs(query_str, keep_blank_values=True)
+            if "redact" in qs:
+                raw_redact = qs["redact"][-1].strip().lower()
+                if raw_redact in ("1", "true", "yes"):
+                    redact_override = True
+                elif raw_redact in ("0", "false", "no"):
+                    redact_override = False
+                else:
+                    return _json_error(400, "Bad Request", "Invalid redact query parameter")
 
         cam_id = unquote(parts[2])
         local_id_raw = unquote(parts[3])

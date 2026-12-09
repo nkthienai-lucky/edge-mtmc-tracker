@@ -672,3 +672,121 @@ def test_edge_crop_server_slow_and_oversized_header_guards_and_keyframe_force(
     emit_kf = True
     worker._process_batch_sync([pkt3])
     assert worker._crop_buffer.get_jpeg("C01", 7, "latest")[1] == 3  # type: ignore[index]
+
+
+def test_edge_crop_security_monotonic_redact_nonascii_token_stop_and_overflow_guards() -> None:
+    """Verify monotonic redaction, non-ASCII auth token, fast stop with idle socket, auth-before-query, and 1e308 bbox."""
+    frame = _make_patterned_frame(160, 120)
+
+    # 1. Monotonic redaction: redact_faces=True cannot be bypassed by put(..., redact=False),
+    # get_jpeg(..., redact=False), or HTTP ?redact=false.
+    plain_ref_buf = EdgeCropBuffer(redact_faces=False)
+    assert plain_ref_buf.put("C01", 1, 1, 1000, frame, (16, 16, 96, 96)) is True
+    plain_pair = plain_ref_buf.get_jpeg("C01", 1, "latest", now_ms=1000)
+    assert plain_pair is not None
+
+    strict_buf = EdgeCropBuffer(redact_faces=True, cache_hz=10.0)
+    assert strict_buf.put("C01", 1, 1, 1000, frame, (16, 16, 96, 96), redact=False) is True
+    strict_res = strict_buf.get_jpeg("C01", 1, "latest", now_ms=1000, redact=False)
+    assert strict_res is not None
+    assert strict_res[0] != plain_pair[0]
+    strict_img = cv2.imdecode(np.frombuffer(strict_res[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+    plain_img = cv2.imdecode(np.frombuffer(plain_pair[0], dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert strict_img is not None and plain_img is not None
+    plain_grad = float(np.abs(np.diff(plain_img.astype(np.float32), axis=1)).mean())
+    strict_grad = float(np.abs(np.diff(strict_img.astype(np.float32), axis=1)).mean())
+    assert strict_grad < plain_grad * 0.5
+
+    # Entry-level redact=True on a buffer with redact_faces=False also cannot be downgraded
+    entry_buf = EdgeCropBuffer(redact_faces=False)
+    assert entry_buf.put("C01", 2, 1, 1000, frame, (16, 16, 96, 96), redact=True) is True
+    entry_res = entry_buf.get_jpeg("C01", 2, "latest", now_ms=1000, redact=False)
+    assert entry_res is not None
+    assert entry_res[0] != plain_pair[0]
+
+    # 2. Extreme finite 1e308 bbox overflow guard (must not raise OverflowError)
+    assert strict_buf.put("C01", 3, 1, 1000, frame, (10.0, 10.0, 1e308, 1e308)) is True
+    assert strict_buf.put("C01", 4, 1, 1000, frame, (1e308, 1e308, 1e308, 1e308)) is False
+
+    async def _run_http_checks() -> None:
+        now_ms = time.time_ns() // 1_000_000
+        http_buf = EdgeCropBuffer(redact_faces=True, ttl_ms=30_000, cache_hz=10.0)
+        assert http_buf.put("C01", 1, 10, now_ms, frame, (16, 16, 96, 96)) is True
+
+        server = EdgeCropServer(
+            http_buf,
+            host="127.0.0.1",
+            port=0,
+            auth_token="secret-tok",
+            request_timeout_sec=10.0,
+            max_header_bytes=512,
+        )
+        await server.start()
+        assert server.bound_port is not None
+        port = server.bound_port
+
+        try:
+            # HTTP ?redact=false must NOT disable redact_faces=True
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=3.0) as client:
+                r_bypass = await client.get(
+                    "/edge/crops/C01/1/latest?redact=false",
+                    headers={"X-Edge-Crop-Token": "secret-tok"},
+                )
+                assert r_bypass.status_code == 200
+                assert r_bypass.content != plain_pair[0]
+
+                # /health?redact=maybe ignores redact query param -> 200
+                r_health_q = await client.get("/health?redact=maybe")
+                assert r_health_q.status_code == 200
+
+                # Unauthenticated /edge/crops/...?redact=maybe returns 401 BEFORE query validation
+                r_unauth_q = await client.get("/edge/crops/C01/1/latest?redact=maybe")
+                assert r_unauth_q.status_code == 401
+
+            # Non-ASCII X-Edge-Crop-Token bytes -> 401 (never 500)
+            r_na, w_na = await asyncio.open_connection("127.0.0.1", port)
+            w_na.write(
+                b"GET /edge/crops/C01/1/latest HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"X-Edge-Crop-Token: \xc3\xa9\xff\r\n"
+                b"\r\n"
+            )
+            await w_na.drain()
+            raw_na = await r_na.read(4096)
+            assert b"401 Unauthorized" in raw_na
+            w_na.close()
+            await w_na.wait_closed()
+
+            # POST with small headers + large body (> max_header_bytes) -> 405 (not 431)
+            r_post, w_post = await asyncio.open_connection("127.0.0.1", port)
+            w_post.write(
+                b"POST /edge/crops/C01/1/latest HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 1024\r\n\r\n"
+                + (b"x" * 1024)
+            )
+            await w_post.drain()
+            raw_post = await r_post.read(4096)
+            assert b"405 Method Not Allowed" in raw_post
+            w_post.close()
+            await w_post.wait_closed()
+
+            # Idle open client socket must NOT stall stop() (request_timeout_sec=10.0)
+            _r_idle, w_idle = await asyncio.open_connection("127.0.0.1", port)
+            w_idle.write(b"GET /health HTTP/1.1\r\n")
+            await w_idle.drain()
+            await asyncio.sleep(0.02)
+
+            t0 = time.monotonic()
+            await server.stop()
+            stop_elapsed = time.monotonic() - t0
+            assert stop_elapsed < 0.5, f"server.stop() stalled on idle client: {stop_elapsed:.3f}s"
+            w_idle.close()
+            with suppress(Exception):
+                await w_idle.wait_closed()
+        finally:
+            await server.stop()
+
+    from contextlib import suppress
+
+    asyncio.run(_run_http_checks())
