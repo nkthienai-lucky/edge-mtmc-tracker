@@ -419,9 +419,10 @@ class TrtDetector(BaseDetector):
                 if boxes_xyxy.shape[0] == 0:
                     return [empty_detection() for _ in geom_list]
                 boxes_xyxy = boxes_xyxy.clamp(min=coord_min, max=coord_max)
+                nms_boxes = boxes_xyxy - coord_min
 
                 nms_idxs = b_idx if self._agnostic_nms else (b_idx * class_stride + sel_cls)
-                keep = tv_ops.batched_nms(boxes_xyxy, sel_scores, nms_idxs, self._iou)
+                keep = tv_ops.batched_nms(nms_boxes, sel_scores, nms_idxs, self._iou)
                 if int(keep.numel()) == 0:
                     return [empty_detection() for _ in geom_list]
 
@@ -479,7 +480,7 @@ class TrtDetector(BaseDetector):
             if self._agnostic_nms:
                 keep = tv_ops.nms(boxes_xyxy, scores, self._iou)
             else:
-                keep = tv_ops.batched_nms(boxes_xyxy, scores, canonical_cls, self._iou)
+                keep = tv_ops.batched_nms(boxes_xyxy - coord_min, scores, canonical_cls, self._iou)
             keep = keep[: self._max_det]
 
             xyxy_np = boxes_xyxy[keep].detach().cpu().numpy().astype(np.float32, copy=False)

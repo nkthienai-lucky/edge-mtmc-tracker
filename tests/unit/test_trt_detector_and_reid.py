@@ -1153,6 +1153,108 @@ def test_trt_detector_postprocess_huge_coords_and_dense_batch_no_starvation() ->
         assert np.allclose(v_det.conf, r_det.conf, atol=1e-6)
         assert np.allclose(v_det.xyxy, r_det.xyxy, atol=1e-4)
 
+    # 3. Negative coords (partially entering border and off-canvas) must shift >= 0 before batched_nms
+    # so neither sibling images nor distinct classes suppress each other, while output stays clipped.
+    recorded_batched_boxes: list[Any] = []
+
+    class _SpyTvOps:
+        @staticmethod
+        def batched_nms(boxes: Any, scores: Any, idxs: Any, iou: float) -> Any:
+            recorded_batched_boxes.append(boxes.detach().cpu().clone())
+            return tv_ops.batched_nms(boxes, scores, idxs, iou)
+
+        @staticmethod
+        def nms(boxes: Any, scores: Any, iou: float) -> Any:
+            return tv_ops.nms(boxes, scores, iou)
+
+    geom_neg = [(640, 640, 0, 0, 1.0, 1.0), (640, 640, 0, 0, 1.0, 1.0)]
+    raw_neg = torch.zeros((2, 84, 2), dtype=torch.float32, device=device)
+    # xyxy = [-250, -250, 50, 50] -> cx=-100, cy=-100, w=300, h=300
+    raw_neg[0, 0:4, 0] = torch.tensor([-100.0, -100.0, 300.0, 300.0], dtype=torch.float32, device=device)
+    raw_neg[0, 4 + 2, 0] = 0.90  # car (canonical 0)
+    raw_neg[1, 0:4, 0] = torch.tensor([-100.0, -100.0, 300.0, 300.0], dtype=torch.float32, device=device)
+    raw_neg[1, 4 + 2, 0] = 0.80  # car (canonical 0)
+    raw_neg[1, 0:4, 1] = torch.tensor([-100.0, -100.0, 300.0, 300.0], dtype=torch.float32, device=device)
+    raw_neg[1, 4 + 0, 1] = 0.75  # person (canonical 2)
+
+    for agnostic, exp_img1_len in ((True, 1), (False, 2)):
+        recorded_batched_boxes.clear()
+        det_neg = TrtDetector(
+            imgsz=640,
+            conf_floor=0.10,
+            iou=0.50,
+            max_det=10,
+            agnostic_nms=agnostic,
+            device=device,
+            preprocess_mode="gpu",
+            runner=runner,
+        )
+        out_neg = det_neg._postprocess_chunk(raw_neg, geom_neg, torch, _SpyTvOps())
+        assert len(recorded_batched_boxes) == 1
+        assert float(recorded_batched_boxes[0].min().item()) >= 0.0
+        assert len(out_neg[0].xyxy) == 1
+        assert len(out_neg[1].xyxy) == exp_img1_len
+        assert np.allclose(out_neg[0].xyxy[0], np.array([0.0, 0.0, 50.0, 50.0], dtype=np.float32), atol=1e-4)
+        for box in out_neg[1].xyxy:
+            assert np.allclose(box, np.array([0.0, 0.0, 50.0, 50.0], dtype=np.float32), atol=1e-4)
+
+    # Off-canvas boxes with max <= -1 must not cross-suppress across batch elements
+    raw_off = torch.zeros((2, 84, 1), dtype=torch.float32, device=device)
+    # xyxy = [-1280, -1280, -1, -1] -> cx=-640.5, cy=-640.5, w=1279.0, h=1279.0
+    raw_off[0, 0:4, 0] = torch.tensor([-640.5, -640.5, 1279.0, 1279.0], dtype=torch.float32, device=device)
+    raw_off[0, 4 + 2, 0] = 0.90
+    raw_off[1, 0:4, 0] = torch.tensor([-640.5, -640.5, 1279.0, 1279.0], dtype=torch.float32, device=device)
+    raw_off[1, 4 + 2, 0] = 0.85
+    recorded_batched_boxes.clear()
+    det_off = TrtDetector(
+        imgsz=640,
+        conf_floor=0.10,
+        iou=0.70,
+        max_det=10,
+        agnostic_nms=True,
+        device=device,
+        preprocess_mode="gpu",
+        runner=runner,
+    )
+    out_off = det_off._postprocess_chunk(raw_off, geom_neg, torch, _SpyTvOps())
+    assert len(recorded_batched_boxes) == 1
+    assert float(recorded_batched_boxes[0].min().item()) >= 0.0
+    assert len(out_off[0].xyxy) == 1
+    assert len(out_off[1].xyxy) == 1
+    assert np.allclose(out_off[0].xyxy[0], np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32), atol=1e-4)
+    assert np.allclose(out_off[1].xyxy[0], np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32), atol=1e-4)
+
+    # Non-agnostic fallback (> _MAX_NMS_BOXES) with different classes on [-250, -250, 50, 50]
+    raw_fb_neg = torch.zeros((1, 84, _MAX_NMS_BOXES + 2), dtype=torch.float32, device=device)
+    raw_fb_neg[0, 0:4, 0] = torch.tensor([-100.0, -100.0, 300.0, 300.0], dtype=torch.float32, device=device)
+    raw_fb_neg[0, 4 + 2, 0] = 0.90  # car (canonical 0)
+    raw_fb_neg[0, 0:4, 1] = torch.tensor([-100.0, -100.0, 300.0, 300.0], dtype=torch.float32, device=device)
+    raw_fb_neg[0, 4 + 0, 1] = 0.85  # person (canonical 2)
+    raw_fb_neg[0, 0, 2:] = 310.0
+    raw_fb_neg[0, 1, 2:] = 310.0
+    raw_fb_neg[0, 2, 2:] = 20.0
+    raw_fb_neg[0, 3, 2:] = 20.0
+    raw_fb_neg[0, 4 + 2, 2:] = 0.20
+
+    recorded_batched_boxes.clear()
+    det_fb_neg = TrtDetector(
+        imgsz=640,
+        conf_floor=0.10,
+        iou=0.50,
+        max_det=10,
+        agnostic_nms=False,
+        device=device,
+        preprocess_mode="gpu",
+        runner=_FakeTrtRunner(_make_meta(max_batch=1), lambda _x: {}, device=device),
+    )
+    out_fb_neg = det_fb_neg._postprocess_chunk(raw_fb_neg, [geom_neg[0]], torch, _SpyTvOps())
+    assert len(recorded_batched_boxes) == 1
+    assert float(recorded_batched_boxes[0].min().item()) >= 0.0
+    assert len(out_fb_neg[0].xyxy) == 3  # car@[-250..50], person@[-250..50], plus 1 survivor at [300..320]
+    assert set(out_fb_neg[0].cls_id[:2].tolist()) == {0, 2}
+    assert np.allclose(out_fb_neg[0].xyxy[0], np.array([0.0, 0.0, 50.0, 50.0], dtype=np.float32), atol=1e-4)
+    assert np.allclose(out_fb_neg[0].xyxy[1], np.array([0.0, 0.0, 50.0, 50.0], dtype=np.float32), atol=1e-4)
+
 
 def test_config_and_batch_validation_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     """Validate max_batch_size>=1, extract_detector_common_kwargs, detector: null, and create_reid_embedder nulls."""

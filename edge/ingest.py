@@ -595,8 +595,7 @@ class ImageSequenceSource(FrameSource):
     def read(self) -> FramePacket | None:
         """Decode and return the next valid frame with 1-based frame_id, or None at EOF.
 
-        Invariant: returned ``image_bgr`` aliases a 6-slot ``_FrameRingBuffer``;
-        fewer than 6 live packets may be retained simultaneously without copying.
+        Returns a fresh BGR ndarray allocated by ``cv2.imread()`` per packet.
         """
         if not self._opened:
             return None
@@ -710,8 +709,7 @@ class VideoFileSource(FrameSource):
     def read(self) -> FramePacket | None:
         """Decode and return the next valid frame with 1-based frame_id, or None at EOF.
 
-        Invariant: returned ``image_bgr`` aliases a 6-slot ``_FrameRingBuffer``;
-        fewer than 6 live packets may be retained simultaneously without copying.
+        Returns a fresh BGR ndarray allocated by ``cv2.VideoCapture.read()`` per packet.
         """
         if not self._opened or self._cap is None:
             return None

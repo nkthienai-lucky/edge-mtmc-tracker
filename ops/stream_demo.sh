@@ -51,12 +51,20 @@ if [[ "${CAMS}" != "2" && "${CAMS}" != "4" ]]; then
 fi
 
 PIDS=()
+_is_pid_live() {
+  local pid="$1"
+  local stat
+  stat="$(ps -o stat= -p "${pid}" 2>/dev/null || true)"
+  stat="${stat//[[:space:]]/}"
+  [[ -n "${stat}" && "${stat}" != Z* ]]
+}
+
 cleanup() {
   trap - EXIT INT TERM
   if [[ "${#PIDS[@]}" -gt 0 ]]; then
     for pid in "${PIDS[@]:-}"; do
       [[ -n "${pid}" ]] || continue
-      if kill -0 "${pid}" 2>/dev/null; then
+      if _is_pid_live "${pid}"; then
         kill -TERM "${pid}" 2>/dev/null || true
       fi
     done
@@ -65,7 +73,7 @@ cleanup() {
       local any_alive=0
       for pid in "${PIDS[@]:-}"; do
         [[ -n "${pid}" ]] || continue
-        if kill -0 "${pid}" 2>/dev/null; then
+        if _is_pid_live "${pid}"; then
           any_alive=1
           break
         fi
@@ -76,7 +84,7 @@ cleanup() {
     done
     for pid in "${PIDS[@]:-}"; do
       [[ -n "${pid}" ]] || continue
-      if kill -0 "${pid}" 2>/dev/null; then
+      if _is_pid_live "${pid}"; then
         kill -KILL "${pid}" 2>/dev/null || true
       fi
       wait "${pid}" 2>/dev/null || true
