@@ -1,10 +1,2554 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <title>Edge MTMC Cloud Control Plane</title>
-  </head>
-  <body>
-    <main>Edge MTMC Cloud Control Plane (UI placeholder - built in Task 2)</main>
-  </body>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Edge-MTMC Cloud Control Plane — Tactical Dashboard</title>
+  <style>
+    :root {
+      --bg-app: #080c14;
+      --bg-panel: #0f172a;
+      --bg-card: #162033;
+      --bg-input: #0b1220;
+      --border: #24324a;
+      --border-strong: #334766;
+      --text-main: #e2e8f0;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --purple: #a855f7;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg-app);
+      color: var(--text-main);
+      font-family: var(--sans);
+      font-size: 13px;
+      overflow: hidden;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 8px 14px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      z-index: 10;
+    }
+
+    .brand-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-title {
+      font-size: 14px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-main);
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-main);
+      white-space: nowrap;
+    }
+
+    .pill-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--text-dim);
+    }
+
+    .pill-status.is-live .pill-dot {
+      background: var(--ok);
+      box-shadow: 0 0 8px var(--ok);
+    }
+
+    .pill-status.is-warn .pill-dot {
+      background: var(--warn);
+    }
+
+    .pill-status.is-down .pill-dot {
+      background: var(--danger);
+    }
+
+    .pill-value {
+      font-family: var(--mono);
+      color: var(--accent);
+    }
+
+    .pill-danger .pill-value {
+      color: var(--danger);
+    }
+
+    .pill-warn .pill-value {
+      color: var(--warn);
+    }
+
+    .pill-ok {
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.12);
+    }
+
+    .is-hidden {
+      display: none !important;
+    }
+
+    .controls-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .auth-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 14px;
+      background: #0c1424;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .auth-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    label.ctrl-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    select, input[type="text"], input[type="password"], button {
+      font-family: inherit;
+      font-size: 12px;
+      color: var(--text-main);
+      background: var(--bg-input);
+      border: 1px solid var(--border-strong);
+      border-radius: 5px;
+      padding: 4px 8px;
+      outline: none;
+    }
+
+    input[type="password"] {
+      width: 210px;
+      font-family: var(--mono);
+    }
+
+    select:focus, input[type="text"]:focus, input[type="password"]:focus {
+      border-color: var(--accent);
+    }
+
+    button {
+      background: var(--bg-card);
+      cursor: pointer;
+      font-weight: 600;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #1e293b;
+      border-color: var(--accent);
+    }
+
+    button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    button.btn-primary {
+      background: #0369a1;
+      border-color: #0284c7;
+      color: #f8fafc;
+    }
+
+    button.btn-primary:hover:not(:disabled) {
+      background: #0284c7;
+    }
+
+    button.btn-ok {
+      background: #14532d;
+      border-color: #16a34a;
+      color: #dcfce7;
+    }
+
+    button.btn-warn {
+      background: #7c2d12;
+      border-color: #ea580c;
+      color: #ffedd5;
+    }
+
+    .live-cameras-panel {
+      display: flex;
+      flex-direction: column;
+      background: #0b1220;
+      border-bottom: 1px solid var(--border);
+      max-height: 260px;
+      flex: 0 0 auto;
+    }
+
+    .live-cameras-panel.is-collapsed {
+      display: none;
+    }
+
+    .live-cameras-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 14px;
+      background: #131d31;
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .live-cameras-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+      padding: 8px 14px;
+      overflow-y: auto;
+    }
+
+    .cam-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .cam-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 4px 8px;
+      background: #111a2d;
+      border-bottom: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 700;
+    }
+
+    .cam-card-media {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      max-height: 145px;
+      background: #05080f;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    .cam-card-media video,
+    .cam-card-media img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .cam-card-placeholder {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      padding: 8px;
+      text-align: center;
+    }
+
+    .main-grid {
+      flex: 1 1 auto;
+      display: grid;
+      grid-template-columns: 1fr 440px;
+      min-height: 0;
+    }
+
+    .map-pane {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      background: radial-gradient(circle at 50% 50%, #0d1526 0%, #060a12 100%);
+      overflow: hidden;
+    }
+
+    canvas#tactical-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+
+    canvas#tactical-canvas.is-dragging {
+      cursor: grabbing;
+    }
+
+    .map-hud-bottom {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .hud-chip {
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.86);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .map-toast {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      max-width: 460px;
+      padding: 7px 11px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.94);
+      border: 1px solid var(--border-strong);
+      font-size: 12px;
+      color: var(--text-main);
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+    }
+
+    .map-toast.is-visible {
+      opacity: 1;
+    }
+
+    .map-toast.is-error {
+      border-color: var(--danger);
+      color: #fecaca;
+    }
+
+    .map-toast.is-ok {
+      border-color: var(--ok);
+      color: #bbf7d0;
+    }
+
+    .sidebar {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg-panel);
+      border-left: 1px solid var(--border);
+    }
+
+    .sidebar-section {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar-section-alerts {
+      flex: 1.1 1 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sidebar-section-tracks {
+      flex: 0.7 1 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sidebar-section-inspector {
+      flex: 1.15 1 0;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 12px;
+      background: #131d31;
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-main);
+    }
+
+    .section-sub {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+      text-transform: none;
+    }
+
+    .scroll-body {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .empty-state {
+      padding: 12px;
+      text-align: center;
+      color: var(--text-dim);
+      border: 1px dashed var(--border);
+      border-radius: 6px;
+      font-size: 12px;
+    }
+
+    .alert-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 6px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .alert-card.state-CONFIRMED {
+      border-left-color: var(--danger);
+    }
+
+    .alert-card.state-ACKED {
+      border-left-color: var(--ok);
+    }
+
+    .alert-card.state-FALSE_POSITIVE {
+      border-left-color: var(--warn);
+      opacity: 0.8;
+    }
+
+    .alert-card.state-RESOLVED {
+      border-left-color: var(--text-dim);
+      opacity: 0.8;
+    }
+
+    .alert-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .alert-title {
+      font-weight: 700;
+      font-size: 12px;
+      color: var(--text-main);
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .badge {
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      background: #1e293b;
+      color: var(--text-muted);
+      border: 1px solid var(--border-strong);
+    }
+
+    .badge-sev-high {
+      color: #fecaca;
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.5);
+    }
+
+    .badge-sev-medium {
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.45);
+    }
+
+    .badge-state-CONFIRMED {
+      color: #fca5a5;
+      border-color: var(--danger);
+    }
+
+    .badge-state-ACKED {
+      color: #86efac;
+      border-color: var(--ok);
+    }
+
+    .badge-state-FALSE_POSITIVE {
+      color: #fdba74;
+      border-color: var(--warn);
+    }
+
+    .badge-tier2-confirmed {
+      color: #86efac;
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.5);
+    }
+
+    .badge-tier2-suppressed {
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.5);
+    }
+
+    .badge-tier2-fallback {
+      color: #cbd5e1;
+      background: rgba(148, 163, 184, 0.14);
+      border-color: rgba(148, 163, 184, 0.4);
+    }
+
+    .alert-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      align-items: center;
+    }
+
+    .evidence-preview-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px;
+      border-radius: 5px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+    }
+
+    .evidence-thumb {
+      width: 96px;
+      height: 64px;
+      object-fit: cover;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      background: #05080f;
+    }
+
+    .evidence-caption {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      word-break: break-all;
+    }
+
+    .link-btn {
+      padding: 1px 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.4);
+      color: #7dd3fc;
+      border-radius: 4px;
+    }
+
+    .link-btn:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.25);
+    }
+
+    .alert-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 2px;
+    }
+
+    .alert-actions button {
+      padding: 3px 8px;
+      font-size: 11px;
+    }
+
+    .track-row {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .track-row.is-selected {
+      border-color: var(--accent);
+      background: #1a2740;
+    }
+
+    .inspector-box {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+    }
+
+    .kv-item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .kv-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      font-weight: 700;
+    }
+
+    .kv-val {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-main);
+      word-break: break-all;
+    }
+
+    .tracklet-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 7px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .tracklet-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .tracklet-meta {
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .reid-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      padding: 6px 8px;
+      background: #0b1220;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+    }
+
+    .reid-toolbar input[type="text"] {
+      width: 115px;
+      font-size: 11px;
+      padding: 3px 6px;
+    }
+
+    .reid-hit-card {
+      background: #101b30;
+      border: 1px solid var(--border-strong);
+      border-left: 3px solid var(--purple);
+      border-radius: 5px;
+      padding: 6px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    @media (max-width: 980px) {
+      .main-grid {
+        grid-template-columns: 1fr;
+        grid-template-rows: 50% 50%;
+      }
+      .sidebar {
+        border-left: none;
+        border-top: 1px solid var(--border);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <span class="brand-title">Edge-MTMC Cloud Control Plane</span>
+        <span id="conn-pill" class="pill pill-status is-warn">
+          <span class="pill-dot"></span>
+          <span id="conn-status-text">Initializing</span>
+        </span>
+        <span class="pill">
+          <span>Index</span>
+          <span id="badge-vectorize" class="pill-value">D1 Fallback</span>
+        </span>
+        <span class="pill">
+          <span>Evidence</span>
+          <span id="badge-storage" class="pill-value">D1 Fallback</span>
+        </span>
+        <span class="pill">
+          <span>Tracks</span>
+          <span id="stat-tracks-count" class="pill-value">0</span>
+        </span>
+        <span class="pill pill-danger">
+          <span>Confirmed</span>
+          <span id="stat-confirmed-alerts" class="pill-value">0</span>
+        </span>
+        <span class="pill pill-warn">
+          <span>False Positives</span>
+          <span id="stat-false-positives" class="pill-value">0</span>
+        </span>
+      </div>
+
+      <div class="controls-group">
+        <label class="ctrl-label">
+          <span>Rule</span>
+          <select id="filter-rule-type">
+            <option value="">All Rules</option>
+            <option value="ILLEGAL_PARKING">ILLEGAL_PARKING</option>
+            <option value="INTRUSION">INTRUSION</option>
+            <option value="LOITERING">LOITERING</option>
+            <option value="ABANDONED_OBJECT">ABANDONED_OBJECT</option>
+          </select>
+        </label>
+
+        <label class="ctrl-label">
+          <span>State</span>
+          <select id="filter-state">
+            <option value="">All States</option>
+            <option value="CONFIRMED">CONFIRMED</option>
+            <option value="ACKED">ACKED</option>
+            <option value="FALSE_POSITIVE">FALSE_POSITIVE</option>
+            <option value="RESOLVED">RESOLVED</option>
+          </select>
+        </label>
+
+        <label class="ctrl-label">
+          <span>Tracks</span>
+          <select id="filter-track-status">
+            <option value="all">All</option>
+            <option value="active">Active</option>
+            <option value="closed">Closed</option>
+          </select>
+        </label>
+
+        <button id="btn-refresh" type="button" class="btn-primary">Refresh</button>
+        <button id="btn-coord-space" type="button">Space: World</button>
+        <button id="btn-reset-view" type="button">Fit View</button>
+        <button id="btn-toggle-cameras" type="button" disabled>Live Cameras</button>
+      </div>
+    </header>
+
+    <div class="auth-toolbar">
+      <div class="auth-group">
+        <label class="ctrl-label" for="operator-token-input">
+          <span>Operator Token</span>
+        </label>
+        <input
+          id="operator-token-input"
+          type="password"
+          autocomplete="off"
+          placeholder="Paste OPERATOR_API_TOKEN"
+        />
+        <button id="btn-save-token" type="button" class="btn-ok">Save</button>
+        <button id="btn-clear-token" type="button">Clear</button>
+        <span id="token-status-badge" class="pill pill-ok is-hidden">Session token active</span>
+      </div>
+      <div class="auth-group">
+        <span id="read-mode-badge" class="pill">Read Mode: Bearer Auth</span>
+      </div>
+    </div>
+
+    <section id="live-cameras-panel" class="live-cameras-panel is-collapsed">
+      <div class="live-cameras-header">
+        <span>Live Tunnel Cameras (go2rtc MSE / JPEG Fallback)</span>
+        <button id="btn-collapse-cameras" type="button">Close</button>
+      </div>
+      <div id="live-cameras-grid" class="live-cameras-grid"></div>
+    </section>
+
+    <div class="main-grid">
+      <section id="map-pane" class="map-pane">
+        <canvas id="tactical-canvas"></canvas>
+        <div id="map-toast" class="map-toast"></div>
+        <div class="map-hud-bottom">
+          <span id="hud-cursor" class="hud-chip">World: 0.0, 0.0 m</span>
+          <span id="hud-zoom" class="hud-chip">Scale: 1.00 px/m</span>
+          <span id="hud-cams" class="hud-chip">Cameras: 0</span>
+        </div>
+      </section>
+
+      <aside class="sidebar">
+        <section class="sidebar-section sidebar-section-alerts">
+          <div class="section-header">
+            <span>Cloud Alerts Feed</span>
+            <span id="alerts-count-label" class="section-sub">0 shown</span>
+          </div>
+          <div id="alerts-feed" class="scroll-body"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-section-tracks">
+          <div class="section-header">
+            <span>Global Tracks</span>
+            <span id="tracks-count-label" class="section-sub">0 tracks</span>
+          </div>
+          <div id="tracks-list" class="scroll-body"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-section-inspector">
+          <div class="section-header">
+            <span>Track Inspector &amp; Re-ID Search</span>
+            <span id="inspector-target-label" class="section-sub">none</span>
+          </div>
+          <div id="track-inspector" class="scroll-body"></div>
+        </section>
+      </aside>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const TOKEN_STORAGE_KEY = "edge_mtmc_operator_token";
+      const RELATIVE_TUNNEL_RE = /^\/[A-Za-z0-9._~/-]*$/;
+      const EVIDENCE_KEY_RE = /^(crops|replays)\/[A-Za-z0-9_-]{1,96}\.(jpg|jpeg|rrd)$/;
+
+      function sanitizeLiveTunnelUrl(raw) {
+        if (!raw || typeof raw !== "string") return null;
+        const trimmed = raw.trim();
+        if (!trimmed) return null;
+
+        if (RELATIVE_TUNNEL_RE.test(trimmed) && !trimmed.startsWith("//")) {
+          if (trimmed.includes("..")) return null;
+          return trimmed.replace(/\/+$/, "") || "/";
+        }
+
+        try {
+          const parsed = new URL(trimmed);
+          const httpsProto = "http" + "s:";
+          if (parsed.protocol !== httpsProto) return null;
+          if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+          const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+          return parsed.origin + cleanPath;
+        } catch (_err) {
+          return null;
+        }
+      }
+
+      function isValidEvidenceKey(key) {
+        if (typeof key !== "string") return false;
+        return EVIDENCE_KEY_RE.test(key);
+      }
+
+      if (typeof globalThis !== "undefined" && globalThis.__CLOUD_UI_TEST_HOOK__) {
+        globalThis.__CLOUD_UI_TEST_HOOK__({
+          sanitizeLiveTunnelUrl,
+          isValidEvidenceKey
+        });
+        return;
+      }
+
+      const ZONE_COLORS = {
+        no_parking: { stroke: "#f97316", fill: "rgba(249, 115, 22, 0.14)" },
+        restricted_zone: { stroke: "#ef4444", fill: "rgba(239, 68, 68, 0.14)" },
+        virtual_fence: { stroke: "#eab308", fill: "rgba(234, 179, 8, 0.10)" },
+        sensitive_zone: { stroke: "#a855f7", fill: "rgba(168, 85, 247, 0.14)" },
+        abandon_zone: { stroke: "#ec4899", fill: "rgba(236, 72, 153, 0.14)" }
+      };
+
+      const CLASS_COLORS = {
+        person: "#38bdf8",
+        car: "#22c55e",
+        truck: "#f59e0b",
+        motorcycle: "#a855f7",
+        bus: "#eab308",
+        bicycle: "#06b6d4",
+        suitcase: "#ec4899",
+        backpack: "#f43f5e"
+      };
+
+      const MONO_FONT =
+        getComputedStyle(document.documentElement).getPropertyValue("--mono").trim() ||
+        "monospace";
+
+      const dom = {
+        connPill: document.getElementById("conn-pill"),
+        connStatusText: document.getElementById("conn-status-text"),
+        badgeVectorize: document.getElementById("badge-vectorize"),
+        badgeStorage: document.getElementById("badge-storage"),
+        readModeBadge: document.getElementById("read-mode-badge"),
+        statTracksCount: document.getElementById("stat-tracks-count"),
+        statConfirmedAlerts: document.getElementById("stat-confirmed-alerts"),
+        statFalsePositives: document.getElementById("stat-false-positives"),
+        filterRuleType: document.getElementById("filter-rule-type"),
+        filterState: document.getElementById("filter-state"),
+        filterTrackStatus: document.getElementById("filter-track-status"),
+        btnRefresh: document.getElementById("btn-refresh"),
+        btnCoordSpace: document.getElementById("btn-coord-space"),
+        btnResetView: document.getElementById("btn-reset-view"),
+        btnToggleCameras: document.getElementById("btn-toggle-cameras"),
+        operatorTokenInput: document.getElementById("operator-token-input"),
+        btnSaveToken: document.getElementById("btn-save-token"),
+        btnClearToken: document.getElementById("btn-clear-token"),
+        tokenStatusBadge: document.getElementById("token-status-badge"),
+        liveCamerasPanel: document.getElementById("live-cameras-panel"),
+        liveCamerasGrid: document.getElementById("live-cameras-grid"),
+        btnCollapseCameras: document.getElementById("btn-collapse-cameras"),
+        mapPane: document.getElementById("map-pane"),
+        canvas: document.getElementById("tactical-canvas"),
+        mapToast: document.getElementById("map-toast"),
+        hudCursor: document.getElementById("hud-cursor"),
+        hudZoom: document.getElementById("hud-zoom"),
+        hudCams: document.getElementById("hud-cams"),
+        alertsCountLabel: document.getElementById("alerts-count-label"),
+        alertsFeed: document.getElementById("alerts-feed"),
+        tracksCountLabel: document.getElementById("tracks-count-label"),
+        tracksList: document.getElementById("tracks-list"),
+        inspectorTargetLabel: document.getElementById("inspector-target-label"),
+        trackInspector: document.getElementById("track-inspector")
+      };
+
+      const ctx = dom.canvas.getContext("2d");
+
+      const state = {
+        uiConfig: {
+          live_tunnel_url: null,
+          go2rtc_url: "/go2rtc",
+          cloud_public_read: false,
+          r2_enabled: false,
+          vectorize_enabled: false
+        },
+        topology: { cameras: [] },
+        alerts: [],
+        tracks: [],
+        trackHitboxes: [],
+        selectedGlobalId: null,
+        selectedInspectorData: null,
+        selectedInspectorError: null,
+        selectedInspectorOwnerId: null,
+        reidSearchResults: null,
+        reidSearchError: null,
+        reidSearching: false,
+        reidFilterCls: "",
+        reidFilterCams: "",
+        filterRuleType: "",
+        filterState: "",
+        filterTrackStatus: "all",
+        viewCoordSpace: "world",
+        userTransformedView: false,
+        hasAutoFitted: false,
+        evidenceObjectUrls: [],
+        liveCamerasOpen: false,
+        liveCameraSessions: new Map(),
+        liveCameraIdsKey: "",
+        dragging: false,
+        dragMoved: false,
+        dragStartX: 0,
+        dragStartY: 0,
+        panStartX: 0,
+        panStartY: 0,
+        toastTimer: null,
+        view: {
+          width: 800,
+          height: 600,
+          dpr: 1,
+          cx: 0,
+          cy: 0,
+          scale: 12,
+          panX: 0,
+          panY: 0
+        }
+      };
+
+      function el(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+      }
+
+      function getSessionToken() {
+        try {
+          const val = sessionStorage.getItem(TOKEN_STORAGE_KEY);
+          return val ? val.trim() : "";
+        } catch (_err) {
+          return "";
+        }
+      }
+
+      function authHeaders(extra) {
+        const headers = new Headers(extra || undefined);
+        const token = getSessionToken();
+        if (token) {
+          headers.set("Authorization", "Bearer " + token);
+        }
+        return headers;
+      }
+
+      function updateTokenBadge() {
+        const hasToken = getSessionToken().length > 0;
+        if (hasToken) {
+          dom.tokenStatusBadge.classList.remove("is-hidden");
+        } else {
+          dom.tokenStatusBadge.classList.add("is-hidden");
+        }
+      }
+
+      function setConnStatus(mode, label) {
+        dom.connPill.classList.remove("is-live", "is-warn", "is-down");
+        dom.connPill.classList.add(mode);
+        dom.connStatusText.textContent = label;
+      }
+
+      function showToast(msg, variant) {
+        dom.mapToast.textContent = msg;
+        dom.mapToast.className = "map-toast is-visible" + (variant ? " is-" + variant : "");
+        if (state.toastTimer !== null) {
+          window.clearTimeout(state.toastTimer);
+        }
+        state.toastTimer = window.setTimeout(() => {
+          dom.mapToast.classList.remove("is-visible");
+        }, 4200);
+      }
+
+      async function extractErrorMessage(res) {
+        try {
+          const body = await res.json();
+          if (body && body.error && body.error.message) {
+            return body.error.code ? body.error.code + ": " + body.error.message : body.error.message;
+          }
+          if (body && body.detail) return String(body.detail);
+        } catch (_err) {
+          // Ignore non-JSON body
+        }
+        return "HTTP " + res.status;
+      }
+
+      function formatTs(tsMs) {
+        if (!Number.isFinite(tsMs) || tsMs <= 0) return "--";
+        return new Date(tsMs).toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit"
+        });
+      }
+
+      function formatDurationMs(ms) {
+        if (!Number.isFinite(ms) || ms < 0) return "--";
+        const sec = Math.round(ms / 1000);
+        if (sec < 60) return sec + "s";
+        const m = Math.floor(sec / 60);
+        const s = sec % 60;
+        return m + "m " + s + "s";
+      }
+
+      function isFinitePt(pt) {
+        return Array.isArray(pt) && pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1]);
+      }
+
+      function worldToScreen(wx, wy) {
+        const sx = state.view.width / 2 + state.view.panX + (wx - state.view.cx) * state.view.scale;
+        const sy = state.view.height / 2 + state.view.panY - (wy - state.view.cy) * state.view.scale;
+        return [sx, sy];
+      }
+
+      function screenToWorld(sx, sy) {
+        const wx = state.view.cx + (sx - state.view.width / 2 - state.view.panX) / state.view.scale;
+        const wy = state.view.cy - (sy - state.view.height / 2 - state.view.panY) / state.view.scale;
+        return [wx, wy];
+      }
+
+      function collectBoundsPoints() {
+        const pts = [];
+        const targetSpace = state.viewCoordSpace || "world";
+        for (const cam of state.topology.cameras || []) {
+          if (targetSpace === "world" && isFinitePt(cam.cam_origin_xyz)) {
+            pts.push([cam.cam_origin_xyz[0], cam.cam_origin_xyz[1]]);
+          }
+          for (const roi of cam.rois || []) {
+            if ((roi.coord_space || "world") === targetSpace && Array.isArray(roi.vertices)) {
+              for (const v of roi.vertices) {
+                if (isFinitePt(v)) pts.push([v[0], v[1]]);
+              }
+            }
+          }
+        }
+        for (const track of state.tracks) {
+          if ((track.coord_space || "world") === targetSpace && Array.isArray(track.world_path)) {
+            for (const v of track.world_path) {
+              if (isFinitePt(v)) pts.push([v[0], v[1]]);
+            }
+          }
+        }
+        return pts;
+      }
+
+      function fitViewToBounds(force) {
+        if (!force && state.userTransformedView) return;
+        const pts = collectBoundsPoints();
+        let minX = 0;
+        let maxX = 100;
+        let minY = 0;
+        let maxY = 100;
+
+        if (pts.length > 0) {
+          minX = Infinity;
+          maxX = -Infinity;
+          minY = Infinity;
+          maxY = -Infinity;
+          for (const pt of pts) {
+            if (pt[0] < minX) minX = pt[0];
+            if (pt[0] > maxX) maxX = pt[0];
+            if (pt[1] < minY) minY = pt[1];
+            if (pt[1] > maxY) maxY = pt[1];
+          }
+        }
+
+        const spanX = Math.max(maxX - minX, 20.0);
+        const spanY = Math.max(maxY - minY, 20.0);
+        const usableW = Math.max(state.view.width, 100);
+        const usableH = Math.max(state.view.height, 100);
+        const paddingFactor = 1.18;
+
+        state.view.cx = (minX + maxX) / 2;
+        state.view.cy = (minY + maxY) / 2;
+        state.view.panX = 0;
+        state.view.panY = 0;
+        state.view.scale = Math.max(
+          0.25,
+          Math.min(200, Math.min(usableW / (spanX * paddingFactor), usableH / (spanY * paddingFactor)))
+        );
+        state.hasAutoFitted = pts.length > 0;
+        updateZoomHud();
+        drawFrame();
+      }
+
+      function updateZoomHud() {
+        const unit = state.viewCoordSpace === "pixel" ? "px/px" : "px/m";
+        dom.hudZoom.textContent = "Scale: " + state.view.scale.toFixed(2) + " " + unit;
+      }
+
+      function syncCanvasSize() {
+        const rect = dom.mapPane.getBoundingClientRect();
+        const w = Math.max(1, Math.floor(rect.width));
+        const h = Math.max(1, Math.floor(rect.height));
+        const dpr = Math.max(1, window.devicePixelRatio || 1);
+
+        state.view.width = w;
+        state.view.height = h;
+        state.view.dpr = dpr;
+
+        dom.canvas.width = Math.round(w * dpr);
+        dom.canvas.height = Math.round(h * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        if (!state.userTransformedView) {
+          fitViewToBounds(true);
+        } else {
+          drawFrame();
+        }
+      }
+
+      function revokeAllEvidenceObjectUrls() {
+        while (state.evidenceObjectUrls.length > 0) {
+          const url = state.evidenceObjectUrls.pop();
+          try {
+            URL.revokeObjectURL(url);
+          } catch (_err) {
+            // Ignore revoke error
+          }
+        }
+      }
+
+      function encodeEvidenceKeyPath(key) {
+        return key
+          .split("/")
+          .map((part) => encodeURIComponent(part))
+          .join("/");
+      }
+
+      async function loadAuthenticatedCropImage(evidenceKey, imgEl, statusEl) {
+        if (!isValidEvidenceKey(evidenceKey)) {
+          statusEl.textContent = "Invalid evidence key";
+          return;
+        }
+        try {
+          const res = await fetch("/evidence/" + encodeEvidenceKeyPath(evidenceKey), {
+            headers: authHeaders()
+          });
+          if (!res.ok) {
+            statusEl.textContent = "Crop HTTP " + res.status;
+            return;
+          }
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          state.evidenceObjectUrls.push(objUrl);
+          imgEl.src = objUrl;
+          imgEl.classList.remove("is-hidden");
+          statusEl.textContent = evidenceKey;
+        } catch (err) {
+          statusEl.textContent = "Crop error: " + err.message;
+        }
+      }
+
+      async function downloadAuthenticatedEvidence(evidenceKey) {
+        if (!isValidEvidenceKey(evidenceKey)) {
+          showToast("Invalid evidence key", "error");
+          return;
+        }
+        try {
+          const res = await fetch("/evidence/" + encodeEvidenceKeyPath(evidenceKey), {
+            headers: authHeaders()
+          });
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          const link = document.createElement("a");
+          link.href = objUrl;
+          link.download = evidenceKey.split("/").pop() || "evidence";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          window.setTimeout(() => {
+            URL.revokeObjectURL(objUrl);
+          }, 1500);
+        } catch (err) {
+          showToast("Evidence download failed: " + err.message, "error");
+        }
+      }
+
+      function updateCounters() {
+        dom.statTracksCount.textContent = String(state.tracks.length);
+        let confirmed = 0;
+        let falsePos = 0;
+        for (const alert of state.alerts) {
+          if (alert.state === "CONFIRMED") confirmed += 1;
+          else if (alert.state === "FALSE_POSITIVE") falsePos += 1;
+        }
+        dom.statConfirmedAlerts.textContent = String(confirmed);
+        dom.statFalsePositives.textContent = String(falsePos);
+      }
+
+      function renderAlertsFeed() {
+        revokeAllEvidenceObjectUrls();
+        const filtered = state.alerts.filter((item) => {
+          if (state.filterRuleType && item.rule_type !== state.filterRuleType) return false;
+          if (state.filterState && item.state !== state.filterState) return false;
+          return true;
+        });
+
+        dom.alertsCountLabel.textContent = filtered.length + " shown";
+        dom.alertsFeed.replaceChildren();
+
+        if (filtered.length === 0) {
+          dom.alertsFeed.appendChild(el("div", "empty-state", "No alerts match current filters."));
+          return;
+        }
+
+        for (const alert of filtered) {
+          const card = el("div", "alert-card state-" + alert.state);
+
+          const top = el("div", "alert-top");
+          top.appendChild(el("span", "alert-title", alert.rule_type));
+
+          const badges = el("div", "badge-row");
+          const sevClass =
+            alert.severity === "high" || alert.severity === "P1"
+              ? "badge badge-sev-high"
+              : "badge badge-sev-medium";
+          badges.appendChild(el("span", sevClass, alert.severity || "info"));
+          badges.appendChild(el("span", "badge badge-state-" + alert.state, alert.state));
+
+          const t2 = alert.evidence_meta && alert.evidence_meta.tier2_verdict;
+          if (t2 && typeof t2 === "object" && t2.decision) {
+            let t2Label = "Tier-2 Local Fallback";
+            let t2Class = "badge badge-tier2-fallback";
+            if (t2.decision === "confirmed") {
+              t2Label = "Tier-2 Confirmed";
+              t2Class = "badge badge-tier2-confirmed";
+            } else if (t2.decision === "suppressed") {
+              t2Label = "Tier-2 Suppressed";
+              t2Class = "badge badge-tier2-suppressed";
+            }
+            const t2Badge = el("span", t2Class, t2Label);
+            if (t2.reason) t2Badge.title = String(t2.reason);
+            badges.appendChild(t2Badge);
+          }
+
+          top.appendChild(badges);
+          card.appendChild(top);
+
+          const meta = el("div", "alert-meta");
+          const gidBtn = el("button", "link-btn", alert.global_id);
+          gidBtn.type = "button";
+          gidBtn.addEventListener("click", () => {
+            const ownerId =
+              alert.evidence_meta && alert.evidence_meta.owner_global_id
+                ? String(alert.evidence_meta.owner_global_id)
+                : null;
+            inspectGlobalTrack(alert.global_id, ownerId);
+          });
+          meta.appendChild(gidBtn);
+
+          if (alert.evidence_meta && alert.evidence_meta.owner_global_id) {
+            const ownerId = String(alert.evidence_meta.owner_global_id);
+            const ownerBtn = el("button", "link-btn", "Owner: " + ownerId);
+            ownerBtn.type = "button";
+            ownerBtn.addEventListener("click", () => {
+              inspectGlobalTrack(ownerId, null);
+            });
+            meta.appendChild(ownerBtn);
+          }
+
+          meta.appendChild(el("span", "", "cam:" + alert.cam_id));
+          meta.appendChild(el("span", "", "zone:" + alert.zone_id));
+          if (Number.isFinite(alert.dwell_sec)) {
+            meta.appendChild(el("span", "", "dwell:" + alert.dwell_sec.toFixed(1) + "s"));
+          }
+          meta.appendChild(el("span", "", formatTs(alert.confirmed_ts_ms)));
+          card.appendChild(meta);
+
+          if (alert.evidence_key && isValidEvidenceKey(alert.evidence_key)) {
+            const evWrap = el("div", "evidence-preview-wrap");
+            const img = el("img", "evidence-thumb is-hidden");
+            img.alt = "Alert crop " + alert.alert_id;
+            const caption = el("span", "evidence-caption", "Loading crop...");
+            evWrap.appendChild(img);
+            evWrap.appendChild(caption);
+            card.appendChild(evWrap);
+            loadAuthenticatedCropImage(alert.evidence_key, img, caption);
+          }
+
+          const actions = el("div", "alert-actions");
+          const btnAck = el("button", "btn-ok", "ACK");
+          btnAck.type = "button";
+          btnAck.disabled = alert.state !== "CONFIRMED";
+          btnAck.addEventListener("click", () => patchAlert(alert.alert_id, "ack", btnAck));
+
+          const btnFp = el("button", "btn-warn", "False Positive");
+          btnFp.type = "button";
+          btnFp.disabled = alert.state === "FALSE_POSITIVE";
+          btnFp.addEventListener("click", () => patchAlert(alert.alert_id, "false_positive", btnFp));
+
+          actions.appendChild(btnAck);
+          actions.appendChild(btnFp);
+          card.appendChild(actions);
+
+          dom.alertsFeed.appendChild(card);
+        }
+      }
+
+      function renderTracksList() {
+        dom.tracksCountLabel.textContent = state.tracks.length + " tracks";
+        dom.tracksList.replaceChildren();
+
+        if (state.tracks.length === 0) {
+          dom.tracksList.appendChild(el("div", "empty-state", "No global tracks recorded yet."));
+          return;
+        }
+
+        for (const track of state.tracks) {
+          const isSelected = state.selectedGlobalId === track.global_id;
+          const row = el("div", "track-row" + (isSelected ? " is-selected" : ""));
+
+          const info = el(
+            "span",
+            "",
+            track.global_id +
+              " · " +
+              track.cls_name +
+              " (" +
+              track.status +
+              ") · cams:" +
+              ((track.cam_history || []).join(",") || "--")
+          );
+          row.appendChild(info);
+
+          const btn = el("button", "link-btn", "Inspect");
+          btn.type = "button";
+          btn.addEventListener("click", () => {
+            inspectGlobalTrack(track.global_id, null);
+          });
+          row.appendChild(btn);
+
+          dom.tracksList.appendChild(row);
+        }
+      }
+
+      function renderTrackInspector() {
+        dom.trackInspector.replaceChildren();
+
+        if (!state.selectedGlobalId) {
+          dom.inspectorTargetLabel.textContent = "none";
+          dom.trackInspector.appendChild(
+            el(
+              "div",
+              "empty-state",
+              "Click a track on the map, Alerts feed, or Global Tracks list to inspect closed tracklets and run Vectorize/D1 Re-ID search."
+            )
+          );
+          return;
+        }
+
+        dom.inspectorTargetLabel.textContent = state.selectedGlobalId;
+
+        if (state.selectedInspectorError) {
+          dom.trackInspector.appendChild(el("div", "empty-state", state.selectedInspectorError));
+          return;
+        }
+
+        const data = state.selectedInspectorData;
+        if (!data) {
+          dom.trackInspector.appendChild(el("div", "empty-state", "Loading track details..."));
+          return;
+        }
+
+        const box = el("div", "inspector-box");
+        const grid = el("div", "kv-grid");
+        const fields = [
+          ["Global ID", data.global_id],
+          ["Class / Status", data.cls_name + " (" + data.status + ")"],
+          ["Cam History", (data.cam_history || []).join(" -> ") || "--"],
+          ["Coord Space", data.coord_space || "--"],
+          ["Time Span", formatTs(data.first_seen_ms) + " - " + formatTs(data.last_seen_ms)],
+          ["Duration", formatDurationMs((data.last_seen_ms || 0) - (data.first_seen_ms || 0))]
+        ];
+        for (const pair of fields) {
+          const item = el("div", "kv-item");
+          item.appendChild(el("span", "kv-label", pair[0]));
+          item.appendChild(el("span", "kv-val", pair[1]));
+          grid.appendChild(item);
+        }
+        box.appendChild(grid);
+
+        if (state.selectedInspectorOwnerId) {
+          const ownerBtn = el("button", "link-btn", "Inspect Owner: " + state.selectedInspectorOwnerId);
+          ownerBtn.type = "button";
+          ownerBtn.addEventListener("click", () => {
+            inspectGlobalTrack(state.selectedInspectorOwnerId, null);
+          });
+          box.appendChild(ownerBtn);
+        }
+
+        const reidToolbar = el("div", "reid-toolbar");
+        const clsInput = el("input");
+        clsInput.type = "text";
+        clsInput.placeholder = "cls_name filter";
+        clsInput.value = state.reidFilterCls;
+        clsInput.addEventListener("input", () => {
+          state.reidFilterCls = clsInput.value.trim();
+        });
+
+        const camsInput = el("input");
+        camsInput.type = "text";
+        camsInput.placeholder = "cam_ids (e.g. C01,C02)";
+        camsInput.value = state.reidFilterCams;
+        camsInput.addEventListener("input", () => {
+          state.reidFilterCams = camsInput.value.trim();
+        });
+
+        reidToolbar.appendChild(el("span", "kv-label", "Re-ID Filters:"));
+        reidToolbar.appendChild(clsInput);
+        reidToolbar.appendChild(camsInput);
+        box.appendChild(reidToolbar);
+
+        const tracklets = data.local_tracklets || [];
+        if (tracklets.length === 0) {
+          box.appendChild(el("div", "empty-state", "No closed tracklets recorded for this global track."));
+        } else {
+          for (const t of tracklets) {
+            const card = el("div", "tracklet-card");
+            const head = el("div", "tracklet-head");
+            head.appendChild(el("span", "", t.cam_id + " / local #" + t.local_id));
+            head.appendChild(el("span", "", t.tracklet_instance_uid));
+            card.appendChild(head);
+
+            const meta = el("div", "tracklet-meta");
+            const q = Number.isFinite(t.best_quality_score) ? t.best_quality_score.toFixed(2) : "--";
+            meta.appendChild(el("span", "", "cls:" + t.cls_name));
+            meta.appendChild(el("span", "", "q:" + q));
+            meta.appendChild(
+              el("span", "", formatTs(t.start_ts_ms) + " .. " + formatTs(t.end_ts_ms))
+            );
+            card.appendChild(meta);
+
+            const btnRow = el("div", "alert-actions");
+            const btnSearch = el("button", "btn-primary", "Search Similar (Vectorize / D1)");
+            btnSearch.type = "button";
+            btnSearch.disabled = !t.emb_f16_b64 || state.reidSearching;
+            if (!t.emb_f16_b64) {
+              btnSearch.title = "No emb_f16_b64 embedding stored on this tracklet";
+            }
+            btnSearch.addEventListener("click", () => {
+              runReidSearch(t.emb_f16_b64);
+            });
+            btnRow.appendChild(btnSearch);
+
+            if (t.evidence_key && isValidEvidenceKey(t.evidence_key)) {
+              const btnEv = el("button", "link-btn", "Download Replay");
+              btnEv.type = "button";
+              btnEv.addEventListener("click", () => {
+                downloadAuthenticatedEvidence(t.evidence_key);
+              });
+              btnRow.appendChild(btnEv);
+            }
+            card.appendChild(btnRow);
+            box.appendChild(card);
+          }
+        }
+
+        if (state.reidSearching) {
+          box.appendChild(el("div", "empty-state", "Querying Vectorize / D1 Re-ID index..."));
+        } else if (state.reidSearchError) {
+          box.appendChild(el("div", "empty-state", state.reidSearchError));
+        } else if (Array.isArray(state.reidSearchResults)) {
+          box.appendChild(
+            el("div", "kv-label", "Re-ID Similarity Hits (" + state.reidSearchResults.length + ")")
+          );
+          if (state.reidSearchResults.length === 0) {
+            box.appendChild(el("div", "empty-state", "No similar tracklets found."));
+          } else {
+            for (const hit of state.reidSearchResults) {
+              const hitCard = el("div", "reid-hit-card");
+              const top = el("div", "alert-top");
+              const gidBtn = el("button", "link-btn", hit.global_id);
+              gidBtn.type = "button";
+              gidBtn.addEventListener("click", () => {
+                inspectGlobalTrack(hit.global_id, null);
+              });
+              top.appendChild(gidBtn);
+              top.appendChild(
+                el("span", "badge", "score " + Number(hit.score || 0).toFixed(3))
+              );
+              hitCard.appendChild(top);
+              hitCard.appendChild(
+                el(
+                  "span",
+                  "kv-val",
+                  hit.cam_id +
+                    " #" +
+                    hit.local_id +
+                    " · " +
+                    hit.cls_name +
+                    " · cams:" +
+                    (hit.cam_history || []).join("->")
+                )
+              );
+              box.appendChild(hitCard);
+            }
+          }
+        }
+
+        dom.trackInspector.appendChild(box);
+      }
+
+      async function fetchUiConfig() {
+        try {
+          const res = await fetch("/api/v1/ui/config");
+          if (!res.ok) return;
+          const data = await res.json();
+          const sanitizedTunnel = sanitizeLiveTunnelUrl(
+            data.live_tunnel_url !== undefined ? data.live_tunnel_url : data.go2rtc_url
+          );
+          state.uiConfig = {
+            live_tunnel_url: sanitizedTunnel,
+            go2rtc_url: sanitizedTunnel || "/go2rtc",
+            cloud_public_read: Boolean(data.cloud_public_read),
+            r2_enabled: Boolean(data.r2_enabled),
+            vectorize_enabled: Boolean(data.vectorize_enabled)
+          };
+          dom.badgeVectorize.textContent = state.uiConfig.vectorize_enabled
+            ? "Vectorize"
+            : "D1 Fallback";
+          dom.badgeStorage.textContent = state.uiConfig.r2_enabled ? "R2" : "D1 Fallback";
+          dom.readModeBadge.textContent = state.uiConfig.cloud_public_read
+            ? "Read Mode: Public Read"
+            : "Read Mode: Bearer Auth";
+
+          if (state.uiConfig.live_tunnel_url) {
+            dom.btnToggleCameras.disabled = false;
+            dom.btnToggleCameras.title = "Open Live Tunnel Cameras";
+          } else {
+            dom.btnToggleCameras.disabled = true;
+            dom.btnToggleCameras.title = "No valid live_tunnel_url configured";
+          }
+        } catch (_err) {
+          // Keep safe defaults
+        }
+      }
+
+      async function fetchTopology(shouldFit) {
+        const res = await fetch("/api/v1/cameras/topology", { headers: authHeaders() });
+        if (!res.ok) {
+          throw new Error(await extractErrorMessage(res));
+        }
+        const data = await res.json();
+        state.topology = data;
+        const cams = data.cameras || [];
+        dom.hudCams.textContent = "Cameras: " + cams.length;
+        if (state.liveCamerasOpen) {
+          const camKey = cams
+            .map((c) => String(c.cam_id))
+            .sort((a, b) => a.localeCompare(b))
+            .join(",");
+          if (camKey !== state.liveCameraIdsKey) {
+            startLiveCameras();
+          }
+        }
+        if (shouldFit || !state.hasAutoFitted) {
+          fitViewToBounds(Boolean(shouldFit));
+        } else {
+          drawFrame();
+        }
+      }
+
+      async function fetchAlerts() {
+        const res = await fetch("/api/v1/alerts?limit=200", { headers: authHeaders() });
+        if (!res.ok) {
+          throw new Error(await extractErrorMessage(res));
+        }
+        const data = await res.json();
+        state.alerts = Array.isArray(data.alerts) ? data.alerts : [];
+        updateCounters();
+        renderAlertsFeed();
+        drawFrame();
+      }
+
+      async function fetchTracks() {
+        const statusParam = encodeURIComponent(state.filterTrackStatus || "all");
+        const res = await fetch("/api/v1/tracks/global?status=" + statusParam + "&limit=200", {
+          headers: authHeaders()
+        });
+        if (!res.ok) {
+          throw new Error(await extractErrorMessage(res));
+        }
+        const data = await res.json();
+        state.tracks = Array.isArray(data.tracks) ? data.tracks : [];
+        updateCounters();
+        renderTracksList();
+        if (!state.hasAutoFitted && !state.userTransformedView) {
+          fitViewToBounds(true);
+        } else {
+          drawFrame();
+        }
+      }
+
+      async function refreshAll(shouldFit) {
+        try {
+          await Promise.all([
+            fetchTopology(shouldFit),
+            fetchAlerts(),
+            fetchTracks()
+          ]);
+          setConnStatus("is-live", "Connected");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("401") || msg.includes("CV_CLOUD_UNAUTHORIZED")) {
+            setConnStatus("is-warn", "Token Required");
+          } else {
+            setConnStatus("is-down", "Error");
+          }
+          showToast("Cloud sync error: " + msg, "error");
+        }
+      }
+
+      async function patchAlert(alertId, action, triggerBtn) {
+        if (!getSessionToken()) {
+          showToast("Save OPERATOR_API_TOKEN first to modify alerts", "error");
+          return;
+        }
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+          const url = "/api/v1/alerts/" + encodeURIComponent(alertId);
+          const res = await fetch(url, {
+            method: "PATCH",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ action })
+          });
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const updated = await res.json();
+          const idx = state.alerts.findIndex((a) => a.alert_id === updated.alert_id);
+          if (idx >= 0) {
+            state.alerts[idx] = updated;
+          } else {
+            state.alerts.unshift(updated);
+          }
+          updateCounters();
+          renderAlertsFeed();
+          drawFrame();
+          showToast("Updated " + alertId + " -> " + updated.state, "ok");
+        } catch (err) {
+          showToast("Alert update failed: " + err.message, "error");
+        } finally {
+          if (triggerBtn) triggerBtn.disabled = false;
+        }
+      }
+
+      async function inspectGlobalTrack(globalId, ownerGlobalId) {
+        state.selectedGlobalId = globalId;
+        state.selectedInspectorData = null;
+        state.selectedInspectorError = null;
+        state.selectedInspectorOwnerId = ownerGlobalId || null;
+        state.reidSearchResults = null;
+        state.reidSearchError = null;
+        renderTracksList();
+        renderTrackInspector();
+        drawFrame();
+
+        try {
+          const url = "/api/v1/tracks/global/" + encodeURIComponent(globalId);
+          const res = await fetch(url, { headers: authHeaders() });
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const data = await res.json();
+          if (state.selectedGlobalId === globalId) {
+            state.selectedInspectorData = data;
+            renderTrackInspector();
+          }
+        } catch (err) {
+          if (state.selectedGlobalId === globalId) {
+            state.selectedInspectorError = "Track details unavailable (" + err.message + ")";
+            renderTrackInspector();
+          }
+        }
+      }
+
+      async function runReidSearch(embF16B64) {
+        if (!embF16B64) {
+          showToast("Tracklet has no emb_f16_b64 embedding", "error");
+          return;
+        }
+        state.reidSearching = true;
+        state.reidSearchError = null;
+        state.reidSearchResults = null;
+        renderTrackInspector();
+
+        try {
+          const payload = {
+            emb_b64: embF16B64,
+            top_k: 10
+          };
+          if (state.reidFilterCls) {
+            payload.cls_name = state.reidFilterCls;
+          }
+          if (state.reidFilterCams) {
+            const camIds = state.reidFilterCams
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (camIds.length > 0) {
+              payload.cam_ids = camIds;
+            }
+          }
+
+          const res = await fetch("/api/v1/search/reid", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify(payload)
+          });
+          if (!res.ok) {
+            throw new Error(await extractErrorMessage(res));
+          }
+          const data = await res.json();
+          state.reidSearchResults = Array.isArray(data.hits) ? data.hits : [];
+        } catch (err) {
+          state.reidSearchError = "Re-ID search failed (" + err.message + ")";
+        } finally {
+          state.reidSearching = false;
+          renderTrackInspector();
+        }
+      }
+
+      function buildTunnelWsUrl(camId) {
+        const base = sanitizeLiveTunnelUrl(state.uiConfig.live_tunnel_url);
+        if (!base) return null;
+        const wsProto = window.location.protocol === "http" + "s:" ? "ws" + "s:" : "ws:";
+        if (base.startsWith("/")) {
+          const wsPath = base === "/go2rtc" ? "/go2rtc/api/ws" : base + "/api/ws";
+          return wsProto + "//" + window.location.host + wsPath + "?src=" + encodeURIComponent(camId);
+        }
+        const parsed = new URL(base);
+        const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+        const prefix = cleanPath === "" ? "/go2rtc" : cleanPath;
+        return "ws" + "s://" + parsed.host + prefix + "/api/ws?src=" + encodeURIComponent(camId);
+      }
+
+      function buildTunnelFrameUrl(camId) {
+        const base = sanitizeLiveTunnelUrl(state.uiConfig.live_tunnel_url);
+        if (!base) return null;
+        if (base.startsWith("/")) {
+          const framePath = base === "/go2rtc" ? "/go2rtc/api/frame.jpeg" : base + "/api/frame.jpeg";
+          return framePath + "?src=" + encodeURIComponent(camId) + "&t=" + Date.now();
+        }
+        const parsed = new URL(base);
+        const cleanPath = parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, "");
+        const prefix = cleanPath === "" ? "/go2rtc" : cleanPath;
+        return parsed.origin + prefix + "/api/frame.jpeg?src=" + encodeURIComponent(camId) + "&t=" + Date.now();
+      }
+
+      function releaseMseMedia(session) {
+        if (session.mseWatchdog !== null) {
+          window.clearTimeout(session.mseWatchdog);
+          session.mseWatchdog = null;
+        }
+        if (session.ws) {
+          try {
+            session.ws.onopen = null;
+            session.ws.onmessage = null;
+            session.ws.onerror = null;
+            session.ws.onclose = null;
+            session.ws.close();
+          } catch (_err) {
+            // Ignore close errors
+          }
+          session.ws = null;
+        }
+        if (session.video) {
+          try {
+            session.video.pause();
+            session.video.removeAttribute("src");
+            session.video.load();
+          } catch (_err) {
+            // Ignore video cleanup
+          }
+        }
+        if (session.objectUrl) {
+          try {
+            URL.revokeObjectURL(session.objectUrl);
+          } catch (_err) {
+            // Ignore revoke error
+          }
+          session.objectUrl = null;
+        }
+      }
+
+      function teardownCameraSession(session) {
+        if (!session) return;
+        session.disposed = true;
+        if (session.snapshotTimer !== null) {
+          window.clearTimeout(session.snapshotTimer);
+          session.snapshotTimer = null;
+        }
+        releaseMseMedia(session);
+        if (session.img) {
+          session.img.onload = null;
+          session.img.onerror = null;
+          session.img.removeAttribute("src");
+        }
+      }
+
+      function stopLiveCameras() {
+        for (const session of state.liveCameraSessions.values()) {
+          teardownCameraSession(session);
+        }
+        state.liveCameraSessions.clear();
+        state.liveCameraIdsKey = "";
+        if (dom.liveCamerasGrid) {
+          dom.liveCamerasGrid.replaceChildren();
+        }
+      }
+
+      function startJpegFallback(session) {
+        if (session.disposed || session.mode === "jpeg") return;
+        session.mode = "jpeg";
+        releaseMseMedia(session);
+        session.video.classList.add("is-hidden");
+        session.img.classList.remove("is-hidden");
+        session.placeholder.classList.add("is-hidden");
+        session.badge.textContent = "JPEG";
+
+        const scheduleNext = (delayMs) => {
+          if (session.disposed) return;
+          session.snapshotTimer = window.setTimeout(pollFrame, delayMs);
+        };
+
+        const pollFrame = () => {
+          if (session.disposed) return;
+          const url = buildTunnelFrameUrl(session.camId);
+          if (!url) {
+            session.badge.textContent = "No Tunnel";
+            return;
+          }
+          session.img.onload = () => {
+            if (session.disposed) return;
+            session.badge.textContent = "JPEG 3Hz";
+            session.placeholder.classList.add("is-hidden");
+            scheduleNext(333);
+          };
+          session.img.onerror = () => {
+            if (session.disposed) return;
+            session.badge.textContent = "Offline";
+            scheduleNext(1500);
+          };
+          session.img.src = url;
+        };
+
+        pollFrame();
+      }
+
+      function startMseCameraStream(session) {
+        const wsUrl = buildTunnelWsUrl(session.camId);
+        if (!wsUrl) {
+          session.badge.textContent = "No Tunnel";
+          return;
+        }
+        const MediaSourceCtor = window.MediaSource;
+        if (typeof MediaSourceCtor !== "function") {
+          startJpegFallback(session);
+          return;
+        }
+        const candidateCodecs = [
+          "video/mp4; codecs=\"avc1.640029\"",
+          "video/mp4; codecs=\"avc1.42E01E\"",
+          "video/mp4; codecs=\"hvc1.1.6.L93.B0\""
+        ].filter((c) => MediaSourceCtor.isTypeSupported(c));
+
+        if (candidateCodecs.length === 0) {
+          startJpegFallback(session);
+          return;
+        }
+
+        const ms = new MediaSourceCtor();
+        const objectUrl = URL.createObjectURL(ms);
+        session.objectUrl = objectUrl;
+        session.video.src = objectUrl;
+        session.video.classList.remove("is-hidden");
+        session.img.classList.add("is-hidden");
+        session.badge.textContent = "MSE";
+
+        const queue = [];
+        let sb = null;
+        let hasFrame = false;
+
+        session.mseWatchdog = window.setTimeout(() => {
+          if (!session.disposed && !hasFrame) {
+            startJpegFallback(session);
+          }
+        }, 4500);
+
+        const flushQueue = () => {
+          if (session.disposed || session.mode !== "mse" || !sb || sb.updating || ms.readyState !== "open") {
+            return;
+          }
+          try {
+            if (
+              !sb.updating &&
+              session.video.currentTime > 8 &&
+              session.video.buffered &&
+              session.video.buffered.length > 0
+            ) {
+              const start0 = session.video.buffered.start(0);
+              const trimEnd = session.video.currentTime - 4;
+              if (trimEnd > start0 + 1) {
+                sb.remove(start0, trimEnd);
+                return;
+              }
+            }
+            if (!sb.updating && queue.length > 0) {
+              const chunk = queue.shift();
+              sb.appendBuffer(chunk);
+            }
+          } catch (_err) {
+            startJpegFallback(session);
+          }
+        };
+
+        ms.addEventListener("sourceopen", () => {
+          if (session.disposed || session.mode !== "mse") {
+            return;
+          }
+          let ws;
+          try {
+            ws = new WebSocket(wsUrl);
+          } catch (_err) {
+            startJpegFallback(session);
+            return;
+          }
+          ws.binaryType = "arraybuffer";
+          session.ws = ws;
+
+          ws.onopen = () => {
+            if (session.disposed || session.mode !== "mse") {
+              ws.close();
+              return;
+            }
+            ws.send(JSON.stringify({ type: "mse", value: candidateCodecs.join(",") }));
+          };
+
+          ws.onmessage = (ev) => {
+            if (session.disposed || session.mode !== "mse") return;
+            if (typeof ev.data === "string") {
+              try {
+                const msg = JSON.parse(ev.data);
+                if (msg && msg.type === "mse" && typeof msg.value === "string") {
+                  if (!MediaSourceCtor.isTypeSupported(msg.value)) {
+                    startJpegFallback(session);
+                    return;
+                  }
+                  sb = ms.addSourceBuffer(msg.value);
+                  sb.mode = "segments";
+                  sb.addEventListener("updateend", flushQueue);
+                  session.placeholder.classList.add("is-hidden");
+                } else if (msg && msg.type === "error") {
+                  startJpegFallback(session);
+                }
+              } catch (_err) {
+                startJpegFallback(session);
+              }
+              return;
+            }
+            if (ev.data instanceof ArrayBuffer) {
+              hasFrame = true;
+              if (session.mseWatchdog !== null) {
+                window.clearTimeout(session.mseWatchdog);
+                session.mseWatchdog = null;
+              }
+              session.badge.textContent = "MSE Live";
+              queue.push(ev.data);
+              flushQueue();
+              if (session.video.paused) {
+                session.video.play().catch(() => {});
+              }
+            }
+          };
+
+          ws.onerror = () => {
+            if (!session.disposed && session.mode === "mse") {
+              startJpegFallback(session);
+            }
+          };
+
+          ws.onclose = () => {
+            if (!session.disposed && session.mode === "mse" && !hasFrame) {
+              startJpegFallback(session);
+            }
+          };
+        });
+      }
+
+      function startLiveCameras() {
+        stopLiveCameras();
+        if (!state.uiConfig.live_tunnel_url) {
+          dom.liveCamerasGrid.appendChild(
+            el("div", "empty-state", "Live tunnel URL not configured or failed security sanitization.")
+          );
+          return;
+        }
+        const cams = (state.topology.cameras || [])
+          .slice()
+          .sort((a, b) => String(a.cam_id).localeCompare(String(b.cam_id)));
+        state.liveCameraIdsKey = cams.map((c) => String(c.cam_id)).join(",");
+
+        if (cams.length === 0) {
+          dom.liveCamerasGrid.appendChild(el("div", "empty-state", "No cameras in topology."));
+          return;
+        }
+
+        for (const cam of cams) {
+          const card = el("div", "cam-card");
+          const head = el("div", "cam-card-head");
+          head.appendChild(el("span", "", cam.cam_id));
+          const badge = el("span", "badge", "Connecting");
+          head.appendChild(badge);
+          card.appendChild(head);
+
+          const media = el("div", "cam-card-media");
+          const video = el("video", "is-hidden");
+          video.autoplay = true;
+          video.muted = true;
+          video.playsInline = true;
+          const img = el("img", "is-hidden");
+          img.alt = "Camera " + cam.cam_id;
+          const placeholder = el("div", "cam-card-placeholder", "Connecting...");
+
+          media.appendChild(video);
+          media.appendChild(img);
+          media.appendChild(placeholder);
+          card.appendChild(media);
+          dom.liveCamerasGrid.appendChild(card);
+
+          const session = {
+            camId: cam.cam_id,
+            mode: "mse",
+            disposed: false,
+            video,
+            img,
+            placeholder,
+            badge,
+            ws: null,
+            objectUrl: null,
+            mseWatchdog: null,
+            snapshotTimer: null
+          };
+          state.liveCameraSessions.set(cam.cam_id, session);
+          startMseCameraStream(session);
+        }
+      }
+
+      function setLiveCamerasOpen(open) {
+        state.liveCamerasOpen = Boolean(open);
+        if (state.liveCamerasOpen) {
+          dom.liveCamerasPanel.classList.remove("is-collapsed");
+          dom.btnToggleCameras.textContent = "Hide Cameras";
+          startLiveCameras();
+        } else {
+          dom.liveCamerasPanel.classList.add("is-collapsed");
+          dom.btnToggleCameras.textContent = "Live Cameras";
+          stopLiveCameras();
+        }
+      }
+
+      function pickGridStepMeters(scalePxPerM) {
+        const candidates = [1, 2, 5, 10, 20, 50, 100, 200];
+        for (const step of candidates) {
+          if (step * scalePxPerM >= 48) return step;
+        }
+        return 200;
+      }
+
+      function drawWorldGrid() {
+        const w = state.view.width;
+        const h = state.view.height;
+        const unitSuffix = state.viewCoordSpace === "pixel" ? "px" : "m";
+        const topLeft = screenToWorld(0, 0);
+        const botRight = screenToWorld(w, h);
+        const minX = Math.min(topLeft[0], botRight[0]);
+        const maxX = Math.max(topLeft[0], botRight[0]);
+        const minY = Math.min(topLeft[1], botRight[1]);
+        const maxY = Math.max(topLeft[1], botRight[1]);
+
+        const step = pickGridStepMeters(state.view.scale);
+        const startX = Math.floor(minX / step) * step;
+        const startY = Math.floor(minY / step) * step;
+
+        ctx.save();
+        ctx.lineWidth = 1;
+        ctx.font = "10px " + MONO_FONT;
+        ctx.fillStyle = "#475569";
+
+        for (let gx = startX; gx <= maxX; gx += step) {
+          const sx = worldToScreen(gx, 0)[0];
+          ctx.strokeStyle =
+            Math.abs(gx) < 1e-6 ? "rgba(148, 163, 184, 0.25)" : "rgba(51, 65, 85, 0.35)";
+          ctx.beginPath();
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, h);
+          ctx.stroke();
+          ctx.fillText(gx.toFixed(0) + unitSuffix, sx + 3, h - 6);
+        }
+
+        for (let gy = startY; gy <= maxY; gy += step) {
+          const sy = worldToScreen(0, gy)[1];
+          ctx.strokeStyle =
+            Math.abs(gy) < 1e-6 ? "rgba(148, 163, 184, 0.25)" : "rgba(51, 65, 85, 0.35)";
+          ctx.beginPath();
+          ctx.moveTo(0, sy);
+          ctx.lineTo(w, sy);
+          ctx.stroke();
+          ctx.fillText(gy.toFixed(0) + unitSuffix, 6, sy - 3);
+        }
+        ctx.restore();
+      }
+
+      function drawRois() {
+        const targetSpace = state.viewCoordSpace || "world";
+        for (const cam of state.topology.cameras || []) {
+          for (const roi of cam.rois || []) {
+            if (
+              (roi.coord_space || "world") !== targetSpace ||
+              !Array.isArray(roi.vertices) ||
+              roi.vertices.length < 2
+            ) {
+              continue;
+            }
+            const palette = ZONE_COLORS[roi.zone_type] || ZONE_COLORS.restricted_zone;
+            const screenPts = roi.vertices.filter(isFinitePt).map((v) => worldToScreen(v[0], v[1]));
+            if (screenPts.length < 2) continue;
+
+            ctx.save();
+            ctx.globalAlpha = roi.enabled === false ? 0.35 : 1.0;
+            ctx.strokeStyle = palette.stroke;
+            ctx.fillStyle = palette.fill;
+            ctx.lineWidth = roi.zone_type === "virtual_fence" ? 3 : 2;
+            if (roi.enabled === false) ctx.setLineDash([5, 5]);
+
+            ctx.beginPath();
+            ctx.moveTo(screenPts[0][0], screenPts[0][1]);
+            for (let i = 1; i < screenPts.length; i += 1) {
+              ctx.lineTo(screenPts[i][0], screenPts[i][1]);
+            }
+            if (roi.zone_type !== "virtual_fence" && screenPts.length >= 3) {
+              ctx.closePath();
+              ctx.fill();
+            }
+            ctx.stroke();
+
+            let cx = 0;
+            let cy = 0;
+            for (const sp of screenPts) {
+              cx += sp[0];
+              cy += sp[1];
+            }
+            cx /= screenPts.length;
+            cy /= screenPts.length;
+            ctx.fillStyle = palette.stroke;
+            ctx.font = "600 11px " + MONO_FONT;
+            ctx.textAlign = "center";
+            ctx.fillText(cam.cam_id + ":" + roi.zone_id, cx, cy - 4);
+            ctx.restore();
+          }
+        }
+      }
+
+      function drawTracks() {
+        state.trackHitboxes = [];
+        const confirmedIds = new Set(
+          state.alerts.filter((a) => a.state === "CONFIRMED").map((a) => a.global_id)
+        );
+        const targetSpace = state.viewCoordSpace || "world";
+
+        for (const track of state.tracks) {
+          if ((track.coord_space || "world") !== targetSpace) continue;
+          const path = Array.isArray(track.world_path)
+            ? track.world_path.filter(isFinitePt)
+            : [];
+          if (path.length === 0) continue;
+
+          const color = CLASS_COLORS[track.cls_name] || "#cbd5e1";
+          if (path.length >= 2) {
+            ctx.save();
+            ctx.lineWidth = 2;
+            for (let i = 1; i < path.length; i += 1) {
+              const p0 = worldToScreen(path[i - 1][0], path[i - 1][1]);
+              const p1 = worldToScreen(path[i][0], path[i][1]);
+              ctx.strokeStyle = color;
+              ctx.globalAlpha = 0.25 + 0.7 * (i / path.length);
+              ctx.beginPath();
+              ctx.moveTo(p0[0], p0[1]);
+              ctx.lineTo(p1[0], p1[1]);
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+
+          const headPt = path[path.length - 1];
+          const sp = worldToScreen(headPt[0], headPt[1]);
+          const isConfirmed = confirmedIds.has(track.global_id);
+          const isSelected = state.selectedGlobalId === track.global_id;
+
+          if (isConfirmed) {
+            ctx.save();
+            ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
+            ctx.fillStyle = "rgba(239, 68, 68, 0.18)";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(sp[0], sp[1], 14, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          if (isSelected) {
+            ctx.save();
+            ctx.strokeStyle = "#f8fafc";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(sp[0], sp[1], 10, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          ctx.save();
+          ctx.fillStyle = color;
+          ctx.strokeStyle = "#080c14";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(sp[0], sp[1], 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = "#f8fafc";
+          ctx.font = "600 10px " + MONO_FONT;
+          ctx.textAlign = "left";
+          ctx.fillText(track.global_id + " (" + track.cls_name + ")", sp[0] + 9, sp[1] + 3);
+          ctx.restore();
+
+          state.trackHitboxes.push({
+            global_id: track.global_id,
+            sx: sp[0],
+            sy: sp[1],
+            radius: 14
+          });
+        }
+      }
+
+      function drawFrame() {
+        ctx.clearRect(0, 0, state.view.width, state.view.height);
+        drawWorldGrid();
+        drawRois();
+        drawTracks();
+      }
+
+      function getCanvasLocalPoint(ev) {
+        const rect = dom.canvas.getBoundingClientRect();
+        return [ev.clientX - rect.left, ev.clientY - rect.top];
+      }
+
+      function findHitTrack(sx, sy) {
+        let best = null;
+        let bestDist = Infinity;
+        for (const hb of state.trackHitboxes) {
+          const d = Math.hypot(sx - hb.sx, sy - hb.sy);
+          if (d <= hb.radius && d < bestDist) {
+            bestDist = d;
+            best = hb.global_id;
+          }
+        }
+        return best;
+      }
+
+      function attachListeners() {
+        dom.btnSaveToken.addEventListener("click", () => {
+          const token = dom.operatorTokenInput.value.trim();
+          if (!token) {
+            showToast("Enter a non-empty OPERATOR_API_TOKEN", "error");
+            return;
+          }
+          try {
+            sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+          } catch (_err) {
+            showToast("sessionStorage unavailable", "error");
+            return;
+          }
+          dom.operatorTokenInput.value = "";
+          updateTokenBadge();
+          showToast("Session token saved", "ok");
+          refreshAll(false);
+        });
+
+        dom.btnClearToken.addEventListener("click", () => {
+          try {
+            sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+          } catch (_err) {
+            // Ignore storage clear errors
+          }
+          dom.operatorTokenInput.value = "";
+          updateTokenBadge();
+          showToast("Session token cleared", "ok");
+          refreshAll(false);
+        });
+
+        dom.btnRefresh.addEventListener("click", () => {
+          refreshAll(false);
+        });
+
+        dom.filterRuleType.addEventListener("change", () => {
+          state.filterRuleType = dom.filterRuleType.value;
+          renderAlertsFeed();
+        });
+
+        dom.filterState.addEventListener("change", () => {
+          state.filterState = dom.filterState.value;
+          renderAlertsFeed();
+        });
+
+        dom.filterTrackStatus.addEventListener("change", () => {
+          state.filterTrackStatus = dom.filterTrackStatus.value;
+          fetchTracks().catch((err) => showToast("Tracks fetch failed: " + err.message, "error"));
+        });
+
+        dom.btnCoordSpace.addEventListener("click", () => {
+          state.viewCoordSpace = state.viewCoordSpace === "world" ? "pixel" : "world";
+          dom.btnCoordSpace.textContent =
+            state.viewCoordSpace === "pixel" ? "Space: Pixel" : "Space: World";
+          state.userTransformedView = false;
+          fitViewToBounds(true);
+        });
+
+        dom.btnResetView.addEventListener("click", () => {
+          state.userTransformedView = false;
+          fitViewToBounds(true);
+        });
+
+        dom.btnToggleCameras.addEventListener("click", () => {
+          setLiveCamerasOpen(!state.liveCamerasOpen);
+        });
+
+        dom.btnCollapseCameras.addEventListener("click", () => {
+          setLiveCamerasOpen(false);
+        });
+
+        window.addEventListener("beforeunload", () => {
+          stopLiveCameras();
+          revokeAllEvidenceObjectUrls();
+        });
+
+        dom.canvas.addEventListener("pointerdown", (ev) => {
+          const pt = getCanvasLocalPoint(ev);
+          state.dragging = true;
+          state.dragMoved = false;
+          state.dragStartX = pt[0];
+          state.dragStartY = pt[1];
+          state.panStartX = state.view.panX;
+          state.panStartY = state.view.panY;
+          dom.canvas.classList.add("is-dragging");
+        });
+
+        dom.canvas.addEventListener("pointermove", (ev) => {
+          const pt = getCanvasLocalPoint(ev);
+          const world = screenToWorld(pt[0], pt[1]);
+          const spaceLabel = state.viewCoordSpace === "pixel" ? "Pixel: " : "World: ";
+          const unitLabel = state.viewCoordSpace === "pixel" ? " px" : " m";
+          dom.hudCursor.textContent =
+            spaceLabel + world[0].toFixed(1) + ", " + world[1].toFixed(1) + unitLabel;
+
+          if (!state.dragging) return;
+          const dx = pt[0] - state.dragStartX;
+          const dy = pt[1] - state.dragStartY;
+          if (Math.hypot(dx, dy) > 4) {
+            state.dragMoved = true;
+            state.userTransformedView = true;
+            state.view.panX = state.panStartX + dx;
+            state.view.panY = state.panStartY + dy;
+            drawFrame();
+          }
+        });
+
+        dom.canvas.addEventListener("pointerup", (ev) => {
+          const pt = getCanvasLocalPoint(ev);
+          const wasMoved = state.dragMoved;
+          state.dragging = false;
+          dom.canvas.classList.remove("is-dragging");
+          if (wasMoved || ev.button !== 0) return;
+          const hitGlobalId = findHitTrack(pt[0], pt[1]);
+          if (hitGlobalId) {
+            inspectGlobalTrack(hitGlobalId, null);
+          }
+        });
+
+        dom.canvas.addEventListener("pointerleave", () => {
+          state.dragging = false;
+          dom.canvas.classList.remove("is-dragging");
+        });
+
+        dom.canvas.addEventListener(
+          "wheel",
+          (ev) => {
+            ev.preventDefault();
+            const pt = getCanvasLocalPoint(ev);
+            const before = screenToWorld(pt[0], pt[1]);
+            const factor = ev.deltaY < 0 ? 1.14 : 1 / 1.14;
+            const nextScale = Math.max(0.25, Math.min(200, state.view.scale * factor));
+            state.userTransformedView = true;
+            state.view.scale = nextScale;
+            const after = worldToScreen(before[0], before[1]);
+            state.view.panX += pt[0] - after[0];
+            state.view.panY += pt[1] - after[1];
+            updateZoomHud();
+            drawFrame();
+          },
+          { passive: false }
+        );
+
+        const ro = new ResizeObserver(() => {
+          syncCanvasSize();
+        });
+        ro.observe(dom.mapPane);
+      }
+
+      async function boot() {
+        updateTokenBadge();
+        syncCanvasSize();
+        attachListeners();
+        renderAlertsFeed();
+        renderTracksList();
+        renderTrackInspector();
+        await fetchUiConfig();
+        await refreshAll(true);
+      }
+
+      boot();
+    })();
+  </script>
+</body>
 </html>

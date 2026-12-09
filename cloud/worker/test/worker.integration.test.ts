@@ -569,12 +569,13 @@ describe("Cloudflare Worker E2E (Miniflare D1 + R2)", () => {
     expect(detailRes.status).toBe(200);
     const detail = (await detailRes.json()) as {
       global_id: string;
-      local_tracklets: Array<{ tracklet_instance_uid: string }>;
+      local_tracklets: Array<{ tracklet_instance_uid: string; emb_f16_b64?: string | null }>;
     };
     expect(detail.global_id).toBe("G_FINAL_3");
     expect(detail.local_tracklets.some((t) => t.tracklet_instance_uid === "C01:10:gen1")).toBe(
       true
     );
+    expect(detail.local_tracklets[0].emb_f16_b64).toBe(embA);
 
     // 8. Re-ID search in D1 fallback mode (ENABLE_VECTORIZE=false) via emb_b64 AND embedding[]
     const searchB64Res = await mfNoR2.dispatchFetch("http://localhost/api/v1/search/reid", {

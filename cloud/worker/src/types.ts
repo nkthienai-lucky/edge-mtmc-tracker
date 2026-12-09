@@ -109,6 +109,8 @@ export interface LocalTrackletSummary {
   status: string;
   world_path: [number, number][];
   coord_space: CoordSpace;
+  emb_f16_b64?: string | null;
+  evidence_key?: string | null;
 }
 
 export interface GlobalTrackDetailResponse {

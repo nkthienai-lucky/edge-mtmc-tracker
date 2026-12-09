@@ -1045,6 +1045,8 @@ interface ClosedTrackletDbRow {
   start_ts_ms: number;
   end_ts_ms: number;
   best_quality_score: number;
+  emb_f16_b64: string | null;
+  evidence_key: string | null;
 }
 
 async function handleGetGlobalTrackDetail(rawGid: string, env: Env): Promise<Response> {
@@ -1059,7 +1061,7 @@ async function handleGetGlobalTrackDetail(rawGid: string, env: Env): Promise<Res
 
   const trackletRows = await env.DB.prepare(
     `SELECT tracklet_uid, cam_id, local_id, global_id, cls_name,
-            start_ts_ms, end_ts_ms, best_quality_score
+            start_ts_ms, end_ts_ms, best_quality_score, emb_f16_b64, evidence_key
      FROM closed_tracklets
      WHERE global_id = ?
      ORDER BY start_ts_ms ASC, tracklet_uid ASC`
@@ -1088,6 +1090,8 @@ async function handleGetGlobalTrackDetail(rawGid: string, env: Env): Promise<Res
     status: "closed",
     world_path: [],
     coord_space: coordSpace,
+    emb_f16_b64: t.emb_f16_b64 ?? null,
+    evidence_key: t.evidence_key ?? null,
   }));
 
   const payload: GlobalTrackDetailResponse = {
