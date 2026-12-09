@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -206,6 +207,8 @@ class OnlineMTMCAssociator:
         config: OnlineAssociatorConfig | None = None,
         logger: StructuredLogger | None = None,
         clock_ms: Callable[[], int] | None = None,
+        max_generation_entries: int = 10_000,
+        generation_cooldown_ms: int = 300_000,
     ) -> None:
         self.st_graph = st_graph
         self.pooler = pooler if pooler is not None else QualityWeightedPooler()
@@ -219,9 +222,16 @@ class OnlineMTMCAssociator:
         self._clock_ms: Callable[[], int] = (
             clock_ms if clock_ms is not None else (lambda: int(time.time() * 1000))
         )
+        self._max_generation_entries = _validate_int(
+            max_generation_entries, "max_generation_entries", min_value=1
+        )
+        self._generation_cooldown_ms = _validate_int(
+            generation_cooldown_ms, "generation_cooldown_ms", min_value=0
+        )
 
         self._lock = threading.RLock()
-        self._generation: dict[tuple[str, int], int] = {}
+        self._generation: OrderedDict[tuple[str, int], int] = OrderedDict()
+        self._generation_last_ms: dict[tuple[str, int], int] = {}
         self._active_uid: dict[tuple[str, int], str] = {}
         self._instances: dict[str, _TrackletInstanceState] = {}
         self._global_to_instances: dict[str, set[str]] = {}
@@ -263,6 +273,8 @@ class OnlineMTMCAssociator:
 
         gen = self._generation.get(key, 0) + 1
         self._generation[key] = gen
+        self._generation.move_to_end(key)
+        self._generation_last_ms[key] = int(received_ms)
         uid = f"{cam_id}:{int(local_id)}#{gen}"
         inst = _TrackletInstanceState(
             tracklet_instance_uid=uid,
@@ -641,24 +653,49 @@ class OnlineMTMCAssociator:
             if inst.pooled_embedding is not None and inst.global_id is not None:
                 self.gallery.upsert(inst.to_gallery_entry())
 
-    def _evict_uids_unlocked(self, expired_uids: list[str]) -> list[str]:
-        if not expired_uids:
-            return []
-        for uid in expired_uids:
-            inst = self._instances.pop(uid, None)
-            if inst is None:
-                continue
-            key = (inst.cam_id, inst.local_id)
-            if self._active_uid.get(key) == uid:
-                self._active_uid.pop(key, None)
-            if inst.global_id is not None:
-                members = self._global_to_instances.get(inst.global_id)
-                if members is not None:
-                    members.discard(uid)
-                    if not members:
-                        self._global_to_instances.pop(inst.global_id, None)
-        self.gallery.delete_by_instance_uids(expired_uids)
+    def _evict_uids_unlocked(
+        self, expired_uids: list[str], *, now_ms: int | None = None
+    ) -> list[str]:
+        if expired_uids:
+            for uid in expired_uids:
+                inst = self._instances.pop(uid, None)
+                if inst is None:
+                    continue
+                key = (inst.cam_id, inst.local_id)
+                if self._active_uid.get(key) == uid:
+                    self._active_uid.pop(key, None)
+                if inst.global_id is not None:
+                    members = self._global_to_instances.get(inst.global_id)
+                    if members is not None:
+                        members.discard(uid)
+                        if not members:
+                            self._global_to_instances.pop(inst.global_id, None)
+            self.gallery.delete_by_instance_uids(expired_uids)
+
+        self._prune_generation_unlocked(now_ms=now_ms)
         return sorted(expired_uids)
+
+    def _prune_generation_unlocked(self, *, now_ms: int | None = None) -> None:
+        protected_keys = set(self._active_uid.keys()) | {
+            (inst.cam_id, inst.local_id) for inst in self._instances.values()
+        }
+        if now_ms is not None:
+            for gkey in [
+                k
+                for k in self._generation
+                if k not in protected_keys
+                and (now_ms - self._generation_last_ms.get(k, now_ms) > self._generation_cooldown_ms)
+            ]:
+                self._generation.pop(gkey, None)
+                self._generation_last_ms.pop(gkey, None)
+
+        if len(self._generation) > self._max_generation_entries:
+            for gkey in list(self._generation.keys()):
+                if len(self._generation) <= self._max_generation_entries:
+                    break
+                if gkey not in protected_keys:
+                    self._generation.pop(gkey, None)
+                    self._generation_last_ms.pop(gkey, None)
 
     def evict_expired_by_received(self, now_received_ms: int, ttl_ms: int) -> list[str]:
         """Evict tracklet instances whose wall-clock ``received_ms`` age exceeds ``ttl_ms``."""
@@ -670,7 +707,7 @@ class OnlineMTMCAssociator:
                 for uid, inst in self._instances.items()
                 if now_val - inst.last_received_ms > ttl_val
             ]
-            return self._evict_uids_unlocked(expired)
+            return self._evict_uids_unlocked(expired, now_ms=now_val)
 
     def evict_expired_by_event_time(self, now_event_ts_ms: int) -> list[str]:
         """Evict tracklet instances whose event-time ``end_ts_ms`` exceeds ``delta_window_ms``."""

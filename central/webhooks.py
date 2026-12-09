@@ -11,10 +11,11 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
-from common.errors import ErrorCode
+from common.errors import AppError, ErrorCode
 from common.logging import StructuredLogger, get_logger
 from common.schemas import AlertItem
 
@@ -59,7 +60,17 @@ class WebhookDispatcher:
         logger: StructuredLogger | None = None,
     ) -> None:
         cleaned = [u.strip() for u in urls if isinstance(u, str) and u.strip()]
-        self._urls: list[str] = list(dict.fromkeys(cleaned))
+        validated_urls: list[str] = []
+        for u in dict.fromkeys(cleaned):
+            parsed = urlsplit(u)
+            if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+                raise AppError(
+                    ErrorCode.CV_API_001,
+                    f"Invalid webhook URL {u!r}: must use http/https with non-empty host",
+                    details={"url": u},
+                )
+            validated_urls.append(u)
+        self._urls: list[str] = validated_urls
         self._secret = secret
         self._max_retries = max(1, int(max_retries))
         self._base_backoff_sec = max(0.0, float(base_backoff_sec))
@@ -111,6 +122,12 @@ class WebhookDispatcher:
             return
         if self._worker_task is not None and not self._worker_task.done():
             return
+
+        old_client = self._client
+        if old_client is not None:
+            self._client = None
+            with suppress(Exception):
+                await old_client.aclose()
 
         loop = asyncio.get_running_loop()
         wake_event = asyncio.Event()
@@ -217,8 +234,13 @@ class WebhookDispatcher:
 
     async def _dispatch_alert(self, alert: AlertItem) -> None:
         body_bytes, headers = self._build_payload_and_headers(alert)
-        for url in self._urls:
-            await self._deliver_with_retry(alert, url, body_bytes, headers)
+        if len(self._urls) == 1:
+            await self._deliver_with_retry(alert, self._urls[0], body_bytes, headers)
+            return
+        await asyncio.gather(
+            *(self._deliver_with_retry(alert, url, body_bytes, headers) for url in self._urls),
+            return_exceptions=True,
+        )
 
     async def _deliver_with_retry(
         self,

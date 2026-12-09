@@ -559,7 +559,8 @@ def test_store_lock_not_held_across_rules_db_empty_tick_close_and_keyframe_merge
                     world_xy=[10.0, 10.0],
                 )
             )
-        alerts_before = store.list_alerts()
+        alerts_before, total_before = store.list_alerts()
+        assert total_before == 1
         assert len(alerts_before) == 1
         assert alerts_before[0].global_id == "C01:1"
 
@@ -583,7 +584,8 @@ def test_store_lock_not_held_across_rules_db_empty_tick_close_and_keyframe_merge
         assert rebind_calls == [("C01:1", "G000001")]
 
         # Alert migrated in both DB and WS _recent_alerts
-        alerts_after = store.list_alerts()
+        alerts_after, total_after = store.list_alerts()
+        assert total_after == 1
         assert len(alerts_after) == 1
         assert alerts_after[0].global_id == "G000001"
         snap, _ = store.build_ws_snapshot_with_cursor(0)
@@ -627,7 +629,8 @@ def test_store_lock_not_held_across_rules_db_empty_tick_close_and_keyframe_merge
                 objects=[],
             )
         )
-        resolved = store.list_alerts()
+        resolved, resolved_total = store.list_alerts()
+        assert resolved_total == 1
         assert resolved[0].state == "RESOLVED"
     finally:
         db.close()
@@ -682,3 +685,285 @@ def test_ui_stub_and_env_webhook_integration(monkeypatch: pytest.MonkeyPatch, tm
         assert headers.get("x-webhook-signature") == expected_sig
         payload = json.loads(body.decode("utf-8"))
         assert payload["rule_type"] == "INTRUSION"
+
+
+def test_get_alerts_pagination_total_and_webhook_queue_overflow_metric(tmp_path: Path) -> None:
+    rules_path = _make_rules_yaml(tmp_path / "rules.yaml")
+    app = create_app(
+        enable_nats=False,
+        rules_config_path=rules_path,
+        webhook_urls=["http://hook.test/alerts"],
+    )
+    with TestClient(app) as client:
+        db: WarmDatabase = app.state.db
+        for i in range(5):
+            db.insert_alert(
+                {
+                    "alert_id": f"alt_pg_{i}",
+                    "rule_type": "INTRUSION",
+                    "severity": "high",
+                    "global_id": f"G{i}",
+                    "cam_id": "C01",
+                    "zone_id": "rz_yaml_c01",
+                    "state": "CONFIRMED",
+                    "triggered_ts_ms": 1000 + i,
+                    "confirmed_ts_ms": 2000 + i,
+                    "evidence_meta": {"cls_name": "person"},
+                }
+            )
+        r_page = client.get("/api/v1/alerts?limit=2&offset=1")
+        assert r_page.status_code == 200
+        body = r_page.json()
+        assert len(body["alerts"]) == 2
+        assert body["total"] == 5
+
+        # Force webhook queue overflow -> enqueue returns False -> central_webhook_failures_total increments
+        app.state.webhook_dispatcher._queue_maxsize = 1
+        app.state.webhook_dispatcher._pending.clear()
+        store: TrackStore = app.state.store
+        assert store._on_alerts is not None
+        store._on_alerts(
+            [
+                type(
+                    "_Rec",
+                    (),
+                    {
+                        "alert_id": "a_ok",
+                        "rule_type": "INTRUSION",
+                        "severity": "high",
+                        "global_id": "G1",
+                        "cam_id": "C01",
+                        "zone_id": "z1",
+                        "state": "CONFIRMED",
+                        "triggered_ts_ms": 1000,
+                        "confirmed_ts_ms": 2000,
+                        "dwell_sec": 1.0,
+                        "evidence_meta": {},
+                    },
+                )(),
+                type(
+                    "_Rec",
+                    (),
+                    {
+                        "alert_id": "a_drop",
+                        "rule_type": "INTRUSION",
+                        "severity": "high",
+                        "global_id": "G2",
+                        "cam_id": "C01",
+                        "zone_id": "z1",
+                        "state": "CONFIRMED",
+                        "triggered_ts_ms": 1000,
+                        "confirmed_ts_ms": 2000,
+                        "dwell_sec": 1.0,
+                        "evidence_meta": {},
+                    },
+                )(),
+            ]
+        )
+        metrics_txt = client.get("/metrics").text
+        assert "central_webhook_failures_total 1.0" in metrics_txt
+
+
+def test_store_rebound_alias_detail_list_alerts_and_ws_delta_seq() -> None:
+    from analytics.state_machine import AlertRecord
+
+    topo = CameraTopology(
+        cameras={"C01": CameraCalib(cam_id="C01", homography_3x3=np.eye(3, dtype=np.float64))}
+    )
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=topo),
+        gallery=InMemoryVectorGallery(),
+        config=OnlineAssociatorConfig(tau_online=0.45),
+    )
+    cfg = RuleEngineConfig(
+        min_persist_frames=2,
+        min_persist_ms=100,
+        enter_hysteresis=1,
+        exit_hysteresis=1,
+        cooldown_sec=0.5,
+        intrusion_confirm_sec=0.2,
+        cameras={
+            "C01": [
+                ZoneROI.from_schema(
+                    ZoneROISchema(
+                        zone_id="rz_ws",
+                        zone_type="restricted_zone",
+                        coord_space="world",
+                        vertices=[[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]],
+                        target_classes=["person"],
+                    )
+                )
+            ]
+        },
+    )
+    engine = RuleEngine(cfg)
+    db = WarmDatabase(":memory:")
+    now_ms = [1000]
+    on_alerts_seen: list[AlertRecord] = []
+
+    store = TrackStore(
+        track_ttl_ms=500,
+        clock_ms=lambda: now_ms[0],
+        associator=associator,
+        topology=topo,
+        rule_engine=engine,
+        db=db,
+        on_alerts=on_alerts_seen.extend,
+    )
+    store_ram = TrackStore(
+        track_ttl_ms=500,
+        clock_ms=lambda: now_ms[0],
+        associator=OnlineMTMCAssociator(
+            st_graph=SpatioTemporalGraph(topology=topo),
+            gallery=InMemoryVectorGallery(),
+        ),
+        topology=topo,
+        rule_engine=RuleEngine(cfg),
+        db=None,
+    )
+    try:
+        # 1. Trigger alert under provisional C01:1
+        for idx, ts in enumerate((1000, 1200, 1400), start=1):
+            ev = _make_update_event(
+                cam_id="C01",
+                frame_id=idx,
+                ts_ms=ts,
+                local_id=1,
+                cls_name="person",
+                foot_xy=[10.0, 10.0],
+                world_xy=[10.0, 10.0],
+            )
+            store.apply_update(ev)
+            store_ram.apply_update(ev)
+
+        seq_after_emit = store.latest_alert_seq()
+        assert seq_after_emit >= 1
+
+        vec = np.ones(512, dtype=np.float32)
+        vec /= np.linalg.norm(vec)
+        kf = TrackletKeyframeEvent(
+            cam_id="C01",
+            local_id=1,
+            cls_name="person",
+            frame_id=3,
+            ts_ms=1400,
+            trigger_reason="TRACK_BIRTH",
+            quality_score=0.9,
+            occlusion_iou=0.0,
+            world_xy=[10.0, 10.0],
+            emb_b64=encode_embedding_f16_b64(vec),
+        )
+        gid = store.apply_keyframe(kf)
+        gid_ram = store_ram.apply_keyframe(kf)
+        assert gid == "G000001"
+        assert gid_ram == "G000001"
+
+        # Alias lookup in get_global_track_detail & list_alerts (both DB and RAM!)
+        assert store.get_global_track_detail("C01:1").global_id == "G000001"
+        assert store_ram.get_global_track_detail("C01:1").global_id == "G000001"
+        db_al, db_tot = store.list_alerts(global_id="C01:1")
+        ram_al, ram_tot = store_ram.list_alerts(global_id="C01:1")
+        assert db_tot == 1 and db_al[0].global_id == "G000001"
+        assert ram_tot == 1 and ram_al[0].global_id == "G000001"
+
+        # WS delta emitted on rebind!
+        snap_rebind, seq_after_rebind = store.build_ws_snapshot_with_cursor(seq_after_emit)
+        assert seq_after_rebind > seq_after_emit
+        assert len(snap_rebind.new_alerts) == 1
+        assert snap_rebind.new_alerts[0]["global_id"] == "G000001"
+
+        # WS delta emitted on patch_alert!
+        store.patch_alert(db_al[0].alert_id, "ack", note="ok", ts_ms=1500)
+        snap_patch, seq_after_patch = store.build_ws_snapshot_with_cursor(seq_after_rebind)
+        assert seq_after_patch > seq_after_rebind
+        assert snap_patch.new_alerts[0]["state"] == "ACKED"
+
+        # Off-lock race: stale global_id & stale owner_global_id resolved inside TrackStore._lock
+        stale_rec = AlertRecord(
+            alert_id="alt_race_1",
+            rule_type="ABANDONED_OBJECT",
+            severity="high",
+            global_id="C01:1",
+            cam_id="C01",
+            zone_id="az_1",
+            state="CONFIRMED",
+            triggered_ts_ms=1500,
+            confirmed_ts_ms=1600,
+            dwell_sec=0.1,
+            evidence_meta={"cls_name": "suitcase", "owner_global_id": "C01:1"},
+        )
+        # Bypass DB resolve to simulate keyframe committing alias between DB insert & store lock
+        store_ram._rebound_aliases["C01:1"] = ("G000001", 1500)
+        ram_on_alerts: list[AlertRecord] = []
+        store_ram._on_alerts = ram_on_alerts.extend
+        out_items = store_ram._handle_emitted_alerts_off_lock([stale_rec])
+        assert out_items[0].global_id == "G000001"
+        assert out_items[0].evidence_meta["owner_global_id"] == "G000001"
+        assert ram_on_alerts[0].global_id == "G000001"
+        assert ram_on_alerts[0].evidence_meta["owner_global_id"] == "G000001"
+
+        # Trigger another alert and verify RESOLVED delta pushes bumped _alert_seq
+        for idx, ts in enumerate((2000, 2200, 2400), start=1):
+            store.apply_update(
+                _make_update_event(
+                    cam_id="C01",
+                    frame_id=10 + idx,
+                    ts_ms=ts,
+                    local_id=2,
+                    cls_name="person",
+                    foot_xy=[10.0, 10.0],
+                    world_xy=[10.0, 10.0],
+                )
+            )
+        seq_before_res = store.latest_alert_seq()
+        store.apply_closed(
+            TrackletClosedEvent(cam_id="C01", local_id=2, start_ts_ms=2000, end_ts_ms=2400, total_frames=3)
+        )
+        store.apply_update(
+            TrackletUpdateEvent(
+                cam_id="C01", edge_node_id="edge-1", frame_id=14, ts_ms=3500, fps=10.0, coord_space="world", objects=[]
+            )
+        )
+        snap_res, seq_after_res = store.build_ws_snapshot_with_cursor(seq_before_res)
+        assert seq_after_res > seq_before_res
+        assert any(a["state"] == "RESOLVED" for a in snap_res.new_alerts)
+    finally:
+        db.close()
+
+
+def test_store_instance_gen_eviction_preserves_active_and_caps_lru() -> None:
+    now_ms = [1000]
+    store = TrackStore(
+        track_ttl_ms=500,
+        clock_ms=lambda: now_ms[0],
+        max_instance_gen=3,
+        gen_cooldown_ms=10_000,
+    )
+    store.apply_update(_make_update_event(cam_id="C01", local_id=1, ts_ms=1000))
+    store.apply_closed(
+        TrackletClosedEvent(cam_id="C01", local_id=1, start_ts_ms=1000, end_ts_ms=1100, total_frames=2)
+    )
+    # Within gen_cooldown_ms (500 < dt < 10_000): tombstone evicted, but _instance_gen keeps #1 -> reuse gets #2
+    now_ms[0] = 2000
+    store.evict_expired()
+    assert ("C01", 1) in store._instance_gen
+    store.apply_update(_make_update_event(cam_id="C01", local_id=1, ts_ms=2000))
+    assert store._active_instance_uid[("C01", 1)] == "C01:1#2"
+    store.apply_closed(
+        TrackletClosedEvent(cam_id="C01", local_id=1, start_ts_ms=2000, end_ts_ms=2100, total_frames=2)
+    )
+
+    # Past gen_cooldown_ms -> idle key is evicted from _instance_gen
+    now_ms[0] = 20_000
+    store.evict_expired()
+    assert ("C01", 1) not in store._instance_gen
+
+    # Max-size LRU cap enforced on evict_expired when > 3 idle keys exist
+    for lid in range(10, 16):
+        store.apply_update(_make_update_event(cam_id="C01", local_id=lid, ts_ms=20_000))
+        store.apply_closed(
+            TrackletClosedEvent(cam_id="C01", local_id=lid, start_ts_ms=20_000, end_ts_ms=20_100, total_frames=2)
+        )
+    now_ms[0] = 21_000
+    store.evict_expired()
+    assert len(store._instance_gen) <= 3

@@ -305,8 +305,14 @@ def create_app(
     def _on_alerts(alerts: list[AlertRecord]) -> None:
         for rec in alerts:
             central_alerts_total.inc()
-            if webhook_dispatcher.has_active_targets:
-                webhook_dispatcher.enqueue(rec)
+            if webhook_dispatcher.has_active_targets and not webhook_dispatcher.enqueue(rec):
+                central_webhook_failures_total.inc()
+                logger.warning(
+                    "Webhook alert delivery dropped (queue full or stopping)",
+                    cam_id=rec.cam_id,
+                    error_code=ErrorCode.CV_RULE_003,
+                    context={"alert_id": rec.alert_id},
+                )
 
     resolved_offload = (
         (enable_mtmc or qdrant_url is not None or associator is not None)
@@ -527,7 +533,7 @@ def create_app(
                 f"Invalid state {state!r}",
                 details={"state": state},
             )
-        alerts = store.list_alerts(
+        alerts, total_count = store.list_alerts(
             rule_type=cast(AlertRuleType | None, rule_type),
             state=cast(AlertState | None, state),
             cam_id=cam_id,
@@ -536,7 +542,7 @@ def create_app(
             limit=limit,
             offset=offset,
         )
-        return AlertsListResponse(alerts=alerts, total=len(alerts))
+        return AlertsListResponse(alerts=alerts, total=total_count)
 
     @app_instance.patch("/api/v1/alerts/{alert_id}", response_model=AlertItem)
     async def patch_alert(alert_id: str, req: AlertPatchRequest) -> AlertItem:

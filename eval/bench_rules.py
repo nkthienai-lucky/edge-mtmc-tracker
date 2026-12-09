@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -36,6 +37,22 @@ _DEFAULT_SEQ_DIR = _REPO_ROOT / "data" / "prepared" / "synthehicle" / "Town01-O-
 _DEFAULT_RULES_CFG = _REPO_ROOT / "configs" / "rules" / "synthehicle_town01_rules.yaml"
 _DEFAULT_DET_CACHE_DIR = _REPO_ROOT / "eval" / "cache" / "synthehicle_val" / "Town01-O-day"
 _DEFAULT_DET_CACHE_KEY = "det_063a048ee68f033f"
+
+
+def _repo_rel_path(path: Path | str, repo_root: Path) -> str:
+    """Convert path to a clean repo-relative POSIX string without leaking worktree prefixes."""
+    raw = Path(os.path.abspath(os.fspath(path)))
+    root_abs = Path(os.path.abspath(os.fspath(repo_root)))
+    for candidate_path, candidate_root in (
+        (raw, root_abs),
+        (raw, repo_root.resolve()),
+        (Path(path).resolve(), repo_root.resolve()),
+    ):
+        try:
+            return candidate_path.relative_to(candidate_root).as_posix()
+        except ValueError:
+            continue
+    return Path(path).as_posix()
 
 
 def compute_reduction_pct(baseline: float, observed: float) -> float:
@@ -645,9 +662,9 @@ def _run_dual_rate_mod_retention_1000f() -> dict[str, Any]:
             single_bg = 0.95 * single_bg + 0.05 * gray
 
     # Ghost-hole rejection test: textured object baked into background, then removed at frame 60
+    # revealing the underlying textured floor `bg`.
     ghost_bg = bg.copy()
     ghost_bg[bag_box[1] : bag_box[3], bag_box[0] : bag_box[2]] = bag_patch
-    smooth_asphalt = np.full((30, 36, 3), 112, dtype=np.uint8)
     dual_ghost = DualRateMODDetector(
         cam_id="C01",
         alpha_fast=0.05,
@@ -666,8 +683,6 @@ def _run_dual_rate_mod_retention_1000f() -> dict[str, Any]:
     for fr in range(150):
         ts_ms = round(fr * 1000.0 / 30.0)
         frame = ghost_bg.copy() if fr < 60 else bg.copy()
-        if fr >= 60:
-            frame[bag_box[1] : bag_box[3], bag_box[0] : bag_box[2]] = smooth_asphalt
         cands = dual_ghost.update(frame, ts_ms)
         if fr >= 60 and cands:
             ghost_false_alarms += 1
@@ -1054,7 +1069,7 @@ def run_town01_replay(
                 det_engine.on_track_closed(cam_id, cl.local_id, ts_ms=cl.end_ts_ms)
 
     return {
-        "seq_dir": str(seq_path),
+        "seq_dir": _repo_rel_path(seq_path, _REPO_ROOT),
         "fps": fps,
         "cameras": cams,
         "frames_per_cam": num_frames,
@@ -1127,7 +1142,7 @@ def run_benchmark(
         "schema_version": "1.0",
         "milestone": "M5",
         "git_sha": _get_git_sha(_REPO_ROOT),
-        "rules_config": str(rules_config),
+        "rules_config": _repo_rel_path(rules_config, _REPO_ROOT),
         "episode_false_alarm_reduction_pct": suite["episode_false_alarm_reduction_pct"],
         "frame_false_alarm_reduction_pct": suite["frame_false_alarm_reduction_pct"],
         "true_event_recall": suite["true_event_recall"],

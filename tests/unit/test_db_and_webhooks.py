@@ -16,7 +16,7 @@ import pytest
 from analytics.state_machine import AlertRecord
 from central.db import WarmDatabase
 from central.webhooks import WebhookDispatcher
-from common.errors import ErrorCode
+from common.errors import AppError, ErrorCode
 from common.logging import get_logger
 from common.schemas import AlertItem, ZoneROISchema
 
@@ -312,11 +312,14 @@ def test_warm_db_alerts_insert_patch_and_mark_resolved() -> None:
         assert db.get_alert("alt_fp_1").state == "FALSE_POSITIVE"  # type: ignore[union-attr]
 
         # Query filtering
-        c01_alerts = db.list_alerts(cam_id="C01")
+        c01_alerts, c01_total = db.list_alerts(cam_id="C01")
+        assert c01_total == 2
         assert [a.alert_id for a in c01_alerts] == ["alt_fp_1", "alt_ack_1"]
-        resolved_only = db.list_alerts(state="RESOLVED")
+        resolved_only, resolved_total = db.list_alerts(state="RESOLVED")
+        assert resolved_total == 1
         assert [a.alert_id for a in resolved_only] == ["alt_rec_1"]
-        since_filtered = db.list_alerts(since_ms=6000)
+        since_filtered, since_total = db.list_alerts(since_ms=6000)
+        assert since_total == 2
         assert {a.alert_id for a in since_filtered} == {"alt_rec_1", "alt_fp_1"}
     finally:
         db.close()
@@ -548,6 +551,177 @@ def test_webhook_dispatcher_prestart_enqueue_and_connect_error_retry() -> None:
             assert dispatcher.delivered_count == 1
             assert dispatcher.failed_count == 0
         finally:
+            await dispatcher.stop()
+
+    asyncio.run(exercise())
+
+
+def test_warm_db_insert_alert_preserves_non_confirmed_states() -> None:
+    db = WarmDatabase(":memory:")
+    try:
+        for idx, target_state in enumerate(("ACKED", "FALSE_POSITIVE", "RESOLVED"), start=1):
+            aid = f"alt_keep_{idx}"
+            db.insert_alert(_make_alert_item(aid, confirmed_ts_ms=1000 + idx))
+            if target_state in ("ACKED", "FALSE_POSITIVE"):
+                db.patch_alert(aid, target_state, f"note-{idx}", 2000 + idx)  # type: ignore[arg-type]
+            else:
+                assert db.mark_alert_resolved(aid, 2000 + idx) is True
+
+            # Re-inserting CONFIRMED must NEVER overwrite ACKED / FALSE_POSITIVE / RESOLVED
+            returned = db.insert_alert(
+                _make_alert_item(aid, state="CONFIRMED", confirmed_ts_ms=3000 + idx)
+            )
+            assert returned.state == target_state
+            persisted = db.get_alert(aid)
+            assert persisted is not None
+            assert persisted.state == target_state
+    finally:
+        db.close()
+
+
+def test_warm_db_owner_global_id_resolved_on_insert_and_updated_on_merge() -> None:
+    db = WarmDatabase(":memory:")
+    try:
+        db.upsert_global_track(
+            global_id="C01:4",
+            cls_name="person",
+            first_seen_ms=1000,
+            last_seen_ms=2000,
+            last_cam_id="C01",
+            status="active",
+        )
+        db.insert_alert(
+            AlertItem(
+                alert_id="alt_ab_1",
+                rule_type="ABANDONED_OBJECT",
+                severity="high",
+                global_id="mod:C01:b1",
+                cam_id="C01",
+                zone_id="az_1",
+                state="CONFIRMED",
+                triggered_ts_ms=1000,
+                confirmed_ts_ms=21000,
+                dwell_sec=20.0,
+                evidence_meta={"cls_name": "suitcase", "owner_global_id": "C01:4"},
+            )
+        )
+        db.merge_global_track(
+            "C01:4",
+            {
+                "global_id": "G000010",
+                "cls_name": "person",
+                "first_seen_ms": 1000,
+                "last_seen_ms": 3000,
+                "last_cam_id": "C02",
+                "status": "active",
+            },
+        )
+        merged_alert = db.get_alert("alt_ab_1")
+        assert merged_alert is not None
+        assert merged_alert.evidence_meta["owner_global_id"] == "G000010"
+
+        # Late insert referencing stale owner_global_id resolves via alias map
+        late_alert = db.insert_alert(
+            AlertItem(
+                alert_id="alt_ab_2",
+                rule_type="ABANDONED_OBJECT",
+                severity="high",
+                global_id="mod:C01:b2",
+                cam_id="C01",
+                zone_id="az_1",
+                state="CONFIRMED",
+                triggered_ts_ms=2000,
+                confirmed_ts_ms=22000,
+                dwell_sec=20.0,
+                evidence_meta={"cls_name": "backpack", "owner_global_id": "C01:4"},
+            )
+        )
+        assert late_alert.evidence_meta["owner_global_id"] == "G000010"
+        assert db.get_alert("alt_ab_2").evidence_meta["owner_global_id"] == "G000010"  # type: ignore[union-attr]
+    finally:
+        db.close()
+
+
+def test_warm_db_rebound_aliases_bounded_lru_and_pagination_total() -> None:
+    db = WarmDatabase(":memory:", max_aliases=3)
+    try:
+        for i in range(1, 6):
+            old_gid = f"C01:{i}"
+            new_gid = f"G00000{i}"
+            db.upsert_global_track(global_id=old_gid, cls_name="car", first_seen_ms=i, last_seen_ms=i)
+            db.merge_global_track(old_gid, {"global_id": new_gid, "cls_name": "car", "first_seen_ms": i, "last_seen_ms": i})
+            db.insert_alert(_make_alert_item(f"alt_p_{i}", global_id=new_gid, confirmed_ts_ms=1000 * i))
+
+        assert len(db.rebound_aliases) <= 3
+        assert db.resolve_global_id("C01:5") == "G000005"
+
+        page, total = db.list_alerts(limit=2, offset=1)
+        assert total == 5
+        assert len(page) == 2
+        assert [a.alert_id for a in page] == ["alt_p_4", "alt_p_3"]
+    finally:
+        db.close()
+
+
+def test_warm_db_upsert_camera_rois_preserves_metadata_and_close_guard() -> None:
+    db = WarmDatabase(":memory:")
+    roi = ZoneROISchema(
+        zone_id="z1",
+        zone_type="no_parking",
+        coord_space="world",
+        vertices=[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]],
+    )
+    db.upsert_camera_rois("C01", [], name="North Gate", zone_type="parking")
+    db.upsert_camera_rois("C01", [roi])
+
+    cam_row = db._conn.execute("SELECT name, zone_type FROM cameras WHERE cam_id = ?", ("C01",)).fetchone()
+    assert cam_row is not None
+    assert cam_row["name"] == "North Gate"
+    assert cam_row["zone_type"] == "parking"
+
+    db.close()
+    db.close()  # idempotent
+    with pytest.raises(AppError) as exc_closed:
+        db.load_all_camera_rois()
+    assert exc_closed.value.code == ErrorCode.CV_API_004
+    with pytest.raises(AppError) as exc_closed_list:
+        db.list_alerts()
+    assert exc_closed_list.value.code == ErrorCode.CV_API_004
+
+
+def test_webhook_dispatcher_scheme_validation_concurrent_delivery_and_restart() -> None:
+    for bad_url in ("ftp://example.com/hook", "file:///etc/passwd", "http:///missing-host", "not-a-url"):
+        with pytest.raises((AppError, ValueError)):
+            WebhookDispatcher([bad_url])
+
+    async def exercise() -> None:
+        fast_done = asyncio.Event()
+        release_slow = asyncio.Event()
+        fast_finished_before_slow = False
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal fast_finished_before_slow
+            if "slow.test" in str(request.url):
+                await asyncio.wait_for(release_slow.wait(), timeout=2.0)
+                return httpx.Response(200, text="slow")
+            fast_finished_before_slow = not release_slow.is_set()
+            fast_done.set()
+            return httpx.Response(200, text="fast")
+
+        dispatcher = WebhookDispatcher(
+            ["https://slow.test/hook", "https://fast.test/hook"],
+            max_retries=1,
+            transport=httpx.MockTransport(handler),
+        )
+        await dispatcher.start()
+        # Calling start() again safely cleans up / reuses without leaking
+        await dispatcher.start()
+        try:
+            assert dispatcher.enqueue(_make_alert_item("alt_conc")) is True
+            await asyncio.wait_for(fast_done.wait(), timeout=0.5)
+            assert fast_finished_before_slow is True
+        finally:
+            release_slow.set()
             await dispatcher.stop()
 
     asyncio.run(exercise())

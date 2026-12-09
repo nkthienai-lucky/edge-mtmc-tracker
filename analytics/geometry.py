@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from common.errors import AppError, ErrorCode
 from common.schemas import CoordSpace, ZoneROISchema, ZoneType
@@ -15,9 +15,11 @@ PointLike = Sequence[float]
 
 _EPS = 1e-9
 _AREA_EPS = 1e-6
-_VALID_ZONE_TYPES: frozenset[str] = frozenset(
-    {"no_parking", "restricted_zone", "virtual_fence", "sensitive_zone", "abandon_zone"}
-)
+_VALID_ZONE_TYPES: frozenset[str] = frozenset(get_args(ZoneType))
+_VALID_FENCE_DIRECTIONS: frozenset[str] = frozenset(get_args(FenceDirection))
+_NON_NEGATIVE_PARAM_KEYS: tuple[str, ...] = ("confirm_sec", "max_gap_sec")
+_POSITIVE_PARAM_KEYS: tuple[str, ...] = ("displacement_window_sec",)
+_MAX_DURATION_PARAM_SEC = 1e9
 
 
 @dataclass(slots=True)
@@ -41,7 +43,9 @@ class ZoneROI:
             zone_type=schema.zone_type,
             coord_space=schema.coord_space,
             vertices=pts,
-            target_classes=list(schema.target_classes) if schema.target_classes is not None else None,
+            target_classes=(
+                list(schema.target_classes) if schema.target_classes is not None else None
+            ),
             enabled=schema.enabled,
             params=dict(schema.params),
         )
@@ -201,30 +205,62 @@ def _check_non_adjacent_intersections(
     pts: list[tuple[float, float]], is_polygon: bool, zone_id: str
 ) -> None:
     n = len(pts)
-    if is_polygon:
-        edges = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
-        num_edges = n
-        for i in range(num_edges):
-            for j in range(i + 1, num_edges):
-                if j == i + 1 or (i == 0 and j == num_edges - 1):
-                    continue
-                if _segments_intersect(edges[i][0], edges[i][1], edges[j][0], edges[j][1]):
-                    raise _rule_geom_error(
-                        zone_id,
-                        "self_intersection",
-                        f"Polygon edges {i} and {j} intersect",
-                    )
-    else:
-        edges = [(pts[i], pts[i + 1]) for i in range(n - 1)]
-        num_edges = len(edges)
-        for i in range(num_edges):
-            for j in range(i + 2, num_edges):
-                if _segments_intersect(edges[i][0], edges[i][1], edges[j][0], edges[j][1]):
-                    raise _rule_geom_error(
-                        zone_id,
-                        "self_intersection",
-                        f"Polyline edges {i} and {j} intersect",
-                    )
+    edges = (
+        [(pts[i], pts[(i + 1) % n]) for i in range(n)]
+        if is_polygon
+        else [(pts[i], pts[i + 1]) for i in range(n - 1)]
+    )
+    num_edges = len(edges)
+    kind = "Polygon" if is_polygon else "Polyline"
+    for i in range(num_edges):
+        for j in range(i + 2, num_edges):
+            if is_polygon and i == 0 and j == num_edges - 1:
+                continue
+            if _segments_intersect(edges[i][0], edges[i][1], edges[j][0], edges[j][1]):
+                raise _rule_geom_error(
+                    zone_id,
+                    "self_intersection",
+                    f"{kind} edges {i} and {j} intersect",
+                )
+
+
+def _validate_zone_params(zone: ZoneROI | ZoneROISchema, zone_id: str, zone_type: str) -> None:
+    params = getattr(zone, "params", None)
+    if params is None:
+        return
+    if not isinstance(params, Mapping):
+        raise _rule_geom_error(zone_id, "invalid_params", "Zone params must be a mapping")
+
+    numeric_specs = [
+        *((k, False) for k in _NON_NEGATIVE_PARAM_KEYS),
+        *((k, True) for k in _POSITIVE_PARAM_KEYS),
+    ]
+    for key, strictly_positive in numeric_specs:
+        if key not in params:
+            continue
+        raw = params[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise _rule_geom_error(
+                zone_id, "invalid_params", f"Param {key!r} must be a finite number"
+            )
+        val = float(raw)
+        too_small = val <= 0.0 if strictly_positive else val < 0.0
+        if not math.isfinite(val) or too_small or val > _MAX_DURATION_PARAM_SEC:
+            op = "(" if strictly_positive else "["
+            raise _rule_geom_error(
+                zone_id,
+                "invalid_params",
+                f"Param {key!r} must be finite in {op}0, {_MAX_DURATION_PARAM_SEC:g}]",
+            )
+
+    if "direction" in params:
+        direction = params["direction"]
+        if not isinstance(direction, str) or direction not in _VALID_FENCE_DIRECTIONS:
+            raise _rule_geom_error(
+                zone_id,
+                "invalid_params",
+                f"Param 'direction' for {zone_type} must be one of {sorted(_VALID_FENCE_DIRECTIONS)}",
+            )
 
 
 def validate_zone_geometry(zone: ZoneROI | ZoneROISchema) -> list[tuple[float, float]]:
@@ -298,6 +334,7 @@ def validate_zone_geometry(zone: ZoneROI | ZoneROISchema) -> list[tuple[float, f
             )
 
     _check_non_adjacent_intersections(pts, is_polygon=is_polygon, zone_id=zone_id)
+    _validate_zone_params(zone, zone_id, str(zone_type))
     return pts
 
 

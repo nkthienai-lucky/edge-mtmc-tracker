@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -200,11 +200,20 @@ class TrackStore:
         on_alerts: Callable[[list[AlertRecord]], None] | None = None,
         on_storm_muted: Callable[[str], None] | None = None,
         max_recent_alerts: int = 512,
+        max_aliases: int = 10_000,
+        max_instance_gen: int = 10_000,
+        gen_cooldown_ms: int = 300_000,
     ) -> None:
         if track_ttl_ms < 0:
             raise ValueError(f"track_ttl_ms must be >= 0, got {track_ttl_ms}")
         if max_recent_alerts < 1:
             raise ValueError(f"max_recent_alerts must be >= 1, got {max_recent_alerts}")
+        if max_aliases < 1:
+            raise ValueError(f"max_aliases must be >= 1, got {max_aliases}")
+        if max_instance_gen < 1:
+            raise ValueError(f"max_instance_gen must be >= 1, got {max_instance_gen}")
+        if gen_cooldown_ms < 0:
+            raise ValueError(f"gen_cooldown_ms must be >= 0, got {gen_cooldown_ms}")
         self._track_ttl_ms = track_ttl_ms
         self._clock_ms = clock_ms if clock_ms is not None else _default_clock_ms
         self._associator = associator
@@ -213,16 +222,19 @@ class TrackStore:
         self._db = db
         self._on_alerts = on_alerts
         self._on_storm_muted = on_storm_muted
+        self._max_aliases = int(max_aliases)
+        self._max_instance_gen = int(max_instance_gen)
+        self._gen_cooldown_ms = int(gen_cooldown_ms)
         if rule_engine is not None and on_storm_muted is not None:
-            existing_cb = rule_engine._on_storm_muted
+            existing_cb = rule_engine.on_storm_muted
             if existing_cb is None:
-                rule_engine._on_storm_muted = on_storm_muted
+                rule_engine.set_on_storm_muted(on_storm_muted)
             elif existing_cb is not on_storm_muted:
                 def _chained_storm_cb(cam_id: str) -> None:
                     existing_cb(cam_id)
                     on_storm_muted(cam_id)
 
-                rule_engine._on_storm_muted = _chained_storm_cb
+                rule_engine.set_on_storm_muted(_chained_storm_cb)
         self._lock = threading.RLock()
 
         self.active_tracks: dict[tuple[str, int], CentralTrackRecord] = {}
@@ -233,10 +245,12 @@ class TrackStore:
 
         self.local_to_global: dict[tuple[str, int], str] = {}
         self._active_instance_uid: dict[tuple[str, int], str] = {}
-        self._instance_gen: dict[tuple[str, int], int] = {}
+        self._instance_gen: OrderedDict[tuple[str, int], int] = OrderedDict()
+        self._instance_gen_last_ms: dict[tuple[str, int], int] = {}
         self._local_tracklets: dict[str, LocalTrackletRecord] = {}
         self._global_tracks: dict[str, GlobalTrackRecord] = {}
         self._last_closed_global_id: dict[tuple[str, int], str] = {}
+        self._rebound_aliases: OrderedDict[str, tuple[str, int]] = OrderedDict()
 
         self._recent_alerts: deque[tuple[int, dict[str, Any]]] = deque(maxlen=max_recent_alerts)
         self._alert_seq: int = 0
@@ -276,9 +290,42 @@ class TrackStore:
     def _next_uid_unlocked(self, key: tuple[str, int]) -> str:
         gen = self._instance_gen.get(key, 0) + 1
         self._instance_gen[key] = gen
+        self._instance_gen.move_to_end(key)
+        self._instance_gen_last_ms[key] = self._clock_ms()
         uid = f"{key[0]}:{key[1]}#{gen}"
         self._active_instance_uid[key] = uid
         return uid
+
+    def _resolve_alias_unlocked(self, global_id: str) -> str:
+        curr = global_id
+        seen: set[str] = set()
+        while curr in self._rebound_aliases and curr not in seen:
+            seen.add(curr)
+            self._rebound_aliases.move_to_end(curr)
+            curr = self._rebound_aliases[curr][0]
+        return curr
+
+    def _record_alias_unlocked(self, old_gid: str, new_gid: str, now_ms: int) -> None:
+        target_gid = self._resolve_alias_unlocked(new_gid)
+        if old_gid == target_gid:
+            return
+        self._rebound_aliases[old_gid] = (target_gid, now_ms)
+        self._rebound_aliases.move_to_end(old_gid)
+        for src, (dst, alias_ts) in list(self._rebound_aliases.items()):
+            if dst == old_gid:
+                self._rebound_aliases[src] = (target_gid, max(alias_ts, now_ms))
+        while len(self._rebound_aliases) > self._max_aliases:
+            self._rebound_aliases.popitem(last=False)
+
+    def _push_recent_alert_unlocked(self, payload: dict[str, Any]) -> None:
+        alert_id = payload.get("alert_id")
+        if alert_id is not None:
+            filtered = [entry for entry in self._recent_alerts if entry[1].get("alert_id") != alert_id]
+            if len(filtered) != len(self._recent_alerts):
+                self._recent_alerts.clear()
+                self._recent_alerts.extend(filtered)
+        self._alert_seq += 1
+        self._recent_alerts.append((self._alert_seq, payload))
 
     def _resolve_point_and_space(
         self,
@@ -365,36 +412,68 @@ class TrackStore:
         resolved_ids = self._rule_engine.consume_resolved_alerts()
         if not resolved_ids:
             return
+        db_items: dict[str, AlertItem] = {}
         if self._db is not None:
             for alert_id in resolved_ids:
                 self._db.mark_alert_resolved(alert_id, ts_ms)
-        resolved_set = set(resolved_ids)
+                fetched = self._db.get_alert(alert_id)
+                if fetched is not None:
+                    db_items[alert_id] = fetched
         with self._lock:
-            for _, payload in self._recent_alerts:
-                if payload.get("alert_id") in resolved_set and payload.get("state") == "CONFIRMED":
+            by_id = {
+                payload.get("alert_id"): dict(payload)
+                for _, payload in self._recent_alerts
+                if payload.get("alert_id") is not None
+            }
+            for alert_id in resolved_ids:
+                payload = by_id.get(alert_id)
+                if payload is not None and payload.get("state") == "CONFIRMED":
                     payload["state"] = "RESOLVED"
+                    self._push_recent_alert_unlocked(payload)
+                elif payload is None:
+                    db_item = db_items.get(alert_id)
+                    if db_item is not None and db_item.state == "RESOLVED":
+                        self._push_recent_alert_unlocked(db_item.model_dump(mode="json"))
 
     def _handle_emitted_alerts_off_lock(self, alerts: list[AlertRecord]) -> list[AlertItem]:
         """Persist confirmed alerts to DB, append to WS ring buffer, and trigger callbacks."""
         if not alerts:
             return []
-        items: list[AlertItem] = []
+        raw_items: list[AlertItem] = []
         for rec in alerts:
             if self._db is not None:
                 item = self._db.insert_alert(rec)
                 rec.global_id = item.global_id
+                if "owner_global_id" in item.evidence_meta:
+                    rec.evidence_meta["owner_global_id"] = item.evidence_meta["owner_global_id"]
             else:
                 item = _alert_record_to_item(rec)
-            items.append(item)
+            raw_items.append(item)
 
+        resolved_items: list[AlertItem] = []
         with self._lock:
-            for item in items:
-                self._alert_seq += 1
-                self._recent_alerts.append((self._alert_seq, item.model_dump(mode="json")))
+            for rec, item in zip(alerts, raw_items, strict=True):
+                resolved_gid = self._resolve_alias_unlocked(item.global_id)
+                updated_meta = dict(item.evidence_meta)
+                raw_owner = updated_meta.get("owner_global_id")
+                meta_changed = False
+                if isinstance(raw_owner, str) and raw_owner:
+                    resolved_owner = self._resolve_alias_unlocked(raw_owner)
+                    if resolved_owner != raw_owner:
+                        updated_meta["owner_global_id"] = resolved_owner
+                        rec.evidence_meta["owner_global_id"] = resolved_owner
+                        meta_changed = True
+                if resolved_gid != item.global_id or meta_changed:
+                    item = item.model_copy(
+                        update={"global_id": resolved_gid, "evidence_meta": updated_meta}
+                    )
+                rec.global_id = item.global_id
+                resolved_items.append(item)
+                self._push_recent_alert_unlocked(item.model_dump(mode="json"))
 
         if self._on_alerts is not None:
             self._on_alerts(alerts)
-        return items
+        return resolved_items
 
     def _persist_track_snapshots_off_lock(
         self,
@@ -413,9 +492,8 @@ class TrackStore:
         """Insert or update active tracklets, dropping updates blocked by closed tombstones."""
         if not ev.objects:
             if self._rule_engine is not None:
-                emitted = self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
+                self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
                 self._sync_resolved_alerts_off_lock(ev.ts_ms)
-                self._handle_emitted_alerts_off_lock(emitted)
             return
 
         pending_updates: list[
@@ -451,9 +529,8 @@ class TrackStore:
 
         if not pending_updates:
             if self._rule_engine is not None:
-                emitted = self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
+                self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
                 self._sync_resolved_alerts_off_lock(ev.ts_ms)
-                self._handle_emitted_alerts_off_lock(emitted)
             return
 
         assoc_snapshots: dict[tuple[str, int], tuple[str | None, str | None]] = {}
@@ -594,10 +671,11 @@ class TrackStore:
         if self._rule_engine is not None:
             if observations:
                 emitted = self._rule_engine.process_observations(ev.cam_id, ev.ts_ms, observations)
+                self._sync_resolved_alerts_off_lock(ev.ts_ms)
+                self._handle_emitted_alerts_off_lock(emitted)
             else:
-                emitted = self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
-            self._sync_resolved_alerts_off_lock(ev.ts_ms)
-            self._handle_emitted_alerts_off_lock(emitted)
+                self._rule_engine.tick_camera(ev.cam_id, ev.ts_ms)
+                self._sync_resolved_alerts_off_lock(ev.ts_ms)
 
     def apply_keyframe(
         self,
@@ -678,13 +756,26 @@ class TrackStore:
                     old_gids_to_rebind.append(cand_old)
 
             if old_gids_to_rebind:
+                for cand_old in old_gids_to_rebind:
+                    self._record_alias_unlocked(cand_old, assigned_gid, now_ms)
                 old_set = set(old_gids_to_rebind)
+                rebound_payloads: list[dict[str, Any]] = []
                 for _, payload in self._recent_alerts:
-                    if payload.get("global_id") in old_set:
-                        payload["global_id"] = assigned_gid
-                    ev_meta = payload.get("evidence_meta")
+                    changed = False
+                    updated_payload = dict(payload)
+                    if updated_payload.get("global_id") in old_set:
+                        updated_payload["global_id"] = assigned_gid
+                        changed = True
+                    ev_meta = updated_payload.get("evidence_meta")
                     if isinstance(ev_meta, dict) and ev_meta.get("owner_global_id") in old_set:
-                        ev_meta["owner_global_id"] = assigned_gid
+                        new_meta = dict(ev_meta)
+                        new_meta["owner_global_id"] = assigned_gid
+                        updated_payload["evidence_meta"] = new_meta
+                        changed = True
+                    if changed:
+                        rebound_payloads.append(updated_payload)
+                for updated_payload in rebound_payloads:
+                    self._push_recent_alert_unlocked(updated_payload)
 
             self.local_to_global[key] = assigned_gid
             if uid is None:
@@ -817,6 +908,8 @@ class TrackStore:
                 ev.end_ts_ms if prev_end is None else max(prev_end, ev.end_ts_ms)
             )
             self._tombstone_recorded_ms[key] = now_ms
+            if key in self._instance_gen:
+                self._instance_gen_last_ms[key] = now_ms
 
             gid = self.local_to_global.pop(key, None)
             if gid is not None:
@@ -920,6 +1013,44 @@ class TrackStore:
                         if self._active_instance_uid.get(lkey) == uid:
                             self._active_instance_uid.pop(lkey, None)
                             self.local_to_global.pop(lkey, None)
+
+            # Prune expired/overflow rebound aliases
+            alias_ttl_ms = max(self._track_ttl_ms * 10, 600_000)
+            for old_gid in [
+                k
+                for k, (tgt_gid, alias_ts) in self._rebound_aliases.items()
+                if (tgt_gid not in self._global_tracks and now_ms - alias_ts > self._track_ttl_ms)
+                or (now_ms - alias_ts > alias_ttl_ms)
+            ]:
+                self._rebound_aliases.pop(old_gid, None)
+            while len(self._rebound_aliases) > self._max_aliases:
+                self._rebound_aliases.popitem(last=False)
+
+            # Prune expired/overflow _instance_gen ONLY for idle keys (not active/tombstoned/live)
+            live_local_keys = {(r.cam_id, r.local_id) for r in self._local_tracklets.values()}
+            protected_gen_keys = (
+                set(self.active_tracks.keys())
+                | set(self.closed_tombstones.keys())
+                | set(self._active_instance_uid.keys())
+                | live_local_keys
+            )
+            gen_ttl_ms = max(self._track_ttl_ms, self._gen_cooldown_ms)
+            for gkey in [
+                k
+                for k in self._instance_gen
+                if k not in protected_gen_keys
+                and (now_ms - self._instance_gen_last_ms.get(k, now_ms) > gen_ttl_ms)
+            ]:
+                self._instance_gen.pop(gkey, None)
+                self._instance_gen_last_ms.pop(gkey, None)
+
+            if len(self._instance_gen) > self._max_instance_gen:
+                for gkey in list(self._instance_gen.keys()):
+                    if len(self._instance_gen) <= self._max_instance_gen:
+                        break
+                    if gkey not in protected_gen_keys:
+                        self._instance_gen.pop(gkey, None)
+                        self._instance_gen_last_ms.pop(gkey, None)
 
         if self._associator is not None:
             self._associator.evict_expired_by_received(now_ms, self._track_ttl_ms)
@@ -1067,7 +1198,8 @@ class TrackStore:
         """Return detailed cross-camera journey for ``global_id`` or raise CV_API_002."""
         with self._lock:
             now_ms = self._clock_ms()
-            grec = self._global_tracks.get(global_id)
+            resolved_gid = self._resolve_alias_unlocked(global_id)
+            grec = self._global_tracks.get(resolved_gid)
             if grec is None:
                 raise AppError(
                     ErrorCode.CV_API_002,
@@ -1076,7 +1208,7 @@ class TrackStore:
                 )
             active_gids = {rec.global_id for rec in self.active_tracks.values()}
             if (
-                global_id not in active_gids
+                resolved_gid not in active_gids
                 and grec.status == "closed"
                 and now_ms - grec.received_ms > self._track_ttl_ms
             ):
@@ -1231,7 +1363,7 @@ class TrackStore:
         since_ms: int | None = None,
         limit: int = 200,
         offset: int = 0,
-    ) -> list[AlertItem]:
+    ) -> tuple[list[AlertItem], int]:
         """Query persisted alerts from WarmDatabase or fall back to recent RAM alerts."""
         if self._db is not None:
             return self._db.list_alerts(
@@ -1245,6 +1377,9 @@ class TrackStore:
             )
 
         with self._lock:
+            resolved_filter_gid = (
+                self._resolve_alias_unlocked(global_id) if global_id is not None else None
+            )
             items = [AlertItem.model_validate(payload) for _, payload in self._recent_alerts]
         filtered: list[AlertItem] = []
         for item in reversed(items):
@@ -1254,12 +1389,12 @@ class TrackStore:
                 continue
             if cam_id is not None and item.cam_id != cam_id:
                 continue
-            if global_id is not None and item.global_id != global_id:
+            if resolved_filter_gid is not None and item.global_id != resolved_filter_gid:
                 continue
             if since_ms is not None and item.confirmed_ts_ms < since_ms:
                 continue
             filtered.append(item)
-        return filtered[offset : offset + limit]
+        return (filtered[offset : offset + limit], len(filtered))
 
     def patch_alert(
         self,
@@ -1281,11 +1416,7 @@ class TrackStore:
             )
         updated_item, prev_state = result
         with self._lock:
-            for _, payload in self._recent_alerts:
-                if payload.get("alert_id") == alert_id:
-                    payload["state"] = updated_item.state
-                    payload["acked_ts_ms"] = updated_item.acked_ts_ms
-                    payload["ack_note"] = updated_item.ack_note
+            self._push_recent_alert_unlocked(updated_item.model_dump(mode="json"))
         return (updated_item, prev_state)
 
     def evaluate_abandoned_candidates(

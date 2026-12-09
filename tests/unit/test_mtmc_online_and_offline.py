@@ -871,3 +871,42 @@ def test_qdrant_gallery_releases_lock_during_blocking_rpc() -> None:
     finally:
         ddl_release.set()
         t_rec.join(timeout=2.0)
+
+
+def test_online_associator_generation_eviction_preserves_active_and_caps_lru() -> None:
+    associator = OnlineMTMCAssociator(
+        st_graph=SpatioTemporalGraph(topology=None),
+        gallery=InMemoryVectorGallery(),
+        max_generation_entries=3,
+        generation_cooldown_ms=10_000,
+    )
+    v = _unit_vec(901)
+    # Create & evict C01:1 within cooldown -> _generation preserved so reuse gets #2
+    associator.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=100, embedding=v, quality_score=0.9, received_ms=1000
+    )
+    associator.mark_closed("C01", 1, end_ts_ms=200)
+    associator.evict_expired_by_received(now_received_ms=2000, ttl_ms=500)
+    assert ("C01", 1) in associator._generation
+    associator.process_keyframe(
+        cam_id="C01", local_id=1, cls_name="car", ts_ms=300, embedding=v, quality_score=0.9, received_ms=2000
+    )
+    assert associator.snapshot_tracklet_summary("C01", 1).tracklet_instance_uid == "C01:1#2"  # type: ignore[union-attr]
+    associator.mark_closed("C01", 1, end_ts_ms=400)
+
+    # Past generation_cooldown_ms -> evicted
+    associator.evict_expired_by_received(now_received_ms=20_000, ttl_ms=500)
+    assert ("C01", 1) not in associator._generation
+
+    # Exceed max_generation_entries=3 with expired entries -> bounded <= 3 while active stays
+    associator.process_keyframe(
+        cam_id="C01", local_id=99, cls_name="car", ts_ms=500, embedding=v, quality_score=0.9, received_ms=25_000
+    )
+    for lid in range(10, 16):
+        associator.process_keyframe(
+            cam_id="C01", local_id=lid, cls_name="car", ts_ms=500, embedding=v, quality_score=0.9, received_ms=20_000
+        )
+        associator.mark_closed("C01", lid, end_ts_ms=600)
+    associator.evict_expired_by_received(now_received_ms=25_500, ttl_ms=1000)
+    assert ("C01", 99) in associator._generation
+    assert len(associator._generation) <= 3

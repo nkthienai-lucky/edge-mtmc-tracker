@@ -235,6 +235,7 @@ class GlobalDedupFSM:
     confirmed_ts_ms: int | None = None
     cooldown_until_ms: int | None = None
     alert_id: str | None = None
+    superseded_alert_ids: list[str] = field(default_factory=list)
     primary_cam_id: str | None = None
     anchor_world_xy: tuple[float, float] | None = None
 
@@ -375,8 +376,14 @@ class GlobalDedupFSM:
                 if self.cooldown_until_ms is None
                 else max(self.cooldown_until_ms, other.cooldown_until_ms)
             )
-        if self.alert_id is None and other.alert_id is not None:
-            self.alert_id = other.alert_id
+        for sid in other.superseded_alert_ids:
+            if sid != self.alert_id and sid not in self.superseded_alert_ids:
+                self.superseded_alert_ids.append(sid)
+        if other.alert_id is not None:
+            if self.alert_id is None:
+                self.alert_id = other.alert_id
+            elif other.alert_id != self.alert_id and other.alert_id not in self.superseded_alert_ids:
+                self.superseded_alert_ids.append(other.alert_id)
         if self.primary_cam_id is None and other.primary_cam_id is not None:
             self.primary_cam_id = other.primary_cam_id
         if self.anchor_world_xy is None and other.anchor_world_xy is not None:

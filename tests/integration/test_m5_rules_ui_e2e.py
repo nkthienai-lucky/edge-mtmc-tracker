@@ -159,6 +159,7 @@ def test_m5_rules_ui_nats_qdrant_sqlite_webhook_e2e(tmp_path: Path) -> None:
     topology = CameraTopology.from_yaml(_TOPOLOGY_PATH)
     veh_emb = _make_unit_embedding(seed=5001)
     intr_emb = _make_unit_embedding(seed=5002)
+    owner_emb = _make_unit_embedding(seed=5003)
 
     async def run_e2e() -> None:
         webhook_srv = _RecordingWebhookServer(fail_first=3, secret=webhook_secret)
@@ -178,7 +179,7 @@ def test_m5_rules_ui_nats_qdrant_sqlite_webhook_e2e(tmp_path: Path) -> None:
         associator = OnlineMTMCAssociator(
             st_graph=st_graph,
             gallery=gallery,
-            config=OnlineAssociatorConfig(tau_online=0.45),
+            config=OnlineAssociatorConfig(tau_online=0.55),
         )
 
         app = create_app(
@@ -517,6 +518,9 @@ def test_m5_rules_ui_nats_qdrant_sqlite_webhook_e2e(tmp_path: Path) -> None:
                     raise AssertionError("Provisional INTRUSION alert global_id was not rebound")
                 intr_detail = (await client.get(f"/api/v1/tracks/global/{rebound_gid}")).json()
                 assert len(intr_detail["local_tracklets"]) == 1
+                old_alias_resp = await client.get(f"/api/v1/tracks/global/{prov_intr_gid}")
+                assert old_alias_resp.status_code == 200
+                assert old_alias_resp.json()["global_id"] == rebound_gid
 
                 # ------------------------------------------------------------------
                 # 3C) Rule 3: LOITERING with gap tolerance (sz_junction_corner on C01)
@@ -631,6 +635,34 @@ def test_m5_rules_ui_nats_qdrant_sqlite_webhook_e2e(tmp_path: Path) -> None:
                     ab_alerts_total += r_cand.json()["total"]
 
                 assert ab_alerts_total == 1
+
+                # Rebind owner C01:4 via keyframe -> verify evidence_meta["owner_global_id"] updates!
+                publisher.queue_keyframe(
+                    TrackletKeyframeEvent(
+                        cam_id="C01",
+                        local_id=4,
+                        cls_name="person",
+                        frame_id=fr_seq,
+                        ts_ms=323_000,
+                        trigger_reason="TRACK_BIRTH",
+                        quality_score=0.91,
+                        occlusion_iou=0.0,
+                        world_xy=[112.0, 198.0],
+                        emb_b64=encode_embedding_f16_b64(owner_emb),
+                    )
+                )
+                await publisher.flush_updates()
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    ab_res = (
+                        await client.get("/api/v1/alerts", params={"rule_type": "ABANDONED_OBJECT"})
+                    ).json()
+                    owner_after = ab_res["alerts"][0]["evidence_meta"].get("owner_global_id")
+                    if owner_after and owner_after != "C01:4":
+                        break
+                    await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError("ABANDONED_OBJECT owner_global_id did not update after owner MTMC merge")
 
                 # Close tracks cleanly via NATS TrackletClosedEvent
                 publisher.queue_closed(

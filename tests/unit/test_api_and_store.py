@@ -938,13 +938,12 @@ def test_track_store_aggregates_merged_global_id_across_active_cameras() -> None
     assert detail.cam_history == ["C01", "C02"]
     assert len(detail.local_tracklets) == 2
 
-    # Provisional GlobalTrackRecords must be deleted so no orphan IDs leak on REST
-    with pytest.raises(AppError) as exc_c01:
-        store.get_global_track_detail("C01:1")
-    assert exc_c01.value.code == ErrorCode.CV_API_002
-    with pytest.raises(AppError) as exc_c02:
-        store.get_global_track_detail("C02:5")
-    assert exc_c02.value.code == ErrorCode.CV_API_002
+    # Provisional GlobalTrackRecords must be deleted so no orphan IDs leak on REST,
+    # while rebound alias lookup resolves merged provisional IDs to G000001.
+    assert "C01:1" not in store._global_tracks
+    assert "C02:5" not in store._global_tracks
+    assert store.get_global_track_detail("C01:1").global_id == "G000001"
+    assert store.get_global_track_detail("C02:5").global_id == "G000001"
 
 
 def test_track_store_message_ordering_and_no_world_pixel_mixing() -> None:

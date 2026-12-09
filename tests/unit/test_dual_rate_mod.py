@@ -312,3 +312,102 @@ def test_dual_rate_mod_to_rule_engine_abandoned_object_bridge() -> None:
     assert alerts[0].rule_type == "ABANDONED_OBJECT"
     assert alerts[0].zone_id == "az_1"
     assert alerts[0].evidence_meta.get("owner_global_id") == "G_owner_1"
+
+
+def test_dual_rate_mod_input_and_bounds_hardening() -> None:
+    import pytest
+
+    from analytics.dual_rate_mod import DualRateMODDetector, _TrackedBlob
+
+    assert not hasattr(_TrackedBlob, "last_ts_ms")
+
+    bad_kwargs = [
+        {"alpha_fast": True},
+        {"alpha_fast": float("nan")},
+        {"alpha_slow": float("inf")},
+        {"alpha_slow_fg_leak": True},
+        {"diff_thresh": float("nan")},
+        {"warmup_frames": True},
+        {"min_area_px": False},
+        {"candidate_min_frames": True},
+        {"track_suppress_iou": float("nan")},
+        {"ghost_gradient_ratio_thresh": -0.1},
+        {"ghost_gradient_ratio_thresh": float("nan")},
+        {"ghost_gradient_ratio_thresh": True},
+        {"ghost_min_bg_gradient": -1.0},
+        {"ghost_min_bg_gradient": True},
+        {"ghost_bbox_margin_px": True},
+        {"blob_match_iou": 1.5},
+        {"blob_match_iou": -0.1},
+        {"blob_match_iou": True},
+        {"blob_match_max_dist_px": -1.0},
+        {"blob_match_max_dist_px": float("inf")},
+        {"blob_max_missed_frames": -1},
+        {"blob_max_missed_frames": True},
+    ]
+    for kw in bad_kwargs:
+        with pytest.raises((ValueError, TypeError)):
+            DualRateMODDetector(cam_id="C01", **kw)  # type: ignore[arg-type]
+
+    det = DualRateMODDetector(cam_id="C01", warmup_frames=0)
+    with pytest.raises(ValueError):
+        det.update(np.zeros((64, 64, 3), dtype=np.float32), 0)
+    with pytest.raises(ValueError):
+        det.update(np.zeros((0, 64, 3), dtype=np.uint8), 0)
+    with pytest.raises((ValueError, TypeError)):
+        det.update(np.zeros((64, 64, 3), dtype=np.uint8), True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        det.update(np.zeros((64, 64, 3), dtype=np.uint8), -1)
+
+    det.update(np.zeros((64, 64, 3), dtype=np.uint8), 0)
+    with pytest.raises((ValueError, TypeError)):
+        det.update(
+            np.zeros((64, 64, 3), dtype=np.uint8),
+            33,
+            active_bboxes_xyxy=[[True, 0.0, 10.0, 10.0]],  # type: ignore[list-item]
+        )
+
+
+def test_ghost_rejection_on_textured_background_when_warmup_car_leaves() -> None:
+    """Revealing textured floor after warmup car leaves must be rejected; real box still detected."""
+    from analytics.dual_rate_mod import DualRateMODDetector
+
+    rng = np.random.default_rng(20261209)
+    base = rng.integers(95, 130, size=(240, 320), dtype=np.uint8)
+    for x in range(20, 320, 40):
+        base[:, x : x + 2] = 155
+    for y in range(20, 240, 40):
+        base[y : y + 2, :] = 150
+    bg = np.stack([base, base, base], axis=-1)
+
+    bag_patch = np.full((30, 36, 3), 25, dtype=np.uint8)
+    bag_patch[4:26, 4:32] = 225
+
+    det = DualRateMODDetector(
+        cam_id="C01",
+        warmup_frames=30,
+        min_area_px=120,
+        max_area_px=25000,
+        candidate_min_frames=5,
+    )
+    ghost_bg = bg.copy()
+    ghost_bg[100:130, 140:176] = bag_patch
+
+    for fr in range(60):
+        det.update(ghost_bg.copy(), fr * 33)
+
+    ghost_cands = []
+    for fr in range(60, 150):
+        ghost_cands.extend(det.update(bg.copy(), fr * 33))
+    assert ghost_cands == [], f"Ghost hole on textured bg falsely emitted: {ghost_cands}"
+
+    # Uniform bright box dropped on the same textured bg MUST still be detected
+    det.reset()
+    for fr in range(40):
+        det.update(bg.copy(), fr * 33)
+    uniform_cands = []
+    for fr in range(40, 100):
+        frame = bg.copy()
+        frame[100:124, 140:164] = 220
+        uniform_cands.extend(det.update(frame, fr * 33))
+    assert len(uniform_cands) > 0

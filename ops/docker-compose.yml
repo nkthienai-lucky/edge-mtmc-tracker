@@ -45,7 +45,7 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      - ${CENTRAL_TOPOLOGY_HOST_PATH:-../data/prepared/synthehicle/Town01-O-day/topology.yaml}:/app/config/topology.yaml:ro
+      - ${CENTRAL_TOPOLOGY_HOST_PATH:-../configs/topology/town01_o_day_topology.yaml}:/app/config/topology.yaml:ro
       - ${CENTRAL_RULES_DIR_HOST_PATH:-../configs/rules}:/app/config/rules:ro
       - ./data/central:/app/data
     environment:

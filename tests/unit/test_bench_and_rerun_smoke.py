@@ -76,3 +76,17 @@ def test_bench_rules_reduction_math_and_smoke() -> None:
     assert "LOITERING" in suite["per_rule"]
     assert "ABANDONED_OBJECT" in suite["per_rule"]
     assert suite["rule_eval_latency_ms"]["p95"] <= 5.0
+
+    from eval.bench_rules import (
+        _DEFAULT_SEQ_DIR,
+        _REPO_ROOT,
+        _repo_rel_path,
+        _run_dual_rate_mod_retention_1000f,
+    )
+
+    rel = _repo_rel_path(_REPO_ROOT / "configs" / "rules" / "synthehicle_town01_rules.yaml", _REPO_ROOT)
+    assert rel == "configs/rules/synthehicle_town01_rules.yaml"
+    assert _repo_rel_path(_DEFAULT_SEQ_DIR, _REPO_ROOT) == "data/prepared/synthehicle/Town01-O-day"
+    mod_res = _run_dual_rate_mod_retention_1000f()
+    assert mod_res["dual_rate_retention_frames"] >= 750
+    assert mod_res["dual_rate_ghost_false_alarms"] == 0

@@ -50,6 +50,9 @@ class _TrackletKinematics:
     pixel_hist: deque[tuple[int, float, float]] = field(default_factory=deque)
     latest_world_xy: tuple[float, float] | None = None
     latest_foot_xy: tuple[float, float] | None = None
+    last_moved_ts_ms: int = 0
+    anchor_move_world_xy: tuple[float, float] | None = None
+    anchor_move_foot_xy: tuple[float, float] | None = None
 
     def record(
         self,
@@ -63,19 +66,43 @@ class _TrackletKinematics:
         self.cls_name = cls_name.lower()
         self.last_global_id = global_id
         self.last_ts_ms = ts_ms
+        if self.last_moved_ts_ms <= 0:
+            self.last_moved_ts_ms = ts_ms
         cutoff = ts_ms - max(max_window_ms, 6000)
         if world_xy is not None and math.isfinite(world_xy[0]) and math.isfinite(world_xy[1]):
             pt_w = (float(world_xy[0]), float(world_xy[1]))
             self.latest_world_xy = pt_w
+            if self.anchor_move_world_xy is None or (
+                math.hypot(
+                    pt_w[0] - self.anchor_move_world_xy[0],
+                    pt_w[1] - self.anchor_move_world_xy[1],
+                )
+                > 0.8
+            ):
+                self.anchor_move_world_xy = pt_w
+                self.last_moved_ts_ms = ts_ms
             self.world_hist.append((ts_ms, pt_w[0], pt_w[1]))
             while len(self.world_hist) > 2 and self.world_hist[0][0] < cutoff:
                 self.world_hist.popleft()
         if foot_xy is not None and math.isfinite(foot_xy[0]) and math.isfinite(foot_xy[1]):
             pt_p = (float(foot_xy[0]), float(foot_xy[1]))
             self.latest_foot_xy = pt_p
+            if self.anchor_move_foot_xy is None or (
+                math.hypot(
+                    pt_p[0] - self.anchor_move_foot_xy[0],
+                    pt_p[1] - self.anchor_move_foot_xy[1],
+                )
+                > 15.0
+            ):
+                self.anchor_move_foot_xy = pt_p
+                self.last_moved_ts_ms = ts_ms
             self.pixel_hist.append((ts_ms, pt_p[0], pt_p[1]))
             while len(self.pixel_hist) > 2 and self.pixel_hist[0][0] < cutoff:
                 self.pixel_hist.popleft()
+
+    def stationary_age_ms(self, ts_ms: int) -> int:
+        """Elapsed time since this tracklet last moved significantly."""
+        return max(0, ts_ms - self.last_moved_ts_ms)
 
     def speed(self, coord_space: CoordSpace, min_history_ms: int) -> float | None:
         hist = self.world_hist if coord_space == "world" else self.pixel_hist
@@ -99,6 +126,7 @@ class _TrackletKinematics:
 @dataclass(slots=True)
 class _ParkingMemberState:
     window: deque[tuple[int, float, float]] = field(default_factory=deque)
+    long_window: deque[tuple[int, float, float]] = field(default_factory=deque)
     anchor_xy: tuple[float, float] | None = None
     stationary_since_ms: int | None = None
     enter_streak: int = 0
@@ -117,7 +145,7 @@ class _PolygonIntrusionState:
 @dataclass(slots=True)
 class _FenceLatchState:
     prev_pt: tuple[float, float] | None = None
-    prev_nonzero_side: int = 0
+    prev_nonzero_side: int | None = None
     latched_since_ms: int | None = None
     protected_sign: int = 0
     exit_streak: int = 0
@@ -271,6 +299,17 @@ class RuleEngine:
         for cam_id, rois in self._config.cameras.items():
             self.set_camera_rois(cam_id, rois)
 
+    def set_on_storm_muted(self, callback: Callable[[str], None] | None) -> None:
+        """Register or replace the callback invoked when storm auto-mute activates."""
+        with self._lock:
+            self._on_storm_muted = callback
+
+    @property
+    def on_storm_muted(self) -> Callable[[str], None] | None:
+        """Return the currently registered storm auto-mute callback."""
+        with self._lock:
+            return self._on_storm_muted
+
     def set_camera_rois(
         self, cam_id: str, rois: Sequence[ZoneROI | ZoneROISchema]
     ) -> list[ZoneROI]:
@@ -306,11 +345,26 @@ class RuleEngine:
             )
 
         with self._lock:
-            old_zone_ids = {z.zone_id for z in self._camera_rois.get(cam_id, [])}
+            old_zones = {z.zone_id: z for z in self._camera_rois.get(cam_id, [])}
+            new_zones = {z.zone_id: z for z in validated}
             self._camera_rois[cam_id] = validated
-            removed_zone_ids = old_zone_ids - seen_ids
-            if removed_zone_ids:
-                self._cleanup_removed_zones(cam_id, removed_zone_ids)
+            stale_zone_ids: set[str] = set(old_zones.keys()) - set(new_zones.keys())
+            for zid, new_z in new_zones.items():
+                if not new_z.enabled:
+                    stale_zone_ids.add(zid)
+                    continue
+                old_z = old_zones.get(zid)
+                if old_z is not None and (
+                    old_z.zone_type != new_z.zone_type
+                    or old_z.coord_space != new_z.coord_space
+                    or old_z.vertices != new_z.vertices
+                    or old_z.target_classes != new_z.target_classes
+                    or old_z.params != new_z.params
+                    or not old_z.enabled
+                ):
+                    stale_zone_ids.add(zid)
+            if stale_zone_ids:
+                self._cleanup_removed_zones(cam_id, stale_zone_ids)
             return list(validated)
 
     def get_camera_rois(self, cam_id: str) -> list[ZoneROI]:
@@ -458,23 +512,25 @@ class RuleEngine:
                         is_cam_muted=self._is_camera_muted_unlocked,
                     )
                     if resolved_id is not None:
-                        self._resolved_alert_ids.append(resolved_id)
+                        self._record_resolved_from_fsm_unlocked(fsm, resolved_id)
                     if fsm.state == "IDLE" and not fsm.members:
                         del self._fsms[fsm_key]
                         self._fsm_last_cam.pop(fsm_key, None)
                         self._fsm_confirm_ms.pop(fsm_key, None)
 
-    def tick_camera(self, cam_id: str, ts_ms: int) -> list[AlertRecord]:
-        """Advance absent tracklets, gap expiries, and COOLDOWN -> RESOLVED for cam_id."""
+    def tick_camera(self, cam_id: str, ts_ms: int) -> None:
+        """Advance absent tracklets, stale candidates, cooldowns, and TTL pruning for cam_id."""
         with self._lock:
             self._latest_ts_ms = max(self._latest_ts_ms, ts_ms)
             prev_cam_ts = self._cam_last_ts.get(cam_id)
             if prev_cam_ts is not None and ts_ms <= prev_cam_ts:
-                return []
+                return
             self._cam_last_ts[cam_id] = ts_ms
             self._tick_absent_tracklets_unlocked(cam_id, ts_ms, present_local_ids=set())
+            self._tick_stale_abandoned_blobs_unlocked(cam_id, ts_ms, seen_keys=set())
             self._evaluate_cam_cooldowns_unlocked(cam_id, ts_ms)
-        return []
+            self._prune_cam_ttl_state_unlocked(cam_id, ts_ms)
+            self._prune_rebound_aliases_unlocked(self._latest_ts_ms)
 
     def process_observations(
         self,
@@ -582,7 +638,9 @@ class RuleEngine:
                             muted_cams_to_notify.append(alert.cam_id)
 
             self._tick_absent_tracklets_unlocked(cam_id, ts_ms, present_local_ids)
+            self._tick_stale_abandoned_blobs_unlocked(cam_id, ts_ms, seen_keys=set())
             self._evaluate_cam_cooldowns_unlocked(cam_id, ts_ms)
+            self._prune_cam_ttl_state_unlocked(cam_id, ts_ms)
 
         for muted_cam in muted_cams_to_notify:
             if self._on_storm_muted is not None:
@@ -651,21 +709,11 @@ class RuleEngine:
                             muted_cams_to_notify.append(alert.cam_id)
 
             # Advance absent MOD blob candidates on this camera
-            for state_key in [
-                k
-                for k in self._abandoned_states
-                if k[0] == cam_id and isinstance(k[1], str) and k not in seen_member_zone_keys
-            ]:
-                ab_state = self._abandoned_states[state_key]
-                ab_state.absent_streak += 1
-                stale_elapsed = ts_ms - ab_state.last_seen_ts_ms
-                if (
-                    ab_state.absent_streak >= self._config.exit_hysteresis
-                    or stale_elapsed >= self._config.abandoned_candidate_stale_ms
-                ):
-                    self._deactivate_abandoned_member_unlocked(state_key, ts_ms)
-
+            self._tick_stale_abandoned_blobs_unlocked(
+                cam_id, ts_ms, seen_keys=seen_member_zone_keys, increment_absent=True
+            )
             self._evaluate_cam_cooldowns_unlocked(cam_id, ts_ms)
+            self._prune_cam_ttl_state_unlocked(cam_id, ts_ms)
 
         for muted_cam in muted_cams_to_notify:
             if self._on_storm_muted is not None:
@@ -736,11 +784,13 @@ class RuleEngine:
                     st.anchor_xy = None
                     st.stationary_since_ms = None
                     st.window.clear()
+                    st.long_window.clear()
                     reset_requested = True
             else:
                 st.anchor_xy = None
                 st.stationary_since_ms = None
                 st.window.clear()
+                st.long_window.clear()
                 reset_requested = True
         else:
             st.window.append((obs.ts_ms, pt[0], pt[1]))
@@ -748,11 +798,25 @@ class RuleEngine:
             while len(st.window) > 1 and st.window[0][0] < cutoff:
                 st.window.popleft()
 
+            long_win_ms = max(disp_win_ms * 4, 20_000)
+            st.long_window.append((obs.ts_ms, pt[0], pt[1]))
+            long_cutoff = obs.ts_ms - long_win_ms
+            while len(st.long_window) > 1 and st.long_window[0][0] < long_cutoff:
+                st.long_window.popleft()
+
             span_ms = st.window[-1][0] - st.window[0][0]
             net_disp = math.hypot(pt[0] - st.window[0][1], pt[1] - st.window[0][2])
             is_stationary = (span_ms >= int(0.8 * disp_win_ms)) and (net_disp <= max_disp)
 
-            anchor_drifted = False
+            long_span_ms = st.long_window[-1][0] - st.long_window[0][0]
+            long_net_disp = math.hypot(
+                pt[0] - st.long_window[0][1], pt[1] - st.long_window[0][2]
+            )
+            long_creep_drifted = (long_span_ms >= int(0.8 * long_win_ms)) and (
+                long_net_disp > max_disp * 1.1
+            )
+
+            anchor_drifted = long_creep_drifted
             if st.anchor_xy is not None:
                 drift = math.hypot(pt[0] - st.anchor_xy[0], pt[1] - st.anchor_xy[1])
                 if drift > max_drift:
@@ -765,6 +829,22 @@ class RuleEngine:
                     st.stationary_since_ms = st.window[0][0]
                 triggered_ts_ms = st.stationary_since_ms
                 progress_ms = max(0, obs.ts_ms - st.stationary_since_ms)
+            elif already_confirmed and st.active and anchor_drifted:
+                st.enter_streak = 0
+                st.exit_streak += 1
+                if st.exit_streak >= self._config.exit_hysteresis:
+                    st.active = False
+                    st.exit_streak = 0
+                    st.anchor_xy = None
+                    st.stationary_since_ms = None
+                    st.window.clear()
+                    st.long_window.clear()
+                    reset_requested = True
+                else:
+                    if st.stationary_since_ms is None:
+                        st.stationary_since_ms = st.window[0][0]
+                    triggered_ts_ms = st.stationary_since_ms
+                    progress_ms = max(0, obs.ts_ms - st.stationary_since_ms)
             elif anchor_drifted:
                 st.active = False
                 st.enter_streak = 0
@@ -773,6 +853,8 @@ class RuleEngine:
                 st.stationary_since_ms = None
                 st.window.clear()
                 st.window.append((obs.ts_ms, pt[0], pt[1]))
+                st.long_window.clear()
+                st.long_window.append((obs.ts_ms, pt[0], pt[1]))
                 reset_requested = True
             elif not is_stationary:
                 st.enter_streak = 0
@@ -782,10 +864,12 @@ class RuleEngine:
                         st.active = False
                         st.anchor_xy = None
                         st.stationary_since_ms = None
+                        st.long_window.clear()
                         reset_requested = True
                 else:
                     st.anchor_xy = None
                     st.stationary_since_ms = None
+                    st.long_window.clear()
                     reset_requested = True
             else:
                 # Stationary inside zone without drift; check local ambient flow gate
@@ -799,6 +883,7 @@ class RuleEngine:
                     st.anchor_xy = None
                     st.stationary_since_ms = None
                     st.window.clear()
+                    st.long_window.clear()
                     reset_requested = True
                 else:
                     st.exit_streak = 0
@@ -859,6 +944,9 @@ class RuleEngine:
 
         vehicle_classes = self._parking_class_set(zone)
         min_hist_ms = self._config.parking_neighbor_min_history_ms
+        max_queue_stop_ms = max(
+            60_000, self._zone_confirm_ms(zone, self._config.parking_confirm_sec) * 2
+        )
 
         ambient_speeds: list[float] = []
         stopped_count = 0
@@ -879,6 +967,9 @@ class RuleEngine:
 
             spd = kin.speed(zone.coord_space, min_hist_ms)
             if spd is None:
+                continue
+            # Exclude forever-parked props in adjacent bays (>60s without moving) from queue suppression
+            if spd < stopped_spd and kin.stationary_age_ms(ts_ms) > max_queue_stop_ms:
                 continue
             dist = math.hypot(other_pt[0] - subject_pt[0], other_pt[1] - subject_pt[1])
             if dist <= ambient_r:
@@ -984,6 +1075,8 @@ class RuleEngine:
         reset_requested = False
 
         if pt is None:
+            st.prev_pt = None
+            st.prev_nonzero_side = None
             if st.latched_since_ms is not None:
                 st.exit_streak += 1
                 if st.exit_streak >= self._config.exit_hysteresis:
@@ -1004,7 +1097,7 @@ class RuleEngine:
 
             if st.latched_since_ms is None:
                 crossed_from_opposite = (
-                    st.prev_nonzero_side == 0 or st.prev_nonzero_side == -expected_sign
+                    st.prev_nonzero_side in (None, 0) or st.prev_nonzero_side == -expected_sign
                 )
                 if crossing == 1 and strictly_protected and crossed_from_opposite:
                     st.latched_since_ms = obs.ts_ms
@@ -1262,10 +1355,10 @@ class RuleEngine:
         ab_state.foot_xy = foot_xy
         ab_state.required_sep = required_sep
 
-        # Resolve candidate FSM key without pinning before owner_checked succeeds
+        # Resolve candidate FSM key without pinning before owner_checked and active separation
         candidate_fsm_key = (
             ab_state.fsm_key
-            if ab_state.fsm_key is not None
+            if (ab_state.fsm_key is not None and ab_state.fsm_key in self._fsms)
             else self._resolve_abandoned_fsm_key_unlocked(
                 cam_id=cam_id,
                 member_id=member_id,
@@ -1294,9 +1387,7 @@ class RuleEngine:
                 # Missing prior owner -> keep IDLE without pinning fsm_key yet
                 return None
 
-        if ab_state.fsm_key is None:
-            ab_state.fsm_key = candidate_fsm_key
-        fsm_key = ab_state.fsm_key
+        fsm_key = candidate_fsm_key
 
         owner_near = self._is_owner_within_sep_unlocked(
             cam_id=cam_id,
@@ -1349,6 +1440,10 @@ class RuleEngine:
             evidence_meta=meta,
             anchor_world_xy=world_xy,
         )
+        if not owner_near and fsm_key in self._fsms:
+            ab_state.fsm_key = fsm_key
+        elif fsm_key not in self._fsms:
+            ab_state.fsm_key = None
         return alert
 
     def _resolve_abandoned_fsm_key_unlocked(
@@ -1370,6 +1465,8 @@ class RuleEngine:
             for key, fsm in self._fsms.items():
                 if key[0] and key[2] == "ABANDONED_OBJECT" and fsm.anchor_world_xy is not None:
                     if fsm.state == "IDLE" and not fsm.members:
+                        continue
+                    if any(m_cam == cam_id for m_cam, _ in fsm.members) and key[3] != zone.zone_id:
                         continue
                     dist = math.hypot(
                         world_xy[0] - fsm.anchor_world_xy[0],
@@ -1629,12 +1726,70 @@ class RuleEngine:
             is_cam_muted=self._is_camera_muted_unlocked,
         )
         if resolved_id is not None:
-            self._resolved_alert_ids.append(resolved_id)
+            self._record_resolved_from_fsm_unlocked(fsm, resolved_id)
         if fsm.state == "IDLE" and not fsm.members:
             del self._fsms[fsm_key]
             self._fsm_last_cam.pop(fsm_key, None)
             self._fsm_confirm_ms.pop(fsm_key, None)
         return alert
+
+    def _record_resolved_from_fsm_unlocked(
+        self, fsm: GlobalDedupFSM, resolved_id: str | None
+    ) -> None:
+        if resolved_id is not None:
+            self._resolved_alert_ids.append(resolved_id)
+        while fsm.superseded_alert_ids:
+            sid = fsm.superseded_alert_ids.pop(0)
+            if sid and sid != resolved_id:
+                self._resolved_alert_ids.append(sid)
+
+    def _tick_stale_abandoned_blobs_unlocked(
+        self,
+        cam_id: str,
+        ts_ms: int,
+        seen_keys: set[tuple[str, str | int, str]],
+        *,
+        increment_absent: bool = False,
+    ) -> None:
+        for state_key in [
+            k
+            for k in self._abandoned_states
+            if k[0] == cam_id and isinstance(k[1], str) and k not in seen_keys
+        ]:
+            ab_state = self._abandoned_states[state_key]
+            if increment_absent:
+                ab_state.absent_streak += 1
+            stale_elapsed = ts_ms - ab_state.last_seen_ts_ms
+            if (
+                (increment_absent and ab_state.absent_streak >= self._config.exit_hysteresis)
+                or stale_elapsed >= self._config.abandoned_candidate_stale_ms
+            ):
+                self._deactivate_abandoned_member_unlocked(state_key, ts_ms)
+
+    def _prune_cam_ttl_state_unlocked(self, cam_id: str, ts_ms: int) -> None:
+        closed_ttl_ms = max(
+            600_000,
+            self._config.rebound_alias_ttl_ms,
+            self._config.cooldown_ms,
+        )
+        for key in [
+            k
+            for k, cts in self._closed_ts.items()
+            if k[0] == cam_id and ts_ms - cts > closed_ttl_ms
+        ]:
+            del self._closed_ts[key]
+
+        owner_ttl_ms = max(
+            self._config.abandoned_candidate_stale_ms,
+            round(self._config.abandoned_owner_history_window_sec * 1000.0) * 2,
+            60_000,
+        )
+        owner_map = self._latest_owner_state.get(cam_id)
+        if owner_map:
+            for gid in [g for g, sample in owner_map.items() if ts_ms - sample.ts_ms > owner_ttl_ms]:
+                del owner_map[gid]
+            if not owner_map:
+                del self._latest_owner_state[cam_id]
 
     def _tick_absent_tracklets_unlocked(
         self, cam_id: str, ts_ms: int, present_local_ids: set[int]
@@ -1817,6 +1972,22 @@ class RuleEngine:
                         evidence_meta={},
                     )
 
+        # Absent tracklet-based (int) abandoned states exit/stale cleanup
+        for key in [
+            k
+            for k in self._abandoned_states
+            if k[0] == cam_id and isinstance(k[1], int) and k[1] not in present_local_ids
+        ]:
+            ab_state = self._abandoned_states[key]
+            if ts_ms <= ab_state.last_seen_ts_ms:
+                continue
+            ab_state.absent_streak += 1
+            if (
+                ab_state.absent_streak >= self._config.exit_hysteresis
+                or (ts_ms - ab_state.last_seen_ts_ms) >= self._config.abandoned_candidate_stale_ms
+            ):
+                self._deactivate_abandoned_member_unlocked(key, ts_ms)
+
     def _evaluate_cam_cooldowns_unlocked(self, cam_id: str, ts_ms: int) -> None:
         for fsm_key in list(self._fsms.keys()):
             fsm = self._fsms[fsm_key]
@@ -1833,7 +2004,7 @@ class RuleEngine:
                 is_cam_muted=self._is_camera_muted_unlocked,
             )
             if resolved_id is not None:
-                self._resolved_alert_ids.append(resolved_id)
+                self._record_resolved_from_fsm_unlocked(fsm, resolved_id)
             if fsm.state == "IDLE" and not fsm.members:
                 del self._fsms[fsm_key]
                 self._fsm_last_cam.pop(fsm_key, None)
@@ -1855,10 +2026,28 @@ class RuleEngine:
                 fsm = self._fsms[fsm_key]
                 for m_key in [mk for mk in fsm.members if mk[0] == cam_id]:
                     del fsm.members[m_key]
-                if not fsm.members and fsm.state in ("IDLE", "PENDING"):
-                    del self._fsms[fsm_key]
-                    self._fsm_last_cam.pop(fsm_key, None)
-                    self._fsm_confirm_ms.pop(fsm_key, None)
+                if not fsm.members:
+                    zone_active_elsewhere = any(
+                        z.zone_id == fsm_key[3] and z.enabled
+                        for zones in self._camera_rois.values()
+                        for z in zones
+                    )
+                    if fsm.state in ("IDLE", "PENDING") or not zone_active_elsewhere:
+                        if fsm.alert_id is not None or fsm.superseded_alert_ids:
+                            self._record_resolved_from_fsm_unlocked(fsm, fsm.alert_id)
+                        del self._fsms[fsm_key]
+                        self._fsm_last_cam.pop(fsm_key, None)
+                        self._fsm_confirm_ms.pop(fsm_key, None)
+                    elif fsm.state == "CONFIRMED":
+                        conf_ms = self._fsm_confirm_ms.get(fsm_key, 0)
+                        _, resolved_id = fsm.evaluate(
+                            self._latest_ts_ms,
+                            conf_ms,
+                            self._config.cooldown_ms,
+                            is_cam_muted=self._is_camera_muted_unlocked,
+                        )
+                        if resolved_id is not None:
+                            self._record_resolved_from_fsm_unlocked(fsm, resolved_id)
 
     def _record_owner_sample_unlocked(
         self,

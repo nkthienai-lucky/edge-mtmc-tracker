@@ -6,10 +6,12 @@ import json
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from common.errors import AppError, ErrorCode
 from common.schemas import AlertItem, AlertState, ZoneROISchema
 
 _SCHEMA_SQL = """
@@ -262,7 +264,9 @@ def _row_to_alert_item(row: sqlite3.Row) -> AlertItem:
 class WarmDatabase:
     """Thread-safe SQLite WAL warm store for cameras, MTMC tracks, and Smart City alerts."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(self, db_path: str | Path = ":memory:", *, max_aliases: int = 10_000) -> None:
+        if max_aliases < 1:
+            raise ValueError(f"max_aliases must be >= 1, got {max_aliases}")
         raw_path = str(db_path)
         self.db_path = raw_path
         is_memory = raw_path == ":memory:"
@@ -271,7 +275,8 @@ class WarmDatabase:
 
         self._lock = threading.RLock()
         self._closed = False
-        self._rebound_aliases: dict[str, str] = {}
+        self._max_aliases = int(max_aliases)
+        self._rebound_aliases: OrderedDict[str, str] = OrderedDict()
         self._conn = sqlite3.connect(raw_path, check_same_thread=False, timeout=5.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -282,15 +287,21 @@ class WarmDatabase:
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
 
+    def _require_open_unlocked(self) -> None:
+        if self._closed:
+            raise AppError(ErrorCode.CV_API_004, "WarmDatabase is closed")
+
     @property
     def rebound_aliases(self) -> dict[str, str]:
         """Return a snapshot of global_id merge aliases."""
         with self._lock:
+            self._require_open_unlocked()
             return dict(self._rebound_aliases)
 
     def resolve_global_id(self, global_id: str) -> str:
         """Resolve any rebound old global_id through the alias chain."""
         with self._lock:
+            self._require_open_unlocked()
             return self._resolve_global_id_unlocked(global_id)
 
     def _resolve_global_id_unlocked(self, global_id: str) -> str:
@@ -298,6 +309,7 @@ class WarmDatabase:
         seen: set[str] = set()
         while curr in self._rebound_aliases and curr not in seen:
             seen.add(curr)
+            self._rebound_aliases.move_to_end(curr)
             curr = self._rebound_aliases[curr]
         return curr
 
@@ -305,9 +317,12 @@ class WarmDatabase:
         if old_gid == new_gid:
             return
         self._rebound_aliases[old_gid] = new_gid
+        self._rebound_aliases.move_to_end(old_gid)
         for src, dst in list(self._rebound_aliases.items()):
             if dst == old_gid:
                 self._rebound_aliases[src] = new_gid
+        while len(self._rebound_aliases) > self._max_aliases:
+            self._rebound_aliases.popitem(last=False)
 
     def _ensure_global_track_unlocked(
         self,
@@ -388,7 +403,7 @@ class WarmDatabase:
         rois: Sequence[ZoneROISchema | Mapping[str, Any] | Any],
         *,
         name: str | None = None,
-        zone_type: str = "mixed",
+        zone_type: str | None = None,
         homography_3x3: list[list[float]] | None = None,
         target_fps: float = 0.0,
         updated_ts_ms: int | None = None,
@@ -398,31 +413,45 @@ class WarmDatabase:
         rois_json = json.dumps(serialized)
         h_json = json.dumps(homography_3x3) if homography_3x3 is not None else None
         ts_ms = _now_ms() if updated_ts_ms is None else int(updated_ts_ms)
-        cam_name = name if name is not None else cam_id
+        insert_name = name if name is not None else cam_id
+        insert_zone_type = zone_type if zone_type is not None else "mixed"
 
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO cameras (
-                    cam_id, name, zone_type, homography_3x3, rois_polygon, target_fps, updated_ts_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(cam_id) DO UPDATE SET
-                    name = excluded.name,
-                    zone_type = excluded.zone_type,
-                    homography_3x3 = COALESCE(excluded.homography_3x3, cameras.homography_3x3),
-                    rois_polygon = excluded.rois_polygon,
-                    target_fps = CASE
-                        WHEN excluded.target_fps > 0 THEN excluded.target_fps
-                        ELSE cameras.target_fps
-                    END,
-                    updated_ts_ms = excluded.updated_ts_ms
-                """,
-                (cam_id, cam_name, zone_type, h_json, rois_json, float(target_fps), ts_ms),
-            )
+        with self._lock:
+            self._require_open_unlocked()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO cameras (
+                        cam_id, name, zone_type, homography_3x3, rois_polygon, target_fps, updated_ts_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(cam_id) DO UPDATE SET
+                        name = COALESCE(?, cameras.name),
+                        zone_type = COALESCE(?, cameras.zone_type),
+                        homography_3x3 = COALESCE(excluded.homography_3x3, cameras.homography_3x3),
+                        rois_polygon = excluded.rois_polygon,
+                        target_fps = CASE
+                            WHEN excluded.target_fps > 0 THEN excluded.target_fps
+                            ELSE cameras.target_fps
+                        END,
+                        updated_ts_ms = excluded.updated_ts_ms
+                    """,
+                    (
+                        cam_id,
+                        insert_name,
+                        insert_zone_type,
+                        h_json,
+                        rois_json,
+                        float(target_fps),
+                        ts_ms,
+                        name,
+                        zone_type,
+                    ),
+                )
 
     def load_all_camera_rois(self) -> dict[str, list[ZoneROISchema]]:
         """Load persisted ROIs per cam_id, preserving explicit empty [] overrides."""
         with self._lock:
+            self._require_open_unlocked()
             rows = self._conn.execute(
                 "SELECT cam_id, rois_polygon FROM cameras ORDER BY cam_id ASC"
             ).fetchall()
@@ -457,6 +486,7 @@ class WarmDatabase:
             status=status,
         )
         with self._lock:
+            self._require_open_unlocked()
             resolved_gid = self._resolve_global_id_unlocked(fields["global_id"])
             fields["global_id"] = resolved_gid
             with self._conn:
@@ -493,6 +523,7 @@ class WarmDatabase:
             status=status,
         )
         with self._lock:
+            self._require_open_unlocked()
             resolved_gid = self._resolve_global_id_unlocked(fields["global_id"])
             fields["global_id"] = resolved_gid
             with self._conn:
@@ -559,6 +590,7 @@ class WarmDatabase:
         """Atomically rebind old_gid tracklets and alerts to new_gid in one transaction."""
         new_fields = _normalize_global_track_row(new_global_row)
         with self._lock:
+            self._require_open_unlocked()
             resolved_old = self._resolve_global_id_unlocked(old_gid)
             resolved_new = self._resolve_global_id_unlocked(new_fields["global_id"])
             new_fields["global_id"] = resolved_new
@@ -597,6 +629,14 @@ class WarmDatabase:
                         f"UPDATE alerts SET global_id = ? WHERE global_id IN ({placeholders_old})",
                         [resolved_new, *candidate_olds],
                     )
+                    self._conn.execute(
+                        f"""
+                        UPDATE alerts
+                        SET evidence_meta = json_set(evidence_meta, '$.owner_global_id', ?)
+                        WHERE json_extract(evidence_meta, '$.owner_global_id') IN ({placeholders_old})
+                        """,
+                        [resolved_new, *candidate_olds],
+                    )
                     remaining_alerts = self._conn.execute(
                         f"SELECT 1 FROM alerts WHERE global_id IN ({placeholders_old}) LIMIT 1",
                         list(candidate_olds),
@@ -617,9 +657,20 @@ class WarmDatabase:
         """Persist an AlertItem or AlertRecord, ensuring parent global_tracks row exists."""
         item = _normalize_alert_item(alert)
         with self._lock:
+            self._require_open_unlocked()
             resolved_gid = self._resolve_global_id_unlocked(item.global_id)
-            if resolved_gid != item.global_id:
-                item = item.model_copy(update={"global_id": resolved_gid})
+            updated_meta = dict(item.evidence_meta)
+            raw_owner = updated_meta.get("owner_global_id")
+            meta_changed = False
+            if isinstance(raw_owner, str) and raw_owner:
+                resolved_owner = self._resolve_global_id_unlocked(raw_owner)
+                if resolved_owner != raw_owner:
+                    updated_meta["owner_global_id"] = resolved_owner
+                    meta_changed = True
+            if resolved_gid != item.global_id or meta_changed:
+                item = item.model_copy(
+                    update={"global_id": resolved_gid, "evidence_meta": updated_meta}
+                )
             cls_name = str(item.evidence_meta.get("cls_name") or "unknown")
             evidence_json = json.dumps(item.evidence_meta)
 
@@ -640,7 +691,10 @@ class WarmDatabase:
                         evidence_meta
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(alert_id) DO UPDATE SET
-                        state = excluded.state,
+                        state = CASE
+                            WHEN alerts.state = 'CONFIRMED' THEN excluded.state
+                            ELSE alerts.state
+                        END,
                         acked_ts_ms = COALESCE(excluded.acked_ts_ms, alerts.acked_ts_ms),
                         ack_note = COALESCE(excluded.ack_note, alerts.ack_note),
                         dwell_sec = COALESCE(excluded.dwell_sec, alerts.dwell_sec),
@@ -662,11 +716,15 @@ class WarmDatabase:
                         evidence_json,
                     ),
                 )
-            return item
+            persisted = self._conn.execute(
+                "SELECT * FROM alerts WHERE alert_id = ?", (item.alert_id,)
+            ).fetchone()
+            return _row_to_alert_item(persisted) if persisted is not None else item
 
     def get_alert(self, alert_id: str) -> AlertItem | None:
         """Fetch a single alert by alert_id, or return None."""
         with self._lock:
+            self._require_open_unlocked()
             row = self._conn.execute(
                 "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
             ).fetchone()
@@ -682,8 +740,8 @@ class WarmDatabase:
         since_ms: int | None = None,
         limit: int = 200,
         offset: int = 0,
-    ) -> list[AlertItem]:
-        """Query persisted alerts ordered by confirmed_ts_ms DESC."""
+    ) -> tuple[list[AlertItem], int]:
+        """Query persisted alerts ordered by confirmed_ts_ms DESC along with total match count."""
         clauses: list[str] = []
         params: list[Any] = []
         if rule_type is not None:
@@ -700,18 +758,23 @@ class WarmDatabase:
             params.append(int(since_ms))
 
         with self._lock:
+            self._require_open_unlocked()
             if global_id is not None:
                 clauses.append("global_id = ?")
                 params.append(self._resolve_global_id_unlocked(global_id))
 
             where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            count_row = self._conn.execute(
+                f"SELECT COUNT(*) FROM alerts {where_sql}", params
+            ).fetchone()
+            total_count = int(count_row[0]) if count_row is not None else 0
             sql = (
                 f"SELECT * FROM alerts {where_sql} "
                 "ORDER BY confirmed_ts_ms DESC, alert_id ASC LIMIT ? OFFSET ?"
             )
             rows = self._conn.execute(sql, [*params, int(limit), max(0, int(offset))]).fetchall()
 
-        return [_row_to_alert_item(row) for row in rows]
+        return ([_row_to_alert_item(row) for row in rows], total_count)
 
     def patch_alert(
         self,
@@ -722,27 +785,29 @@ class WarmDatabase:
     ) -> tuple[AlertItem, AlertState] | None:
         """Update an alert's operator state/note and return (updated_alert, prev_state)."""
         action_ts = _now_ms() if ts_ms is None else int(ts_ms)
-        with self._lock, self._conn:
-            existing = self._conn.execute(
-                "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
-            ).fetchone()
-            if existing is None:
-                return None
+        with self._lock:
+            self._require_open_unlocked()
+            with self._conn:
+                existing = self._conn.execute(
+                    "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
+                ).fetchone()
+                if existing is None:
+                    return None
 
-            prev_state: AlertState = existing["state"]
-            self._conn.execute(
-                """
-                UPDATE alerts
-                SET state = ?,
-                    acked_ts_ms = ?,
-                    ack_note = COALESCE(?, ack_note)
-                WHERE alert_id = ?
-                """,
-                (new_state, action_ts, note, alert_id),
-            )
-            updated_row = self._conn.execute(
-                "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
-            ).fetchone()
+                prev_state: AlertState = existing["state"]
+                self._conn.execute(
+                    """
+                    UPDATE alerts
+                    SET state = ?,
+                        acked_ts_ms = ?,
+                        ack_note = COALESCE(?, ack_note)
+                    WHERE alert_id = ?
+                    """,
+                    (new_state, action_ts, note, alert_id),
+                )
+                updated_row = self._conn.execute(
+                    "SELECT * FROM alerts WHERE alert_id = ?", (alert_id,)
+                ).fetchone()
 
         assert updated_row is not None
         return (_row_to_alert_item(updated_row), prev_state)
@@ -750,12 +815,14 @@ class WarmDatabase:
     def mark_alert_resolved(self, alert_id: str, ts_ms: int | None = None) -> bool:
         """Transition an alert from CONFIRMED -> RESOLVED without overwriting ACKED/FALSE_POSITIVE."""
         _ = ts_ms  # Reserved for audit/future resolved_ts column without altering schema.
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "UPDATE alerts SET state = 'RESOLVED' WHERE alert_id = ? AND state = 'CONFIRMED'",
-                (alert_id,),
-            )
-            return cur.rowcount > 0
+        with self._lock:
+            self._require_open_unlocked()
+            with self._conn:
+                cur = self._conn.execute(
+                    "UPDATE alerts SET state = 'RESOLVED' WHERE alert_id = ? AND state = 'CONFIRMED'",
+                    (alert_id,),
+                )
+                return cur.rowcount > 0
 
     def close(self) -> None:
         """Close the underlying SQLite connection safely."""

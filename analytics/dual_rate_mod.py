@@ -50,6 +50,45 @@ class DualRateCandidate:
         )
 
 
+def _validate_bool(value: Any, name: str) -> None:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must not be a boolean")
+
+
+def _validate_finite_float(
+    value: Any,
+    name: str,
+    *,
+    min_val: float | None = None,
+    min_exclusive: bool = False,
+    max_val: float | None = None,
+) -> float:
+    _validate_bool(value, name)
+    if not isinstance(value, (int, float, np.number)):
+        raise TypeError(f"{name} must be numeric, got {type(value).__name__}")
+    val = float(value)
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_val is not None:
+        if min_exclusive and val <= min_val:
+            raise ValueError(f"{name} must be > {min_val}, got {val}")
+        if not min_exclusive and val < min_val:
+            raise ValueError(f"{name} must be >= {min_val}, got {val}")
+    if max_val is not None and val > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {val}")
+    return val
+
+
+def _validate_int_bound(value: Any, name: str, *, min_val: int = 0) -> int:
+    _validate_bool(value, name)
+    if not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be a non-bool integer, got {type(value).__name__}")
+    val = int(value)
+    if val < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {val}")
+    return val
+
+
 @dataclass(slots=True)
 class _TrackedBlob:
     """Internal per-blob temporal continuity state across frames."""
@@ -61,7 +100,6 @@ class _TrackedBlob:
     area_px: float
     frames_static: int = 1
     missed_frames: int = 0
-    last_ts_ms: int = 0
 
     def to_candidate(self, cam_id: str, ts_ms: int) -> DualRateCandidate:
         """Build a public ``DualRateCandidate`` snapshot for the current frame."""
@@ -107,6 +145,9 @@ def _normalize_active_bboxes(
     for raw in active_bboxes_xyxy:
         if len(raw) != 4:
             continue
+        for coord in raw:
+            if isinstance(coord, (bool, np.bool_)):
+                raise TypeError("active_bboxes_xyxy coordinates must not be boolean")
         x1, y1, x2, y2 = float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3])
         if not (math.isfinite(x1) and math.isfinite(y1) and math.isfinite(x2) and math.isfinite(y2)):
             continue
@@ -150,42 +191,53 @@ class DualRateMODDetector:
     ) -> None:
         if not cam_id or not cam_id.strip():
             raise ValueError("cam_id must be a non-empty string")
-        if not (0.0 < alpha_fast <= 1.0):
-            raise ValueError("alpha_fast must be in (0, 1]")
-        if not (0.0 < alpha_slow <= 1.0):
-            raise ValueError("alpha_slow must be in (0, 1]")
-        if not (0.0 <= alpha_slow_fg_leak <= alpha_slow):
-            raise ValueError("alpha_slow_fg_leak must be in [0, alpha_slow]")
-        if diff_thresh <= 0.0:
-            raise ValueError("diff_thresh must be > 0")
-        if warmup_frames < 0:
-            raise ValueError("warmup_frames must be >= 0")
-        if min_area_px <= 0 or max_area_px < min_area_px:
-            raise ValueError("Require 0 < min_area_px <= max_area_px")
-        if candidate_min_frames < 1:
-            raise ValueError("candidate_min_frames must be >= 1")
-        if not (0.0 <= track_suppress_iou <= 1.0):
-            raise ValueError("track_suppress_iou must be in [0, 1]")
-        if ghost_bbox_margin_px < 0:
-            raise ValueError("ghost_bbox_margin_px must be >= 0")
+        af = _validate_finite_float(
+            alpha_fast, "alpha_fast", min_val=0.0, min_exclusive=True, max_val=1.0
+        )
+        aslow = _validate_finite_float(
+            alpha_slow, "alpha_slow", min_val=0.0, min_exclusive=True, max_val=1.0
+        )
+        aleak = _validate_finite_float(
+            alpha_slow_fg_leak, "alpha_slow_fg_leak", min_val=0.0, max_val=aslow
+        )
+        dthresh = _validate_finite_float(diff_thresh, "diff_thresh", min_val=0.0, min_exclusive=True)
+        wframes = _validate_int_bound(warmup_frames, "warmup_frames", min_val=0)
+        min_a = _validate_int_bound(min_area_px, "min_area_px", min_val=1)
+        max_a = _validate_int_bound(max_area_px, "max_area_px", min_val=min_a)
+        cand_min = _validate_int_bound(candidate_min_frames, "candidate_min_frames", min_val=1)
+        sup_iou = _validate_finite_float(
+            track_suppress_iou, "track_suppress_iou", min_val=0.0, max_val=1.0
+        )
+        g_ratio = _validate_finite_float(
+            ghost_gradient_ratio_thresh, "ghost_gradient_ratio_thresh", min_val=0.0
+        )
+        g_min_bg = _validate_finite_float(
+            ghost_min_bg_gradient, "ghost_min_bg_gradient", min_val=0.0
+        )
+        g_margin = _validate_int_bound(ghost_bbox_margin_px, "ghost_bbox_margin_px", min_val=0)
+        bm_iou = _validate_finite_float(blob_match_iou, "blob_match_iou", min_val=0.0, max_val=1.0)
+        bm_dist = _validate_finite_float(
+            blob_match_max_dist_px, "blob_match_max_dist_px", min_val=0.0
+        )
+        bm_miss = _validate_int_bound(blob_max_missed_frames, "blob_max_missed_frames", min_val=0)
 
         self._cam_id = cam_id.strip()
-        self._alpha_fast = float(alpha_fast)
-        self._alpha_slow = float(alpha_slow)
-        self._alpha_slow_fg_leak = float(alpha_slow_fg_leak)
-        self._diff_thresh = float(diff_thresh)
-        self._warmup_frames = int(warmup_frames)
-        self._min_area_px = int(min_area_px)
-        self._max_area_px = int(max_area_px)
-        self._candidate_min_frames = int(candidate_min_frames)
-        self._track_suppress_iou = float(track_suppress_iou)
+        self._alpha_fast = af
+        self._alpha_slow = aslow
+        self._alpha_slow_fg_leak = aleak
+        self._diff_thresh = dthresh
+        self._warmup_frames = wframes
+        self._min_area_px = min_a
+        self._max_area_px = max_a
+        self._candidate_min_frames = cand_min
+        self._track_suppress_iou = sup_iou
 
-        self._ghost_gradient_ratio_thresh = float(ghost_gradient_ratio_thresh)
-        self._ghost_min_bg_gradient = float(ghost_min_bg_gradient)
-        self._ghost_bbox_margin_px = int(ghost_bbox_margin_px)
-        self._blob_match_iou = float(blob_match_iou)
-        self._blob_match_max_dist_px = float(blob_match_max_dist_px)
-        self._blob_max_missed_frames = int(blob_max_missed_frames)
+        self._ghost_gradient_ratio_thresh = g_ratio
+        self._ghost_min_bg_gradient = g_min_bg
+        self._ghost_bbox_margin_px = g_margin
+        self._blob_match_iou = bm_iou
+        self._blob_match_max_dist_px = bm_dist
+        self._blob_max_missed_frames = bm_miss
 
         self._b_fast: np.ndarray | None = None
         self._b_slow: np.ndarray | None = None
@@ -219,6 +271,7 @@ class DualRateMODDetector:
         active_bboxes_xyxy: Sequence[Sequence[float]] | np.ndarray | None = None,
     ) -> list[DualRateCandidate]:
         """Update dual background models with ``frame_bgr`` and return static candidates."""
+        ts_val = _validate_int_bound(ts_ms, "ts_ms", min_val=0)
         cv2 = _lazy_cv2()
         gray = self._preprocess_gray(cv2, frame_bgr)
 
@@ -256,11 +309,15 @@ class DualRateMODDetector:
             )
 
         self._frame_count += 1
-        return self._update_blob_tracker(detections, int(ts_ms))
+        return self._update_blob_tracker(detections, ts_val)
 
     def _preprocess_gray(self, cv2_mod: Any, frame_bgr: np.ndarray) -> np.ndarray:
         if not isinstance(frame_bgr, np.ndarray) or frame_bgr.ndim not in (2, 3):
             raise ValueError("frame_bgr must be a 2D or 3D numpy ndarray")
+        if frame_bgr.dtype != np.uint8:
+            raise ValueError(f"frame_bgr must have dtype uint8, got {frame_bgr.dtype}")
+        if frame_bgr.shape[0] <= 0 or frame_bgr.shape[1] <= 0:
+            raise ValueError("frame_bgr height and width must be > 0")
         if frame_bgr.ndim == 2:
             gray_u8 = frame_bgr
         elif frame_bgr.shape[2] == 3:
@@ -390,7 +447,6 @@ class DualRateMODDetector:
                 blob.area_px = area
                 blob.frames_static += 1
                 blob.missed_frames = 0
-                blob.last_ts_ms = ts_ms
                 updated_blobs.append(blob)
                 if blob.frames_static >= self._candidate_min_frames:
                     emitted.append(blob.to_candidate(self._cam_id, ts_ms))
@@ -412,7 +468,6 @@ class DualRateMODDetector:
                 area_px=area,
                 frames_static=1,
                 missed_frames=0,
-                last_ts_ms=ts_ms,
             )
             updated_blobs.append(new_blob)
             if new_blob.frames_static >= self._candidate_min_frames:

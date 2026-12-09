@@ -343,12 +343,65 @@
     }
 
     .sidebar-section-alerts {
-      flex: 1.25 1 0;
+      flex: 1.15 1 0;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .sidebar-section-rois {
+      flex: 0.85 1 0;
       border-bottom: 1px solid var(--border);
     }
 
     .sidebar-section-inspector {
       flex: 1 1 0;
+    }
+
+    .roi-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 6px 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .roi-card.is-disabled {
+      opacity: 0.62;
+    }
+
+    .roi-card-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .roi-card-title {
+      color: var(--text-main);
+      font-weight: 700;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .roi-card-sub {
+      color: var(--text-muted);
+      font-size: 10px;
+    }
+
+    .roi-card-actions {
+      display: flex;
+      gap: 4px;
+      flex: 0 0 auto;
+    }
+
+    .roi-card-actions button {
+      padding: 2px 6px;
+      font-size: 10px;
     }
 
     .section-header {
@@ -633,6 +686,7 @@
           </select>
         </label>
 
+        <button id="btn-coord-space" type="button">Space: World</button>
         <button id="btn-draw-roi" type="button">Draw ROI</button>
         <button id="btn-reset-view" type="button">Reset View</button>
       </div>
@@ -709,6 +763,7 @@
           <span id="hud-cursor" class="hud-chip">World: --, -- m</span>
           <span id="hud-zoom" class="hud-chip">Scale: -- px/m</span>
           <span id="hud-cams" class="hud-chip">Cameras: 0</span>
+          <span id="hud-space-note" class="hud-chip" style="display: none;"></span>
         </div>
       </section>
 
@@ -719,6 +774,14 @@
             <span id="alerts-count-label" class="section-sub">0 shown</span>
           </div>
           <div id="alerts-feed" class="scroll-body"></div>
+        </section>
+
+        <section class="sidebar-section sidebar-section-rois">
+          <div class="section-header">
+            <span>Configured ROIs</span>
+            <span id="rois-count-label" class="section-sub">0 zones</span>
+          </div>
+          <div id="rois-list" class="scroll-body"></div>
         </section>
 
         <section class="sidebar-section sidebar-section-inspector">
@@ -763,6 +826,11 @@
         topology: { cameras: [], overlap_pairs: [], transition_edges: [] },
         activeTracks: [],
         alertsById: new Map(),
+        alertsFetchSeq: 0,
+        alertsAbortController: null,
+        alertClientSeq: 0,
+        alertTouchedSeq: new Map(),
+        viewCoordSpace: "world",
         selectedGlobalId: null,
         selectedInspectorData: null,
         selectedInspectorError: null,
@@ -805,6 +873,7 @@
         statFalsePositives: document.getElementById("stat-false-positives"),
         filterRuleType: document.getElementById("filter-rule-type"),
         filterState: document.getElementById("filter-state"),
+        btnCoordSpace: document.getElementById("btn-coord-space"),
         btnDrawRoi: document.getElementById("btn-draw-roi"),
         btnResetView: document.getElementById("btn-reset-view"),
         roiToolbar: document.getElementById("roi-toolbar"),
@@ -824,8 +893,11 @@
         hudCursor: document.getElementById("hud-cursor"),
         hudZoom: document.getElementById("hud-zoom"),
         hudCams: document.getElementById("hud-cams"),
+        hudSpaceNote: document.getElementById("hud-space-note"),
         alertsCountLabel: document.getElementById("alerts-count-label"),
         alertsFeed: document.getElementById("alerts-feed"),
+        roisCountLabel: document.getElementById("rois-count-label"),
+        roisList: document.getElementById("rois-list"),
         inspectorTargetLabel: document.getElementById("inspector-target-label"),
         trackInspector: document.getElementById("track-inspector")
       };
@@ -910,13 +982,14 @@
 
       function collectWorldBoundsPoints() {
         const pts = [];
+        const targetSpace = state.viewCoordSpace || "world";
         const cameras = state.topology.cameras || [];
         for (const cam of cameras) {
-          if (isFinitePt(cam.cam_origin_xyz)) {
+          if (targetSpace === "world" && isFinitePt(cam.cam_origin_xyz)) {
             pts.push([cam.cam_origin_xyz[0], cam.cam_origin_xyz[1]]);
           }
           for (const roi of cam.rois || []) {
-            if (roi.coord_space === "world" && Array.isArray(roi.vertices)) {
+            if ((roi.coord_space || "world") === targetSpace && Array.isArray(roi.vertices)) {
               for (const v of roi.vertices) {
                 if (isFinitePt(v)) {
                   pts.push([v[0], v[1]]);
@@ -926,7 +999,7 @@
           }
         }
         for (const track of state.activeTracks) {
-          if (track.coord_space === "world") {
+          if (track.coord_space === targetSpace) {
             if (isFinitePt(track.world_xy)) {
               pts.push([track.world_xy[0], track.world_xy[1]]);
             }
@@ -940,6 +1013,31 @@
           }
         }
         return pts;
+      }
+
+      function updateSpaceHudNote() {
+        const targetSpace = state.viewCoordSpace || "world";
+        let hasPixel = false;
+        let hasWorld = false;
+        for (const cam of state.topology.cameras || []) {
+          for (const roi of cam.rois || []) {
+            if (roi.coord_space === "pixel") hasPixel = true;
+            else hasWorld = true;
+          }
+        }
+        for (const t of state.activeTracks) {
+          if (t.coord_space === "pixel") hasPixel = true;
+          else if (t.coord_space === "world") hasWorld = true;
+        }
+        if (targetSpace === "world" && hasPixel) {
+          dom.hudSpaceNote.textContent = "Pixel ROIs/tracks available (switch Space)";
+          dom.hudSpaceNote.style.display = "inline-flex";
+        } else if (targetSpace === "pixel" && hasWorld) {
+          dom.hudSpaceNote.textContent = "Showing pixel space (world hidden)";
+          dom.hudSpaceNote.style.display = "inline-flex";
+        } else {
+          dom.hudSpaceNote.style.display = "none";
+        }
       }
 
       function fitViewToBounds(force) {
@@ -984,7 +1082,8 @@
       }
 
       function updateZoomHud() {
-        dom.hudZoom.textContent = "Scale: " + state.view.scale.toFixed(2) + " px/m";
+        const unit = state.viewCoordSpace === "pixel" ? "px/px" : "px/m";
+        dom.hudZoom.textContent = "Scale: " + state.view.scale.toFixed(2) + " " + unit;
       }
 
       function syncCanvasSize() {
@@ -1053,13 +1152,17 @@
         return set;
       }
 
-      function mergeAlertList(alerts) {
+      function mergeAlertList(alerts, fromWs) {
         if (!Array.isArray(alerts)) {
           return;
         }
         for (const item of alerts) {
           if (item && item.alert_id) {
             state.alertsById.set(item.alert_id, item);
+            if (fromWs) {
+              state.alertClientSeq += 1;
+              state.alertTouchedSeq.set(item.alert_id, state.alertClientSeq);
+            }
           }
         }
         updateCounters();
@@ -1241,6 +1344,96 @@
         dom.trackInspector.appendChild(box);
       }
 
+      function renderRoisList() {
+        dom.roisList.replaceChildren();
+        const cameras = state.topology.cameras || [];
+        let totalCount = 0;
+        for (const cam of cameras) {
+          for (const roi of cam.rois || []) {
+            totalCount += 1;
+            const isDisabled = roi.enabled === false;
+            const card = el("div", "roi-card" + (isDisabled ? " is-disabled" : ""));
+
+            const info = el("div", "roi-card-info");
+            info.appendChild(el("span", "roi-card-title", cam.cam_id + " / " + roi.zone_id));
+            info.appendChild(
+              el(
+                "span",
+                "roi-card-sub",
+                roi.zone_type + " · " + (roi.coord_space || "world") + (isDisabled ? " · disabled" : "")
+              )
+            );
+            card.appendChild(info);
+
+            const actions = el("div", "roi-card-actions");
+            const btnToggle = el("button", isDisabled ? "btn-ok" : "", isDisabled ? "Enable" : "Disable");
+            btnToggle.type = "button";
+            btnToggle.addEventListener("click", () => toggleRoiEnabled(cam.cam_id, roi.zone_id, btnToggle));
+
+            const btnDel = el("button", "btn-warn", "Delete");
+            btnDel.type = "button";
+            btnDel.addEventListener("click", () => deleteRoi(cam.cam_id, roi.zone_id, btnDel));
+
+            actions.appendChild(btnToggle);
+            actions.appendChild(btnDel);
+            card.appendChild(actions);
+            dom.roisList.appendChild(card);
+          }
+        }
+        dom.roisCountLabel.textContent = totalCount + " zones";
+        if (totalCount === 0) {
+          dom.roisList.appendChild(el("div", "empty-state", "No ROIs configured."));
+        }
+      }
+
+      async function putCameraRoisList(camId, nextRois, successMsg) {
+        const url = "/api/v1/cameras/" + encodeURIComponent(camId) + "/rois";
+        const res = await fetch(url, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rois: nextRois })
+        });
+        if (!res.ok) {
+          throw new Error(await extractErrorMessage(res));
+        }
+        await fetchTopology(false);
+        showToast(successMsg, "ok");
+      }
+
+      async function toggleRoiEnabled(camId, zoneId, triggerBtn) {
+        const camObj = (state.topology.cameras || []).find((c) => c.cam_id === camId);
+        if (!camObj || !Array.isArray(camObj.rois)) return;
+        const nextRois = camObj.rois.map((r) => {
+          const copy = Object.assign({}, r);
+          if (r.zone_id === zoneId) {
+            copy.enabled = r.enabled === false;
+          }
+          return copy;
+        });
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+          await putCameraRoisList(camId, nextRois, "Updated ROI " + zoneId + " on " + camId);
+        } catch (err) {
+          showToast("Toggle ROI failed: " + err.message, "error");
+        } finally {
+          if (triggerBtn) triggerBtn.disabled = false;
+        }
+      }
+
+      async function deleteRoi(camId, zoneId, triggerBtn) {
+        const camObj = (state.topology.cameras || []).find((c) => c.cam_id === camId);
+        if (!camObj || !Array.isArray(camObj.rois)) return;
+        const nextRois = camObj.rois.filter((r) => r.zone_id !== zoneId);
+        if (triggerBtn) triggerBtn.disabled = true;
+        try {
+          await putCameraRoisList(camId, nextRois, "Deleted ROI " + zoneId + " from " + camId);
+        } catch (err) {
+          showToast("Delete ROI failed: " + err.message, "error");
+        } finally {
+          if (triggerBtn) triggerBtn.disabled = false;
+        }
+      }
+
       async function fetchTopology(shouldFit) {
         try {
           const res = await fetch("/api/v1/cameras/topology");
@@ -1250,6 +1443,8 @@
           const data = await res.json();
           state.topology = data;
           populateCameraSelector();
+          renderRoisList();
+          updateSpaceHudNote();
           if (shouldFit || !state.hasAutoFitted) {
             fitViewToBounds(Boolean(shouldFit));
           }
@@ -1259,16 +1454,45 @@
       }
 
       async function fetchAlerts() {
+        if (state.alertsAbortController) {
+          state.alertsAbortController.abort();
+        }
+        const controller = new AbortController();
+        state.alertsAbortController = controller;
+        const seq = ++state.alertsFetchSeq;
+        const startTouchSeq = state.alertClientSeq;
         try {
-          const res = await fetch("/api/v1/alerts?limit=500");
+          const res = await fetch("/api/v1/alerts?limit=500", { signal: controller.signal });
           if (!res.ok) {
             throw new Error(await extractErrorMessage(res));
           }
           const data = await res.json();
-          state.alertsById.clear();
-          mergeAlertList(data.alerts || []);
+          if (seq !== state.alertsFetchSeq) {
+            return;
+          }
+          const list = Array.isArray(data.alerts) ? data.alerts : [];
+          const fetchedIds = new Set();
+          for (const item of list) {
+            if (!item || !item.alert_id) continue;
+            fetchedIds.add(item.alert_id);
+            if ((state.alertTouchedSeq.get(item.alert_id) || 0) <= startTouchSeq) {
+              state.alertsById.set(item.alert_id, item);
+            }
+          }
+          if ((data.total || 0) <= list.length) {
+            for (const existingId of Array.from(state.alertsById.keys())) {
+              if (!fetchedIds.has(existingId) && (state.alertTouchedSeq.get(existingId) || 0) <= startTouchSeq) {
+                state.alertsById.delete(existingId);
+              }
+            }
+          }
+          updateCounters();
+          renderAlertsFeed();
           drawFrame(performance.now());
         } catch (err) {
+          if (err && err.name === "AbortError") {
+            return;
+          }
           showToast("Alerts fetch error: " + err.message, "error");
         }
       }
@@ -1288,6 +1512,8 @@
             throw new Error(await extractErrorMessage(res));
           }
           const updated = await res.json();
+          state.alertClientSeq += 1;
+          state.alertTouchedSeq.set(updated.alert_id, state.alertClientSeq);
           state.alertsById.set(updated.alert_id, updated);
           updateCounters();
           renderAlertsFeed();
@@ -1371,17 +1597,23 @@
         const zoneId = customId || zoneType + "_" + Date.now();
         const camObj = (state.topology.cameras || []).find((c) => c.cam_id === camId);
         const existingRois = camObj && Array.isArray(camObj.rois) ? camObj.rois : [];
+        const prior = existingRois.find((r) => r.zone_id === zoneId);
+        const mergedParams = prior && prior.params ? Object.assign({}, prior.params) : {};
+        if (zoneType === "virtual_fence") {
+          mergedParams.direction = dom.roiDirection.value;
+        }
 
         const newRoi = {
           zone_id: zoneId,
           zone_type: zoneType,
-          coord_space: "world",
+          coord_space: state.viewCoordSpace || "world",
           vertices: state.draftVertices.map((pt) => [
             Number(pt[0].toFixed(3)),
             Number(pt[1].toFixed(3))
           ]),
-          enabled: true,
-          params: zoneType === "virtual_fence" ? { direction: dom.roiDirection.value } : {}
+          target_classes: prior && prior.target_classes !== undefined ? prior.target_classes : null,
+          enabled: prior && prior.enabled !== undefined ? prior.enabled : true,
+          params: mergedParams
         };
 
         const mergedRois = existingRois.filter((r) => r.zone_id !== zoneId);
@@ -1437,12 +1669,13 @@
             const snap = JSON.parse(event.data);
             if (Array.isArray(snap.active_tracks)) {
               state.activeTracks = snap.active_tracks;
+              updateSpaceHudNote();
               if (!state.hasAutoFitted && !state.userTransformedView) {
                 fitViewToBounds(true);
               }
             }
             if (Array.isArray(snap.new_alerts) && snap.new_alerts.length > 0) {
-              mergeAlertList(snap.new_alerts);
+              mergeAlertList(snap.new_alerts, true);
             } else {
               updateCounters();
             }
@@ -1492,6 +1725,7 @@
       function drawWorldGrid() {
         const w = state.view.width;
         const h = state.view.height;
+        const unitSuffix = state.viewCoordSpace === "pixel" ? "px" : "m";
         const topLeft = screenToWorld(0, 0);
         const botRight = screenToWorld(w, h);
         const minX = Math.min(topLeft[0], botRight[0]);
@@ -1515,7 +1749,7 @@
           ctx.moveTo(sx, 0);
           ctx.lineTo(sx, h);
           ctx.stroke();
-          ctx.fillText(gx.toFixed(0) + "m", sx + 3, h - 6);
+          ctx.fillText(gx.toFixed(0) + unitSuffix, sx + 3, h - 6);
         }
 
         for (let gy = startY; gy <= maxY; gy += step) {
@@ -1525,12 +1759,13 @@
           ctx.moveTo(0, sy);
           ctx.lineTo(w, sy);
           ctx.stroke();
-          ctx.fillText(gy.toFixed(0) + "m", 6, sy - 3);
+          ctx.fillText(gy.toFixed(0) + unitSuffix, 6, sy - 3);
         }
         ctx.restore();
       }
 
       function drawOverlapLinks() {
+        if (state.viewCoordSpace !== "world") return;
         const cameras = state.topology.cameras || [];
         const camById = new Map();
         for (const c of cameras) {
@@ -1560,17 +1795,19 @@
 
       function drawRois() {
         const cameras = state.topology.cameras || [];
-        const renderedWorldZoneIds = new Set();
+        const targetSpace = state.viewCoordSpace || "world";
+        const renderedSignatures = new Set();
 
         for (const cam of cameras) {
           for (const roi of cam.rois || []) {
-            if (roi.coord_space !== "world" || !Array.isArray(roi.vertices) || roi.vertices.length < 2) {
+            if ((roi.coord_space || "world") !== targetSpace || !Array.isArray(roi.vertices) || roi.vertices.length < 2) {
               continue;
             }
-            if (renderedWorldZoneIds.has(roi.zone_id)) {
+            const sig = JSON.stringify([roi.zone_id, roi.zone_type, roi.enabled !== false, roi.vertices]);
+            if (renderedSignatures.has(sig)) {
               continue;
             }
-            renderedWorldZoneIds.add(roi.zone_id);
+            renderedSignatures.add(sig);
 
             const palette = ZONE_COLORS[roi.zone_type] || ZONE_COLORS.restricted_zone;
             const screenPts = roi.vertices.filter(isFinitePt).map((v) => worldToScreen(v[0], v[1]));
@@ -1652,6 +1889,7 @@
       }
 
       function drawCameraOrigins() {
+        if (state.viewCoordSpace !== "world") return;
         const cameras = state.topology.cameras || [];
         ctx.save();
         for (const cam of cameras) {
@@ -1725,7 +1963,9 @@
         const pulse = 0.5 + 0.5 * Math.sin(nowMs / 210);
 
         for (const track of state.activeTracks) {
-          if (track.coord_space !== "world") continue;
+          const targetSpace = state.viewCoordSpace || "world";
+          if (targetSpace === "world" && track.coord_space !== "world") continue;
+          if (targetSpace === "pixel" && track.coord_space !== "pixel") continue;
           const color = CLASS_COLORS[track.cls_name] || "#cbd5e1";
           const trail = Array.isArray(track.trail) ? track.trail.filter(isFinitePt) : [];
           if (trail.length >= 2) {
@@ -1842,7 +2082,6 @@
           renderAlertsFeed();
           updateCounters();
           drawFrame(performance.now());
-          fetchAlerts();
         });
 
         dom.filterState.addEventListener("change", () => {
@@ -1850,7 +2089,15 @@
           renderAlertsFeed();
           updateCounters();
           drawFrame(performance.now());
-          fetchAlerts();
+        });
+
+        dom.btnCoordSpace.addEventListener("click", () => {
+          state.viewCoordSpace = state.viewCoordSpace === "world" ? "pixel" : "world";
+          dom.btnCoordSpace.textContent =
+            state.viewCoordSpace === "pixel" ? "Space: Pixel" : "Space: World";
+          state.userTransformedView = false;
+          updateSpaceHudNote();
+          fitViewToBounds(true);
         });
 
         dom.btnResetView.addEventListener("click", () => {
@@ -1897,8 +2144,10 @@
           const pt = getCanvasLocalPoint(ev);
           const world = screenToWorld(pt[0], pt[1]);
           state.hoverWorld = world;
+          const spaceLabel = state.viewCoordSpace === "pixel" ? "Pixel: " : "World: ";
+          const unitLabel = state.viewCoordSpace === "pixel" ? " px" : " m";
           dom.hudCursor.textContent =
-            "World: " + world[0].toFixed(1) + ", " + world[1].toFixed(1) + " m";
+            spaceLabel + world[0].toFixed(1) + ", " + world[1].toFixed(1) + unitLabel;
 
           if (!state.dragging) return;
           const dx = pt[0] - state.dragStartX;

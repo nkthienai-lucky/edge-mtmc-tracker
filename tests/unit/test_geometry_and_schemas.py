@@ -322,3 +322,45 @@ def test_m5_schemas_validation_and_defaults() -> None:
                 centroid_xy=[30.0, 40.0],
                 area_px=100.0,
             )
+
+
+def test_validate_zone_geometry_params_validation() -> None:
+    from analytics.geometry import ZoneROI, validate_zone_geometry
+
+    valid_verts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    bad_param_cases = [
+        ("no_parking", {"confirm_sec": -1.0}),
+        ("no_parking", {"confirm_sec": True}),
+        ("no_parking", {"confirm_sec": float("nan")}),
+        ("no_parking", {"confirm_sec": 1e308}),
+        ("no_parking", {"displacement_window_sec": 0.0}),
+        ("no_parking", {"displacement_window_sec": -2.0}),
+        ("no_parking", {"displacement_window_sec": False}),
+        ("sensitive_zone", {"max_gap_sec": -0.5}),
+        ("sensitive_zone", {"max_gap_sec": True}),
+        ("virtual_fence", {"direction": "diagonal"}),
+        ("virtual_fence", {"direction": 123}),
+    ]
+    for ztype, bad_params in bad_param_cases:
+        verts = [(0.0, 0.0), (10.0, 0.0)] if ztype == "virtual_fence" else valid_verts
+        zone = ZoneROI(
+            zone_id="z_bad_p",
+            zone_type=ztype,  # type: ignore[arg-type]
+            coord_space="world",
+            vertices=verts,
+            params=bad_params,
+        )
+        with pytest.raises(AppError) as exc_info:
+            validate_zone_geometry(zone)
+        assert exc_info.value.code == ErrorCode.CV_RULE_002
+        assert exc_info.value.meta.http_status == 400
+
+    # Valid params succeed
+    ok_fence = ZoneROI(
+        zone_id="vf_ok",
+        zone_type="virtual_fence",
+        coord_space="world",
+        vertices=[(0.0, 0.0), (10.0, 0.0)],
+        params={"direction": "left_to_right", "confirm_sec": 0.0},
+    )
+    assert len(validate_zone_geometry(ok_fence)) == 2
