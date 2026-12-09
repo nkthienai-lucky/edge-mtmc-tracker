@@ -8,7 +8,8 @@ import math
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,8 +30,8 @@ from edge.detectors.cached_detector import CachedDetector
 from eval.export_rerun import read_seq_fps
 from tracking.mtmc.topology import CameraTopology
 from tracking.sct.factory import create_tracker
+from tracking.types import CANONICAL_ID_TO_NAME
 
-_DEFAULT_SEQ_DIR = _REPO_ROOT / "data" / "prepared" / "synthehicle" / "Town01-O-day"
 _DEFAULT_SEQ_DIR = _REPO_ROOT / "data" / "prepared" / "synthehicle" / "Town01-O-day"
 _DEFAULT_RULES_CFG = _REPO_ROOT / "configs" / "rules" / "synthehicle_town01_rules.yaml"
 _DEFAULT_DET_CACHE_DIR = _REPO_ROOT / "eval" / "cache" / "synthehicle_val" / "Town01-O-day"
@@ -114,6 +115,50 @@ def _naive_zone_hit(
     return point_in_polygon(pt, zone.vertices)
 
 
+def _naive_cand_hit(cand: Mapping[str, Any], zone: ZoneROI) -> bool:
+    """Stateless per-frame baseline for an abandoned-object candidate against an abandon_zone."""
+    if not zone.enabled or zone.zone_type != "abandon_zone":
+        return False
+    raw_pt = cand.get("world_xy") if zone.coord_space == "world" else cand.get("foot_xy")
+    if raw_pt is None or len(raw_pt) != 2:
+        return False
+    pt = (float(raw_pt[0]), float(raw_pt[1]))
+    if not (math.isfinite(pt[0]) and math.isfinite(pt[1])):
+        return False
+    return point_in_polygon(pt, zone.vertices)
+
+
+def _record_naive_hits(
+    *,
+    cam_id: str,
+    rois: Sequence[ZoneROI],
+    obs_list: Sequence[RuleObservation],
+    cands: Sequence[Mapping[str, Any]],
+    prev_pts: dict[tuple[str, int, str], tuple[float, float]],
+    naive_episodes: set[tuple[str, int | str, str]],
+) -> int:
+    """Evaluate stateless per-frame ROI baseline across observations and candidates."""
+    hits = 0
+    for obs in obs_list:
+        for zone in rois:
+            pt = obs.point_for_zone(zone)
+            pkey = (cam_id, obs.local_id, zone.zone_id)
+            if _naive_zone_hit(obs, prev_pts.get(pkey), zone):
+                hits += 1
+                naive_episodes.add((cam_id, obs.local_id, zone.zone_id))
+            if pt is not None:
+                prev_pts[pkey] = pt
+    for cand in cands:
+        blob_id = str(cand.get("blob_id", "")).strip()
+        if not blob_id:
+            continue
+        for zone in rois:
+            if _naive_cand_hit(cand, zone):
+                hits += 1
+                naive_episodes.add((cam_id, f"blob:{blob_id}", zone.zone_id))
+    return hits
+
+
 @dataclass(slots=True)
 class _ScenarioSpec:
     name: str
@@ -122,9 +167,6 @@ class _ScenarioSpec:
     dual_cam: bool
     expected_alerts: int
     frames: list[tuple[str, int, list[RuleObservation], list[dict[str, Any]]]]
-    # Optional extra naive frame/episode counts (e.g., static MOD candidate frames)
-    extra_naive_frames: int = 0
-    extra_naive_episodes: int = 0
 
 
 def _obs(
@@ -207,12 +249,12 @@ def _build_controlled_scenarios() -> list[_ScenarioSpec]:
         )
     )
 
-    # 4. Decoy: slow creep exceeding max_anchor_drift_m=2.0
+    # 4. Decoy: slow creep exceeding max_anchor_drift_m=2.0 while staying within displacement window
+    # 0.012 m/frame @ 10 FPS = 0.12 m/s -> 0.60 m in 5s (<= 0.8 m), but >2.0 m anchor drift at ~16.7s (<30s)
     frames_ip_creep: list[tuple[str, int, list[RuleObservation], list[dict[str, Any]]]] = []
-    for i in range(400):
+    for i in range(450):
         ts = 1000 + i * 100
-        # Moves 0.06m/frame -> 0.3m in 5s (<0.8m displacement window), but >2.0m after 35 frames
-        y = 213.0 + (i * 0.06) % 28.0
+        y = 213.0 + (i * 0.012) % 28.0
         frames_ip_creep.append(("C01", ts, [_obs("ip_creep", "C01", 1, "car", ts, (92.0, y))], []))
     scenarios.append(
         _ScenarioSpec(
@@ -394,7 +436,7 @@ def _build_controlled_scenarios() -> list[_ScenarioSpec]:
         )
     )
 
-    # 13. True event: Dual-cam C01+C02 loitering 25s + 2.5s brief exit (<5s gap) + 23s = 48s >= 45s
+    # 13. True event: Dual-cam C01+C02 loitering 25s + 3.0s brief exit (<=5.0s gap) + 23s = 48s >= 45s
     frames_lo_true: list[tuple[str, int, list[RuleObservation], list[dict[str, Any]]]] = []
     ts = 1000
     for _ in range(10):
@@ -456,8 +498,6 @@ def _build_controlled_scenarios() -> list[_ScenarioSpec]:
             dual_cam=False,
             expected_alerts=0,
             frames=frames_ab_owner_near,
-            extra_naive_frames=30,
-            extra_naive_episodes=1,
         )
     )
 
@@ -474,8 +514,6 @@ def _build_controlled_scenarios() -> list[_ScenarioSpec]:
             dual_cam=False,
             expected_alerts=0,
             frames=frames_ab_no_owner,
-            extra_naive_frames=30,
-            extra_naive_episodes=1,
         )
     )
 
@@ -503,8 +541,6 @@ def _build_controlled_scenarios() -> list[_ScenarioSpec]:
             dual_cam=False,
             expected_alerts=0,
             frames=frames_ab_return,
-            extra_naive_frames=25,
-            extra_naive_episodes=1,
         )
     )
 
@@ -623,6 +659,8 @@ def _run_dual_rate_mod_retention_1000f() -> dict[str, Any]:
         max_area_px=25000,
         candidate_min_frames=5,
     )
+    naive_ghost_bg: np.ndarray | None = None
+    morph_kernel = np.ones((3, 3), dtype=np.uint8)
     ghost_false_alarms = 0
     naive_ghost_frames = 0
     for fr in range(150):
@@ -630,10 +668,38 @@ def _run_dual_rate_mod_retention_1000f() -> dict[str, Any]:
         frame = ghost_bg.copy() if fr < 60 else bg.copy()
         if fr >= 60:
             frame[bag_box[1] : bag_box[3], bag_box[0] : bag_box[2]] = smooth_asphalt
-            naive_ghost_frames += 1
         cands = dual_ghost.update(frame, ts_ms)
         if fr >= 60 and cands:
             ghost_false_alarms += 1
+
+        # Naive slow-background subtraction WITHOUT ghost gradient suppression
+        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (5, 5), 0).astype(
+            np.float32
+        )
+        if naive_ghost_bg is None:
+            naive_ghost_bg = gray.copy()
+        elif fr < 30:
+            naive_ghost_bg = 0.9 * naive_ghost_bg + 0.1 * gray
+        else:
+            fg_naive = np.abs(gray - naive_ghost_bg) > 20.0
+            if fr >= 60 and np.any(fg_naive):
+                closed_mask = cv2.morphologyEx(
+                    fg_naive.astype(np.uint8) * 255, cv2.MORPH_CLOSE, morph_kernel
+                )
+                num_labels, _lbls, stats, _ = cv2.connectedComponentsWithStats(
+                    closed_mask, connectivity=8
+                )
+                if any(
+                    120.0 <= float(stats[idx, cv2.CC_STAT_AREA]) <= 25000.0
+                    for idx in range(1, num_labels)
+                ):
+                    naive_ghost_frames += 1
+            bg_mask = ~fg_naive
+            naive_ghost_bg[bg_mask] = 0.9995 * naive_ghost_bg[bg_mask] + 0.0005 * gray[bg_mask]
+            if np.any(fg_naive):
+                naive_ghost_bg[fg_naive] = (
+                    0.9999 * naive_ghost_bg[fg_naive] + 0.0001 * gray[fg_naive]
+                )
 
     return {
         "total_frames": 1000,
@@ -696,21 +762,20 @@ def run_controlled_suite(
     for sc in scenarios:
         engine = RuleEngine(base_cfg)
         prev_pts: dict[tuple[str, int, str], tuple[float, float]] = {}
-        naive_frames = sc.extra_naive_frames
+        naive_frames = 0
         naive_ep_set: set[tuple[str, int | str, str]] = set()
         alerts: list[AlertRecord] = []
 
         for cam_id, ts_ms, obs_list, cands in sc.frames:
             rois = base_cfg.cameras.get(cam_id, [])
-            for obs in obs_list:
-                for zone in rois:
-                    pt = obs.point_for_zone(zone)
-                    pkey = (cam_id, obs.local_id, zone.zone_id)
-                    if _naive_zone_hit(obs, prev_pts.get(pkey), zone):
-                        naive_frames += 1
-                        naive_ep_set.add((cam_id, obs.local_id, zone.zone_id))
-                    if pt is not None:
-                        prev_pts[pkey] = pt
+            naive_frames += _record_naive_hits(
+                cam_id=cam_id,
+                rois=rois,
+                obs_list=obs_list,
+                cands=cands,
+                prev_pts=prev_pts,
+                naive_episodes=naive_ep_set,
+            )
 
             t0 = time.perf_counter()
             alerts.extend(engine.process_observations(cam_id, ts_ms, obs_list))
@@ -722,7 +787,7 @@ def run_controlled_suite(
                 )
             latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
-        naive_episodes = max(sc.extra_naive_episodes, len(naive_ep_set))
+        naive_episodes = len(naive_ep_set)
         matching_alerts = [a for a in alerts if a.rule_type == sc.rule_type]
 
         if sc.is_true_event:
@@ -887,6 +952,7 @@ def run_town01_replay(
             fr = int(float(parts[2]))
             x, y, w, h = float(parts[3]), float(parts[4]), float(parts[5]), float(parts[6])
             wx, wy = float(parts[7]), float(parts[8])
+            cls_id = int(float(parts[9]))
         except ValueError:
             gt_nonfinite_filtered += 1
             continue
@@ -899,7 +965,7 @@ def run_town01_replay(
                 global_id=f"gt_{gid}",
                 cam_id=cam_id,
                 local_id=gid,
-                cls_name="car",
+                cls_name=CANONICAL_ID_TO_NAME.get(cls_id, "car"),
                 ts_ms=ts_ms,
                 foot_xy=(x + 0.5 * w, y + h),
                 world_xy=(wx, wy),
@@ -910,7 +976,7 @@ def run_town01_replay(
 
     gt_engine = RuleEngine(rule_cfg)
     gt_naive_frames = 0
-    gt_naive_episodes: set[tuple[str, int, str]] = set()
+    gt_naive_episodes: set[tuple[str, int | str, str]] = set()
     gt_alerts: list[AlertRecord] = []
     gt_prev_pts: dict[tuple[str, int, str], tuple[float, float]] = {}
 
@@ -919,15 +985,14 @@ def run_town01_replay(
         for cam_id in sorted(gt_by_frame_cam[fr]):
             obs_list = gt_by_frame_cam[fr][cam_id]
             rois = rule_cfg.cameras.get(cam_id, [])
-            for obs in obs_list:
-                for zone in rois:
-                    pt = obs.point_for_zone(zone)
-                    pkey = (cam_id, obs.local_id, zone.zone_id)
-                    if _naive_zone_hit(obs, gt_prev_pts.get(pkey), zone):
-                        gt_naive_frames += 1
-                        gt_naive_episodes.add((cam_id, obs.local_id, zone.zone_id))
-                    if pt is not None:
-                        gt_prev_pts[pkey] = pt
+            gt_naive_frames += _record_naive_hits(
+                cam_id=cam_id,
+                rois=rois,
+                obs_list=obs_list,
+                cands=(),
+                prev_pts=gt_prev_pts,
+                naive_episodes=gt_naive_episodes,
+            )
             gt_alerts.extend(gt_engine.process_observations(cam_id, ts_ms, obs_list))
 
     # 2) Replay cached YOLO11s detections (det_063a048ee68f033f) + ImprovedSCTTracker
@@ -943,7 +1008,7 @@ def run_town01_replay(
     det_engine = RuleEngine(rule_cfg)
     det_latencies_ms: list[float] = []
     det_naive_frames = 0
-    det_naive_episodes: set[tuple[str, int, str]] = set()
+    det_naive_episodes: set[tuple[str, int | str, str]] = set()
     det_prev_pts: dict[tuple[str, int, str], tuple[float, float]] = {}
     det_alerts: list[AlertRecord] = []
     total_observations = 0
@@ -957,27 +1022,28 @@ def run_town01_replay(
             obs_list: list[RuleObservation] = []
             for trk in tracks:
                 wpt = topology.project_foot_to_world(cam_id, trk.foot_xy)
-                obs = RuleObservation(
-                    global_id=f"{cam_id}:{trk.local_id}",
-                    cam_id=cam_id,
-                    local_id=trk.local_id,
-                    cls_name=trk.cls_name,
-                    ts_ms=ts_ms,
-                    foot_xy=trk.foot_xy,
-                    world_xy=wpt,
-                    coord_space="world" if wpt is not None else "pixel",
-                    bbox_xywh=trk.bbox_xywh,
-                    is_occluded=trk.is_occluded,
+                obs_list.append(
+                    RuleObservation(
+                        global_id=f"{cam_id}:{trk.local_id}",
+                        cam_id=cam_id,
+                        local_id=trk.local_id,
+                        cls_name=trk.cls_name,
+                        ts_ms=ts_ms,
+                        foot_xy=trk.foot_xy,
+                        world_xy=wpt,
+                        coord_space="world" if wpt is not None else "pixel",
+                        bbox_xywh=trk.bbox_xywh,
+                        is_occluded=trk.is_occluded,
+                    )
                 )
-                obs_list.append(obs)
-                for zone in rois:
-                    pt = obs.point_for_zone(zone)
-                    pkey = (cam_id, trk.local_id, zone.zone_id)
-                    if _naive_zone_hit(obs, det_prev_pts.get(pkey), zone):
-                        det_naive_frames += 1
-                        det_naive_episodes.add((cam_id, trk.local_id, zone.zone_id))
-                    if pt is not None:
-                        det_prev_pts[pkey] = pt
+            det_naive_frames += _record_naive_hits(
+                cam_id=cam_id,
+                rois=rois,
+                obs_list=obs_list,
+                cands=(),
+                prev_pts=det_prev_pts,
+                naive_episodes=det_naive_episodes,
+            )
 
             total_observations += len(obs_list)
             t0 = time.perf_counter()
@@ -999,6 +1065,7 @@ def run_town01_replay(
             "naive_frame_hits": gt_naive_frames,
             "naive_episodes": len(gt_naive_episodes),
             "rule_engine_alerts": len(gt_alerts),
+            "alerts_by_rule": dict(Counter(a.rule_type for a in gt_alerts)),
             "episode_suppression_pct": round(
                 compute_reduction_pct(len(gt_naive_episodes), len(gt_alerts)), 2
             ),
@@ -1012,6 +1079,7 @@ def run_town01_replay(
             "naive_frame_hits": det_naive_frames,
             "naive_episodes": len(det_naive_episodes),
             "rule_engine_alerts": len(det_alerts),
+            "alerts_by_rule": dict(Counter(a.rule_type for a in det_alerts)),
             "episode_suppression_pct": round(
                 compute_reduction_pct(len(det_naive_episodes), len(det_alerts)), 2
             ),

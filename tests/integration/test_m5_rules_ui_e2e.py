@@ -593,6 +593,8 @@ def test_m5_rules_ui_nats_qdrant_sqlite_webhook_e2e(tmp_path: Path) -> None:
                     if any(t["global_id"] == "C01:4" for t in trks):
                         break
                     await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError("Timed out waiting for C01:4 track registration")
 
                 owner_far = [
                     TrackletObject(
@@ -657,7 +659,10 @@ def test_m5_rules_ui_nats_qdrant_sqlite_webhook_e2e(tmp_path: Path) -> None:
 
                 # Filter by global_id & cam_id
                 filtered_intr = (
-                    await client.get("/api/v1/alerts", params={"global_id": rebound_gid})
+                    await client.get(
+                        "/api/v1/alerts",
+                        params={"global_id": rebound_gid, "cam_id": "C02"},
+                    )
                 ).json()
                 assert filtered_intr["total"] == 1
                 assert filtered_intr["alerts"][0]["alert_id"] == by_rule["INTRUSION"]["alert_id"]

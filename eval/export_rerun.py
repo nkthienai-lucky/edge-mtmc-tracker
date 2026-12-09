@@ -20,6 +20,7 @@ if str(_REPO_ROOT) not in sys.path:
 from analytics.rules import RuleEngine, load_rule_config
 from analytics.state_machine import AlertRecord, RuleObservation
 from tracking.mtmc.topology import CameraTopology
+from tracking.types import CANONICAL_ID_TO_NAME
 
 _DEFAULT_FPS = 10.0
 _TRAIL_MAX_LEN = 30
@@ -183,7 +184,7 @@ def export_rerun_rrd(
             box_colors: list[tuple[int, int, int, int]] = []
             obs_list: list[RuleObservation] = []
 
-            for gid, (x, y, w, h), (wx, wy), _cls_id in cam_rows:
+            for gid, (x, y, w, h), (wx, wy), cls_id in cam_rows:
                 mins.append([x, y])
                 sizes.append([w, h])
                 box_labels.append(f"G{gid}")
@@ -201,7 +202,7 @@ def export_rerun_rrd(
                         global_id=f"G{gid}",
                         cam_id=cam_id,
                         local_id=gid,
-                        cls_name="car",
+                        cls_name=CANONICAL_ID_TO_NAME.get(cls_id, "car"),
                         ts_ms=ts_ms,
                         foot_xy=(x + 0.5 * w, y + h),
                         world_xy=(wx, wy),
@@ -244,11 +245,12 @@ def export_rerun_rrd(
     rec.flush()
     rec.disconnect()
 
-    raw_bytes = out_path.read_bytes()
-    header_magic = raw_bytes[:4].decode("ascii", errors="replace")
+    file_size = out_path.stat().st_size
+    with out_path.open("rb") as fh:
+        header_magic = fh.read(4).decode("ascii", errors="replace")
     return {
         "out_rrd": str(out_path),
-        "bytes": len(raw_bytes),
+        "bytes": file_size,
         "header_magic": header_magic,
         "fps": fps,
         "frames_logged": frames_logged,
