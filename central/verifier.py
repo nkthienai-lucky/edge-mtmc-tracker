@@ -7,12 +7,13 @@ import base64
 import ipaddress
 import json
 import math
+import re
 import time
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import httpx
 
@@ -84,23 +85,71 @@ def parse_edge_crop_urls(
     return (default_url, per_cam)
 
 
+_DOCKER_SERVICE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _sanitize_url(url: str) -> str:
+    """Strip any userinfo credentials from a URL before logging or error reporting."""
+    raw = url.strip()
+    try:
+        parsed = urlsplit(raw)
+        if not parsed.scheme or not parsed.netloc:
+            return raw
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_part = f":{parsed.port}" if parsed.port is not None else ""
+        sanitized_netloc = f"{host}{port_part}" if host else ""
+        return urlunsplit((parsed.scheme, sanitized_netloc, parsed.path, parsed.query, ""))
+    except ValueError:
+        return "<invalid-url>"
+
+
 def is_private_or_local_host(url: str) -> bool:
     """Return True if URL targets loopback, RFC1918/link-local IP, or internal Docker service."""
-    parsed = urlsplit(url.strip())
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False
     if parsed.scheme.lower() not in {"http", "https"}:
         return False
-    host = (parsed.hostname or "").strip().lower()
+    raw_host = parsed.hostname
+    if not raw_host:
+        return False
+    host = raw_host.strip().rstrip(".").lower()
     if not host:
         return False
-    if host in {"localhost", "127.0.0.1", "::1", "host.docker.internal"}:
-        return True
-    if host.endswith((".local", ".internal")):
-        return True
+
+    if "%" in host:
+        base_ip, _, _zone = host.partition("%")
+        try:
+            ip = ipaddress.ip_address(base_ip)
+        except ValueError:
+            return False
+        if not isinstance(ip, ipaddress.IPv6Address):
+            return False
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        # Single-label hostnames (e.g. "vllm", "ollama") represent internal Docker services.
-        return "." not in host
+        if ":" in host:
+            return False
+        if host in {"localhost", "host.docker.internal"}:
+            return True
+        if host.endswith((".local", ".internal")):
+            prefix = host.rsplit(".", 1)[0]
+            return bool(prefix) and not prefix.isdigit() and not re.fullmatch(r"0x[0-9a-f]+", prefix)
+        if "." not in host:
+            if host.isdigit() or re.fullmatch(r"0x[0-9a-f]+", host):
+                return False
+            return _DOCKER_SERVICE_LABEL_RE.fullmatch(host) is not None
+        return False
+
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
     return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
 
 
@@ -204,10 +253,11 @@ class DecisionVerifier:
                 details={"provider": "openai_compat"},
             )
         if not is_private_or_local_host(base_url) and not self._config.allow_public_demo:
+            safe_url = _sanitize_url(base_url)
             raise AppError(
                 ErrorCode.CV_CLOUD_001,
-                f"External openai_compat host {base_url!r} blocked under PRIVACY_MODE=strict",
-                details={"provider": "openai_compat", "base_url": base_url},
+                f"External openai_compat host {safe_url!r} blocked under PRIVACY_MODE=strict",
+                details={"provider": "openai_compat", "base_url": safe_url},
             )
 
     def _resolve_crop_base_url(self, cam_id: str) -> str | None:

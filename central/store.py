@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import OrderedDict, deque
@@ -1593,8 +1594,12 @@ class TrackStore:
                 if u in self._associator._instances
             ]
             skew_slack = self._associator.config.clock_skew_slack_ms
-            use_cross_cam_st = self._associator.config.use_cross_cam_st
-            allow_same_cam_relink = self._associator.config.allow_same_cam_relink
+            use_cross_cam_st = bool(
+                st_graph.use_cross_cam_st and self._associator.config.use_cross_cam_st
+            )
+            allow_same_cam_relink = bool(
+                st_graph.allow_same_cam_relink or self._associator.config.allow_same_cam_relink
+            )
 
         if not src_sums or not dst_sums:
             return False
@@ -1630,8 +1635,10 @@ class TrackStore:
         """Atomically merge source_global_id -> target_global_id using strict lock ordering."""
         if not source_global_id or not target_global_id:
             return None
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
+            raise TypeError(f"confidence must be a finite float in [0.0, 1.0], got {confidence!r}")
         conf_val = float(confidence)
-        if conf_val < 0.0 or conf_val > 1.0:
+        if not math.isfinite(conf_val) or not (0.0 <= conf_val <= 1.0):
             raise ValueError(f"confidence must be in [0.0, 1.0], got {confidence!r}")
 
         with self._merge_lock:
@@ -1703,9 +1710,9 @@ class TrackStore:
                         global_row = _snapshot_global_row(dst_grec, last_cam_id)
 
             if self._rule_engine is not None:
-                self._rule_engine.rebind_global_id(resolved_src, resolved_dst, ts_ms=now_ms)
+                self._rule_engine.rebind_global_id(resolved_src, resolved_dst)
                 if source_global_id != resolved_src:
-                    self._rule_engine.rebind_global_id(source_global_id, resolved_dst, ts_ms=now_ms)
+                    self._rule_engine.rebind_global_id(source_global_id, resolved_dst)
 
             if self._db is not None:
                 if global_row is None:
@@ -1755,15 +1762,31 @@ class TrackStore:
         with self._lock:
             if db_item is not None:
                 resolved_gid = self._resolve_alias_unlocked(db_item.global_id)
-                if resolved_gid != db_item.global_id:
-                    db_item = db_item.model_copy(update={"global_id": resolved_gid})
+                updated_meta = dict(db_item.evidence_meta)
+                raw_owner = updated_meta.get("owner_global_id")
+                meta_changed = False
+                if isinstance(raw_owner, str) and raw_owner:
+                    resolved_owner = self._resolve_alias_unlocked(raw_owner)
+                    if resolved_owner != raw_owner:
+                        updated_meta["owner_global_id"] = resolved_owner
+                        meta_changed = True
+                if resolved_gid != db_item.global_id or meta_changed:
+                    db_item = db_item.model_copy(
+                        update={"global_id": resolved_gid, "evidence_meta": updated_meta}
+                    )
                 self._push_recent_alert_unlocked(db_item.model_dump(mode="json"))
                 return db_item
 
             for _, payload in reversed(self._recent_alerts):
                 if payload.get("alert_id") == alert_id:
                     updated = dict(payload)
+                    raw_gid = updated.get("global_id")
+                    if isinstance(raw_gid, str) and raw_gid:
+                        updated["global_id"] = self._resolve_alias_unlocked(raw_gid)
                     ev_meta = dict(updated.get("evidence_meta") or {})
+                    raw_owner = ev_meta.get("owner_global_id")
+                    if isinstance(raw_owner, str) and raw_owner:
+                        ev_meta["owner_global_id"] = self._resolve_alias_unlocked(raw_owner)
                     ev_meta["tier2_verdict"] = verdict_dict
                     updated["evidence_meta"] = ev_meta
                     if suppressed and updated.get("state") == "CONFIRMED":

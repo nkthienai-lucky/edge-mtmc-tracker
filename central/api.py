@@ -75,7 +75,7 @@ from tracking.mtmc import (
 
 _WS_INTERVAL_SEC = 0.2
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
-_GO2RTC_SRC_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_GO2RTC_SRC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _VALID_ALERT_RULE_TYPES: frozenset[str] = frozenset(
     {"ILLEGAL_PARKING", "INTRUSION", "LOITERING", "ABANDONED_OBJECT"}
 )
@@ -579,10 +579,19 @@ def create_app(
                     trace_id=_make_trace_id(request),
                     details={"src": src, "upstream_status": resp.status_code},
                 )
+            content_type = resp.headers.get("content-type", "")
+            if not content_type.lower().startswith("image/"):
+                return _build_error_response(
+                    status_code=502,
+                    code=ErrorCode.CV_API_004,
+                    message=f"go2rtc upstream returned unexpected content-type {content_type!r}",
+                    trace_id=_make_trace_id(request),
+                    details={"src": src, "content_type": content_type},
+                )
             return Response(
                 content=resp.content,
                 status_code=200,
-                media_type=resp.headers.get("content-type", "image/jpeg"),
+                media_type=content_type,
                 headers={"Cache-Control": "no-store"},
             )
         except (httpx.HTTPError, OSError) as exc:
@@ -646,6 +655,8 @@ def create_app(
                 for task in done:
                     with suppress(WebSocketDisconnect, websockets.WebSocketException, RuntimeError):
                         task.result()
+                with suppress(Exception):
+                    await websocket.close()
         except (
             WebSocketDisconnect,
             websockets.WebSocketException,

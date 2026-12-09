@@ -1027,6 +1027,27 @@ def test_api_ui_config_and_go2rtc_frame_proxy(monkeypatch: pytest.MonkeyPatch) -
         assert res_down.status_code in (502, 503)
         assert "error" in res_down.json()
 
+        # Dot-only src values "." and ".." must be rejected with 400 CV_API_001
+        for dot_src in (".", ".."):
+            dot_res = client_down.get(f"/go2rtc/api/frame.jpeg?src={dot_src}")
+            assert dot_res.status_code == 400
+            assert dot_res.json()["error"]["code"] == "CV_API_001"
+
+    # Non-image upstream content-type returns 502 CV_API_004
+    app_bad_ct = create_app(
+        enable_nats=False,
+        go2rtc_internal_url="http://go2rtc:1984",
+        go2rtc_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200, content=b"<html>oops</html>", headers={"Content-Type": "text/html"}
+            )
+        ),
+    )
+    with TestClient(app_bad_ct) as client_bad_ct:
+        bad_ct_res = client_bad_ct.get("/go2rtc/api/frame.jpeg?src=C01")
+        assert bad_ct_res.status_code == 502
+        assert bad_ct_res.json()["error"]["code"] == "CV_API_004"
+
     # Env wiring check
     monkeypatch.setenv("ENABLE_NATS", "false")
     monkeypatch.setenv("ENABLE_DECISION_VERIFIER", "true")
@@ -1197,3 +1218,232 @@ def test_api_lifespan_starts_verifier_after_consumer(monkeypatch: pytest.MonkeyP
     assert call_order.index("verifier.stop") < call_order.index("consumer.stop") or (
         "verifier.stop" in call_order and "consumer.stop" in call_order
     )
+
+
+def test_privacy_gate_hardened_hosts_and_credential_scrubbing(tmp_path: Path) -> None:
+    db, store, alert = _make_verifier_store_with_alert(tmp_path)
+    try:
+        # Blocked under strict: numeric/hex/octal dotless IPs, IPv6 zone-IDs, IPv6-mapped public,
+        # external host with trailing dot, and userinfo credentials.
+        blocked_urls = [
+            "http://134744072/v1",
+            "http://0x08080808/v1",
+            "http://010002002010/v1",
+            "http://[2001:4860:4860::8888%25eth0]/v1",
+            "http://[::ffff:8.8.8.8]/v1",
+            "https://api.openai.com./v1",
+            "https://alice:super_secret_pw@api.openai.com/v1",
+        ]
+        for url in blocked_urls:
+            v = DecisionVerifier(
+                store=store,
+                config=DecisionVerifierConfig(
+                    enabled=True,
+                    provider="openai_compat",
+                    openai_compat_base_url=url,
+                    privacy_mode="strict",
+                    allow_public_demo=False,
+                ),
+            )
+            with pytest.raises(AppError) as exc_info:
+                v.validate_privacy()
+            assert exc_info.value.code == ErrorCode.CV_CLOUD_001
+            assert "super_secret_pw" not in exc_info.value.message
+            assert "alice" not in str(exc_info.value.details)
+
+        # Credential scrubbing check in persisted tier2_verdict["reason"]
+        v_cred = DecisionVerifier(
+            store=store,
+            config=DecisionVerifierConfig(
+                enabled=True,
+                provider="openai_compat",
+                openai_compat_base_url="https://alice:super_secret_pw@api.openai.com/v1",
+                privacy_mode="strict",
+                allow_public_demo=False,
+            ),
+        )
+        verdict = asyncio.run(v_cred.verify_alert(alert))
+        assert verdict.decision == "fallback_local"
+        assert verdict.reason is not None
+        assert "super_secret_pw" not in verdict.reason
+        assert "alice" not in verdict.reason
+        persisted = db.get_alert("alt_1")
+        assert persisted is not None
+        assert "super_secret_pw" not in persisted.evidence_meta["tier2_verdict"]["reason"]
+
+        # Allowed under strict: IPv6-mapped loopback, IPv6 link-local zone, localhost trailing dot,
+        # and strict Docker single-label service names.
+        allowed_urls = [
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://[fe80::1%25eth0]/v1",
+            "http://localhost./v1",
+            "http://vllm:8000/v1",
+            "http://llm-gateway:8000/v1",
+        ]
+        for url in allowed_urls:
+            v_ok = DecisionVerifier(
+                store=store,
+                config=DecisionVerifierConfig(
+                    enabled=True,
+                    provider="openai_compat",
+                    openai_compat_base_url=url,
+                    privacy_mode="strict",
+                    allow_public_demo=False,
+                ),
+            )
+            v_ok.validate_privacy()
+    finally:
+        db.close()
+
+
+def test_retroactive_merge_nan_bool_guard_st_flags_rule_epoch_and_owner_alias(
+    tmp_path: Path,
+) -> None:
+    db = WarmDatabase(tmp_path / "regress.db")
+    try:
+        topo = CameraTopology.from_dict(
+            {
+                "cameras": {"C01": {}, "C02": {}},
+                "overlap_pairs": [],
+                "transition_edges": [],
+            }
+        )
+        # st_graph.use_cross_cam_st=False while associator.config.use_cross_cam_st=True
+        # and reject_unconnected_cameras=True: combined flag must use st_graph.use_cross_cam_st (False)
+        st_graph = SpatioTemporalGraph(
+            topology=topo,
+            use_cross_cam_st=False,
+            reject_unconnected_cameras=True,
+        )
+        associator = OnlineMTMCAssociator(
+            st_graph=st_graph,
+            gallery=InMemoryVectorGallery(),
+            config=OnlineAssociatorConfig(tau_online=0.45, use_cross_cam_st=True),
+        )
+        engine = RuleEngine(
+            RuleEngineConfig(
+                min_persist_frames=2,
+                min_persist_ms=200,
+                enter_hysteresis=2,
+                exit_hysteresis=2,
+                intrusion_confirm_sec=0.2,
+                rebound_alias_ttl_sec=60.0,
+            )
+        )
+        engine.set_camera_rois(
+            "C01",
+            [
+                ZoneROISchema(
+                    zone_id="rz_1",
+                    zone_type="restricted_zone",
+                    coord_space="world",
+                    vertices=[[0.0, 0.0], [50.0, 0.0], [50.0, 50.0], [0.0, 50.0]],
+                    target_classes=["car", "person"],
+                )
+            ],
+        )
+        # Wall-clock far ahead of stream event timestamps (t=1000..2000)
+        wall_clock = [1_700_000_000_000]
+        store = TrackStore(
+            track_ttl_ms=60_000,
+            clock_ms=lambda: wall_clock[0],
+            associator=associator,
+            topology=topo,
+            rule_engine=engine,
+            db=db,
+        )
+
+        # Create G000001 on C01 (t=1000..1400 -> triggers alert) and G000002 on C02 (t=1500)
+        for idx, ts in enumerate((1000, 1200, 1400), start=1):
+            store.apply_update(_make_update(cam_id="C01", frame_id=idx, ts_ms=ts, local_id=1))
+        gid1 = store.apply_keyframe(
+            _make_keyframe(cam_id="C01", local_id=1, frame_id=3, ts_ms=1400, vec=_unit_vec(11))
+        )
+        store.apply_update(_make_update(cam_id="C02", frame_id=1, ts_ms=1500, local_id=2))
+        gid2 = store.apply_keyframe(
+            _make_keyframe(cam_id="C02", local_id=2, frame_id=1, ts_ms=1500, vec=_unit_vec(22))
+        )
+        assert gid1 == "G000001" and gid2 == "G000002"
+
+        # 1. NaN / Inf / bool confidence must fail BEFORE mutating associator/store/db!
+        for bad_conf, exc_cls in (
+            (float("nan"), ValueError),
+            (float("inf"), ValueError),
+            (-0.1, ValueError),
+            (1.1, ValueError),
+            (True, TypeError),
+        ):
+            with pytest.raises(exc_cls):
+                store.apply_retroactive_merge(gid2, gid1, confidence=bad_conf)
+            assert store.resolve_global_id(gid2) == gid2
+            assert associator.get_global_id("C02", 2) == gid2
+
+        # 2. _check_merge_st_allowed honors st_graph.use_cross_cam_st=False & RuleEngine keeps
+        # event-time alias (ts=1400, not wall_clock 1.7e12!) so subsequent event-time lookup works!
+        merged = store.apply_retroactive_merge(
+            gid2, gid1, confidence=0.88, ts_ms=wall_clock[0], st_graph=st_graph
+        )
+        assert merged is not None
+        assert store.resolve_global_id(gid2) == gid1
+
+        # Verify RuleEngine rebound alias was stored at event-time (~1400), NOT purged by wall-clock!
+        with engine._lock:
+            alias_entry = engine._rebound_aliases.get(gid2)
+            assert alias_entry is not None
+            assert alias_entry[0] == gid1
+            assert alias_entry[1] < 10_000
+
+        # 3. apply_tier2_alert_verdict resolves BOTH global_id and owner_global_id aliases
+        ab_alert = db.insert_alert(
+            AlertRecord(
+                alert_id="alt_owner_alias",
+                rule_type="ABANDONED_OBJECT",
+                severity="high",
+                global_id="blob_1",
+                cam_id="C01",
+                zone_id="az_1",
+                state="CONFIRMED",
+                triggered_ts_ms=1500,
+                confirmed_ts_ms=1600,
+                evidence_meta={"cls_name": "suitcase", "owner_global_id": gid2},
+            )
+        )
+        # Re-insert a stale owner_global_id in recent_alerts or simulate DB returning unaliased owner
+        # by testing apply_tier2_alert_verdict when gid3->gid1 alias is installed after insert:
+        store.apply_update(_make_update(cam_id="C01", frame_id=5, ts_ms=1700, local_id=3))
+        gid3 = store.apply_keyframe(
+            _make_keyframe(cam_id="C01", local_id=3, frame_id=5, ts_ms=1700, vec=_unit_vec(33))
+        )
+        db.insert_alert(
+            AlertRecord(
+                alert_id="alt_owner_alias_2",
+                rule_type="ABANDONED_OBJECT",
+                severity="high",
+                global_id="blob_2",
+                cam_id="C01",
+                zone_id="az_1",
+                state="CONFIRMED",
+                triggered_ts_ms=1700,
+                confirmed_ts_ms=1800,
+                evidence_meta={"cls_name": "suitcase", "owner_global_id": gid3},
+            )
+        )
+        # Install alias in TrackStore directly (simulating race before DB update)
+        with store._lock:
+            store._record_alias_unlocked(gid3, gid1, wall_clock[0])
+        verdict_res = store.apply_tier2_alert_verdict(
+            "alt_owner_alias_2",
+            suppressed=False,
+            verdict_meta={
+                "provider": "gemini_decisions",
+                "decision": "confirmed",
+                "model": "gemini-decision-1",
+                "checked_ts_ms": 1850,
+            },
+            ts_ms=1850,
+        )
+        assert verdict_res is not None
+        assert verdict_res.evidence_meta["owner_global_id"] == gid1
+        assert ab_alert.evidence_meta["owner_global_id"] == gid1
+    finally:
+        db.close()
