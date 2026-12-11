@@ -2,6 +2,60 @@
 
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
+![Python 3.12](https://img.shields.io/badge/python-3.12-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688) ![Rust PyO3](https://img.shields.io/badge/rust-PyO3-orange) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+
+Edge workers track vehicles and people in each camera on a local GPU and send only track metadata and Re-ID vectors to a CPU-only central server. The central server links the same object across cameras, raises rule-based alerts, and serves them over REST and WebSocket.
+
+## Overview
+
+**Problem.** Following one vehicle or person across many city or building cameras usually means streaming every camera's video to a central GPU server, which costs bandwidth and central compute and moves raw footage around. Here the video stays at the edge. Each edge worker decodes, detects and tracks locally and publishes small events: track boxes, ground-plane positions and, for a few good frames per track, a 512-dimension appearance (Re-ID) vector. In a 15-minute, 4-camera soak test this was 8.30 KB/s per camera. The central server assigns global IDs across cameras, runs four alert rules (illegal parking, intrusion, loitering, abandoned object) with false-alarm suppression, and stores and serves the results.
+
+**Architecture**
+
+- **Edge worker** (`edge/`, Python + CUDA): FFmpeg NVDEC decoding → YOLO11 detector in TensorRT FP16 → single-camera tracker (Python, or the Rust/PyO3 core in `crates/sct-rs/`) → quality-gated Re-ID embeddings.
+- **Transport:** NATS JetStream carries JSON events; no video on the bus. The central server fetches single JPEG crops from the edge over HTTP only when it needs one.
+- **Central server** (`central/`, FastAPI, CPU Docker image): NATS consumer, cross-camera association backed by Qdrant, rule engine, SQLite store, REST + WebSocket API, Prometheus metrics and a browser map UI.
+- **Optional cloud mirror** (`cloud/worker/`, TypeScript): Cloudflare Worker with D1 and Vectorize that receives HMAC-signed events from the central server.
+- **Media:** MediaMTX for RTSP and go2rtc for live video in the browser, proxied through the central server.
+- **Evaluation** (`eval/`): TrackEval-based benchmarks on VisDrone2019-MOT and Synthehicle; raw results in `eval/results/`, summary in [`STATUS.md`](./STATUS.md).
+
+**Tech stack:** Python 3.12 (uv) · FastAPI / asyncio / pydantic v2 · NATS JetStream · Qdrant · SQLite · Prometheus · httpx · PyTorch / TensorRT 10 / ONNX Runtime · Rust (PyO3, maturin) · TypeScript on Cloudflare Workers (D1, Vectorize) · Docker Compose
+
+## Backend highlights (`central/`)
+
+- **REST + WebSocket in one async FastAPI app** ([`central/api.py`](./central/api.py)): global tracks, Re-ID search, alert listing and acknowledgement (`GET`/`PATCH /api/v1/alerts`), ROI updates, a same-origin video proxy and `WS /ws/live-map`. The app is built by a factory with injectable dependencies; `lifespan` starts and stops the background tasks. See [ADR 0009](./docs/adr/0009-single-process-async-fastapi-central.md).
+- **NATS JetStream consumer** ([`central/consumer.py`](./central/consumer.py)): one ordered consumer with an application-managed reconnect loop; in the MTMC configuration, blocking work is moved off the event loop with `asyncio.to_thread`. See [ADR 0006](./docs/adr/0006-nats-jetstream-metadata-transport.md).
+- **SQLite in WAL mode** ([`central/db.py`](./central/db.py)): cameras, global tracks, tracklets and alerts; indexes behind the alert filters; global-ID merges in one transaction. See [ADR 0007](./docs/adr/0007-sqlite-wal-warm-store.md).
+- **Qdrant Re-ID search** ([`tracking/mtmc/gallery.py`](./tracking/mtmc/gallery.py)): filtered nearest-neighbour search by class, camera and time window, with an in-memory fallback when Qdrant is down; P95 6.03 ms measured on Synthehicle. See [ADR 0008](./docs/adr/0008-qdrant-reid-gallery.md).
+- **Observability:** Prometheus `/metrics` (latency histograms, consumed messages, alert and webhook-failure counters) and optional OTLP export to Grafana Cloud ([`central/otlp_exporter.py`](./central/otlp_exporter.py)).
+- **Signed outbound traffic:** HMAC-SHA256-signed sync to the Cloudflare Worker and signed alert webhooks, both with bounded queues and retry with backoff ([`central/cloud_sync.py`](./central/cloud_sync.py), [`central/webhooks.py`](./central/webhooks.py)). See [ADR 0010](./docs/adr/0010-hmac-signed-cloud-sync.md).
+- **Rust core with a parity gate:** the tracker core was ported to Rust and is accepted only while it reproduces the Python tracks exactly. See [ADR 0011](./docs/adr/0011-rust-pyo3-sct-core-with-parity-gate.md).
+- **Tests:** 412 Python unit tests, 18 Rust tests and 17 Worker tests; 7 integration tests run against live NATS, Qdrant and MediaMTX (some of them need a GPU or the Synthehicle dataset locally).
+
+All decisions: [`docs/adr/`](./docs/adr/README.md). Architecture details: [`docs/02-ARCHITECTURE.md`](./docs/02-ARCHITECTURE.md) (Vietnamese).
+
+## Quick start
+
+Central server only (CPU, Docker). This starts NATS, Qdrant, MediaMTX, go2rtc and the central server; there is no camera input until an edge worker runs.
+
+```bash
+docker compose -p ops -f ops/docker-compose.yml --profile central up -d --build
+curl http://127.0.0.1:8000/health
+# OpenAPI docs: http://127.0.0.1:8000/docs    Map UI: http://127.0.0.1:8000/ui
+```
+
+Tests (Python 3.12 via uv; `uv sync` downloads the CUDA builds of PyTorch and TensorRT, several GB):
+
+```bash
+uv sync --extra rust
+.venv/bin/maturin develop --release -m crates/sct-rs/Cargo.toml
+.venv/bin/pytest tests/unit -q
+```
+
+The full GPU pipeline (TensorRT engine export, 4-camera live demo, benchmarks) is in the original quick start below.
+
+## Detailed status & benchmarks
+
 > **Trạng thái:** `M7 (v2 Phase B — Full v1 + v2) Complete (All M0–M7 Complete · 18 Rust + 412 Python Unit + 17 Cloudflare Worker Tests + 7/7 Live Integration Tests PASSED)` — đã hoàn tất toàn bộ v1 (`M0–M5`) & v2 (`M6–M7`), bao gồm môi trường `Python 3.12 (uv)` trên `RTX 5060 sm_120`, Baseline `B0` + Ablation `E1–E2+CMC` trên `VisDrone2019-MOT-val` (`IDSW -74.8%`), Ablation `M-Base → E5` + `Qdrant` Online `P95 = 6.03 ms` / `6.25 ms` trên `Synthehicle`, **M4 TensorRT `10.16.1.11` `FP16` + 4-Stream `FFmpeg NVDEC` Live Soak 15 phút (`M4_soak_15m.json`, `git_sha="aeb9382"`): `29.50 FPS/stream`, Peak VRAM `1,481.56 MiB`, Wire `8.30 KB/s/cam`, Central Keyframe `P95 = 18.00 ms`**, **M5 Smart City Rules + `DualRateMOD` + `SQLite WAL` + `WebhookDispatcher` + 2D Tactical Map UI + `Rerun` `.rrd` (`M5_rules_eval.json`, `git_sha="fe321cf"`): `100.0%` Controlled FA Reduction, `1.0` Recall / `1.0` Cross-Cam Dedup, `906` Dual-Rate MOD Frames, `RuleEngine P95 = 0.2267 ms`**, **M6 (`M6_rust_sct_bench.json`, `git_sha="0e7a063"`): Rust `PyO3 0.28` `edge_mtmc_sct_rs` đạt `exact_id_match_rate = 1.0`, `max_abs_bbox_diff = 9.09e-13`, `28.90x` SCT speedup (`537.92 → 15,548.03 FPS`), `B=4` pipeline `35.48 FPS/stream` (`141.93` total), `EdgeCropServer` + `DecisionVerifier` + `global_id.merged` WS + same-origin `go2rtc` UI + `./ops/run_live_demo.sh`**, và **M7 (`cloud/worker/`, `central/{crop_client,cloud_sync,otlp_exporter}.py`, `ops/{deploy_cloudflare,run_cloud_tunnel}.sh`, live `$0/tháng` Cloudflare Control Plane tại `https://edge-mtmc-cloud.khackho01125.workers.dev`)**; xem bảng chi tiết tại [`STATUS.md`](./STATUS.md) và [`LESSONS.md`](./LESSONS.md).
 
 **`edge-mtmc-tracker`** là nền tảng theo dõi đa mục tiêu xuyên nhiều camera (**MTMC**) theo kiến trúc **Edge-Cloud Hybrid** dành cho bài toán **Smart City / ITS / Building Security**. Thay vì đẩy luồng video thô về server trung tâm hoặc gọi mặc định `YOLO + ByteTrack` có sẵn, hệ thống kết hợp **cải tiến lõi thuật toán Tracking** ở cả 2 tầng (Single-Camera & Cross-Camera) với **tối ưu suy luận tại Edge (`TensorRT FP16/INT8` + `Lazy Quality-Aware Re-ID`)**.
