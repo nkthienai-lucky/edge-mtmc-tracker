@@ -9,8 +9,8 @@
 
 The central server has to (a) consume NATS events, (b) keep live global-track
 state and run cross-camera association, (c) serve REST queries and a live map
-to browsers, and (d) push alerts to webhooks, the optional Tier-2 verifier, the
-Cloudflare Worker and Grafana OTLP. It runs as one CPU container. The original
+to browsers, and (d) push alerts to webhooks, the optional Tier-2 verifier and
+the Cloudflare Worker, and periodic metrics snapshots to Grafana over OTLP. It runs as one CPU container. The original
 reasoning for the process layout is not written down; *rationale reconstructed
 from code.*
 
@@ -46,20 +46,27 @@ Option 3.
   `httpx.AsyncClient`. Thread-safe enqueue (`call_soon_threadsafe`) lets
   worker threads hand alerts to async dispatchers.
 - `WS /ws/live-map` sends a snapshot every 0.2 s; new alerts come from a
-  bounded ring buffer (`maxlen=512`) with a per-connection sequence cursor, so
-  every open tab receives each buffered alert once and in order.
-- Errors use one JSON envelope (`code`, `message`, `severity`, `retryable`,
-  `trace_id`, `details`) built from the `ErrorCode` table in `common/errors.py`. `/metrics` exposes Prometheus counters,
+  bounded ring buffer (`maxlen=512`) with a per-connection sequence cursor. A
+  connection starts at the latest sequence, so each open tab receives alerts
+  raised after it connected, once and in order; more than 512 alerts between
+  two polls would be lost.
+- Errors use one JSON envelope, `{"error": {code, message, severity,
+  retryable, trace_id, details}}` (`ErrorEnvelope` / `ErrorDetail` in
+  `common/schemas.py`), with severity and retryability taken from
+  `ERROR_META` in `common/errors.py`. `/metrics` exposes Prometheus counters,
   gauges and histograms from a per-app `CollectorRegistry`.
 
 ## Trade-offs
 
 - **Gains:** no inter-service protocol or shared cache to operate; the live
-  map reads the same objects the consumer writes. Measured central keyframe
-  processing P95 is 18.00 ms during the 4-stream soak (`M4_soak_15m.json`).
+  map reads the same objects the consumer writes. Central keyframe processing
+  P95 was 18.00 ms in the 4-stream soak (`STATUS.md`, M4, commit `aeb9382`).
+  That run predates the M5–M7 components (rules, SQLite, webhooks, verifier,
+  cloud sync, OTLP), so it does not measure today's full process.
 - **Costs / risks:** state lives in one process, so there is no horizontal
   scaling or zero-downtime restart; a crash loses live in-memory track state
   (rows already written to SQLite per [0007](./0007-sqlite-wal-warm-store.md)
   are kept). The WebSocket feed polls the store rather than reacting to
-  events, trading up to 200 ms of latency for simplicity. Correctness depends on the documented lock
+  events, trading up to 200 ms of latency for simplicity. Correctness depends
+  on the documented lock
   order between `TrackStore`, `RuleEngine` and `WarmDatabase` (M5 spec).

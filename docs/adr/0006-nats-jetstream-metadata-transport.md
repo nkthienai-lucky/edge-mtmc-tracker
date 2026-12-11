@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-08
-- **Introduced in:** `b8376ed` (edge NATS publisher), `cc67e8b` (central ordered consumer)
+- **Introduced in:** `b8376ed` (edge NATS publisher), `cc67e8b` (central ordered consumer), `9bc9a5e` (`common/nats_utils.py`, `allow_reconnect=False` and the app-managed reconnect loop)
 - **Code:** `edge/publisher.py`, `central/consumer.py`, `common/nats_utils.py`, `common/schemas.py`
 - **Related:** [ADR-001](./ADR-001-edge-cloud-split-and-lazy-reid.md) (edge/cloud split), [Doc 11](../11-FINAL-TECH-STACK-DECISION-MATRIX.md) (message bus choice)
 
@@ -31,8 +31,9 @@ Option 4.
   `max_age=3600 s`, `max_bytes=256 MiB`) and created idempotently by
   `ensure_jetstream_stream()` on both sides.
 - Edge publisher: per-camera track updates are coalesced (only the latest
-  snapshot is kept between flushes); keyframe and lifecycle events go through a
-  bounded FIFO (`maxlen=200`). Re-ID vectors are 512-dim `float16`, L2-normalised,
+  snapshot is kept between flushes); keyframe and tracklet-closed events go
+  through a bounded FIFO (`maxlen=200`); edge heartbeats (also on
+  `mtmc.lifecycle`) are kept as a single latest value outside that FIFO. Re-ID vectors are 512-dim `float16`, L2-normalised,
   base64-encoded inside pydantic events (`common/schemas.py`).
 - Central: one ordered push consumer on `mtmc.>` with `DeliverPolicy.NEW`.
   Reconnects are handled by the application (`allow_reconnect=False`,
@@ -45,10 +46,12 @@ Option 4.
 
 ## Trade-offs
 
-- **Gains:** measured wire traffic is 8.30 KB/s per camera in the 15-minute
-  4-stream soak (`M4_soak_15m.json`) and 8.40 KB/s per camera on Synthehicle with
-  lazy Re-ID, against 68.95 KB/s when every frame carries an embedding
-  (`STATUS.md`, M3). The central server needs no GPU or video decoder.
+- **Gains:** wire traffic measured in the 15-minute 4-stream live soak was
+  8.30 KB/s per camera (`STATUS.md`, M4). On Synthehicle, estimated offline
+  from serialized payload sizes in simulated 5 Hz buckets
+  (`_compute_wire_bytes` in `eval/run_mtmc_eval.py`, not measured on NATS),
+  lazy Re-ID gives 8.40 KB/s per camera against 68.95 KB/s when every frame
+  carries an embedding (`STATUS.md`, M3). The central server needs no GPU or video decoder.
 - **Costs / risks:** the stream is in memory and the consumer starts at `NEW`,
   so events published while the centre is down are not replayed; track state is
   rebuilt from subsequent updates. A full edge FIFO drops its oldest critical

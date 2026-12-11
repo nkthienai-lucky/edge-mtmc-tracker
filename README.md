@@ -17,7 +17,7 @@ Edge workers track vehicles and people in each camera on a local GPU and send on
 - **Central server** (`central/`, FastAPI, CPU Docker image): NATS consumer, cross-camera association backed by Qdrant, rule engine, SQLite store, REST + WebSocket API, Prometheus metrics and a browser map UI.
 - **Optional cloud mirror** (`cloud/worker/`, TypeScript): Cloudflare Worker with D1 and Vectorize that receives HMAC-signed events from the central server.
 - **Media:** MediaMTX for RTSP and go2rtc for live video in the browser, proxied through the central server.
-- **Evaluation** (`eval/`): TrackEval-based benchmarks on VisDrone2019-MOT and Synthehicle; raw results in `eval/results/`, summary in [`STATUS.md`](./STATUS.md).
+- **Evaluation** (`eval/`): TrackEval-based benchmarks on VisDrone2019-MOT and Synthehicle; benchmark scripts write JSON to `eval/results/`, which is git-ignored, so the in-repo record of the numbers is [`STATUS.md`](./STATUS.md).
 
 **Tech stack:** Python 3.12 (uv) · FastAPI / asyncio / pydantic v2 · NATS JetStream · Qdrant · SQLite · Prometheus · httpx · PyTorch / TensorRT 10 / ONNX Runtime · Rust (PyO3, maturin) · TypeScript on Cloudflare Workers (D1, Vectorize) · Docker Compose
 
@@ -27,7 +27,7 @@ Edge workers track vehicles and people in each camera on a local GPU and send on
 - **NATS JetStream consumer** ([`central/consumer.py`](./central/consumer.py)): one ordered consumer with an application-managed reconnect loop; in the MTMC configuration, blocking work is moved off the event loop with `asyncio.to_thread`. See [ADR 0006](./docs/adr/0006-nats-jetstream-metadata-transport.md).
 - **SQLite in WAL mode** ([`central/db.py`](./central/db.py)): cameras, global tracks, tracklets and alerts; indexes behind the alert filters; global-ID merges in one transaction. See [ADR 0007](./docs/adr/0007-sqlite-wal-warm-store.md).
 - **Qdrant Re-ID search** ([`tracking/mtmc/gallery.py`](./tracking/mtmc/gallery.py)): nearest-neighbour search filtered by class (and by connected cameras when the topology requires it), with an in-memory fallback when Qdrant is down. The full per-keyframe association step, Qdrant search included, measured P95 6.03 ms on Synthehicle. See [ADR 0008](./docs/adr/0008-qdrant-reid-gallery.md).
-- **Observability:** Prometheus `/metrics` (latency histograms, consumed messages, alert and webhook-failure counters) and optional OTLP export to Grafana Cloud ([`central/otlp_exporter.py`](./central/otlp_exporter.py)).
+- **Observability:** Prometheus `/metrics` (latency histograms, consumed messages, alert and webhook-failure counters) and optional OTLP export of metrics to Grafana Cloud ([`central/otlp_exporter.py`](./central/otlp_exporter.py)).
 - **Signed outbound traffic:** HMAC-SHA256-signed sync to the Cloudflare Worker and signed alert webhooks, both with bounded queues and retry with backoff ([`central/cloud_sync.py`](./central/cloud_sync.py), [`central/webhooks.py`](./central/webhooks.py)). See [ADR 0010](./docs/adr/0010-hmac-signed-cloud-sync.md).
 - **Rust core with a parity gate:** the tracker core was ported to Rust and is accepted only while it reproduces the Python tracks exactly. See [ADR 0011](./docs/adr/0011-rust-pyo3-sct-core-with-parity-gate.md).
 - **Tests:** 412 Python unit tests, 18 Rust tests and 17 Worker tests; 7 integration tests run against live NATS, Qdrant and MediaMTX (some of them need a GPU or the Synthehicle dataset locally).

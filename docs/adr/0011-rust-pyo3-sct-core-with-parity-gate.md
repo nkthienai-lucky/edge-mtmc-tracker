@@ -34,20 +34,22 @@ Option 3.
   `PyRustSCTCore` that processes a whole frame in one FFI call.
 - `ImprovedSCTTracker(backend="python" | "rust" | "auto")` selects the core;
   `python` is the default and `auto` uses Rust only if the extension imports.
-  The extension is an optional extra (`uv sync --extra rust` + `maturin`), so
-  environments without a Rust toolchain keep working.
+  The `rust` extra only adds `maturin` (`uv sync --extra rust`); the extension
+  is then built with `maturin develop -m crates/sct-rs/Cargo.toml`.
+  Environments without a Rust toolchain use the Python core.
 - Two gates protect parity: unit tests comparing Rust and Python on
   tie-heavy and rectangular cost matrices and full tracker sequences, and
   `eval/bench_rust_sct.py --strict-gate`, which fails unless the track ID match
   rate is exactly 1.0, max box difference ≤ 1e-6, closed-event match rate is
-  1.0 and HOTA / IDF1 / IDSW differences are zero.
+  1.0, |HOTA diff| and |IDF1 diff| ≤ 1e-12, the IDSW difference is exactly 0,
+  and (for the pipeline part) no camera falls back from NVDEC decoding.
 
 ## Trade-offs
 
 - **Gains:** on VisDrone2019-MOT-val (2,846 frames) the Rust core matches
   Python exactly (`exact_id_match_rate = 1.0`, `max_abs_bbox_diff = 9.09e-13`,
   identical HOTA/IDF1/IDSW) and runs 28.90× faster for the tracker alone
-  (537.92 → 15,548.03 FPS) (`M6_rust_sct_bench.json`).
+  (537.92 → 15,548.03 FPS) (`STATUS.md`, M6).
 - **Costs / risks:** two implementations of the same algorithm must change
   together; any change to `tracking/sct/` needs the parity tests and the
   benchmark gate re-run. Building needs Rust and maturin. The FFI boundary

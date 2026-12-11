@@ -36,11 +36,13 @@ Option 3.
   decoding the body as text before verifying breaks binary JPEG uploads.
 - Sync is event-driven, never per frame. A bounded queue (512 items) feeds a
   background task; each post gets up to 3 attempts with exponential backoff
-  (0.2 s, 0.4 s) on 408/429/5xx and network errors. When the queue is full, new
+  (0.2 s, 0.4 s) on HTTP 408, 429, 500, 502, 503, 504 and network errors
+  (501 and other statuses are not retried). When the queue is full, new
   events are dropped and counted; delivered/failed counts are exported as
   Prometheus gauges.
 - `PRIVACY_MODE=strict` (default) refuses a non-HTTPS external sync URL or an
-  empty secret, and requests redacted crops from the edge.
+  empty secret, and, unless `ALLOW_PUBLIC_DEMO_VERIFIER=true`, requests
+  redacted crops from the edge.
 - Reads on the Worker use a separate operator bearer token and fail closed
   unless `CLOUD_PUBLIC_READ=true`. Outbound alert webhooks use the same idea
   (`X-Webhook-Signature`, HMAC of the JSON body).
@@ -52,6 +54,6 @@ Option 3.
   request cannot be altered, and it expires after 5 minutes.
 - **Costs / risks:** one symmetric secret lives on both sides and must be
   rotated on both. There is no nonce, so a captured request can be replayed
-  inside the 300 s window; D1 writes are `ON CONFLICT ... DO UPDATE` upserts
-  keyed by IDs, which limits the effect. Dropping on a full queue favours
+  inside the 300 s window; D1 writes are keyed by IDs (`ON CONFLICT ... DO
+  UPDATE` upserts, plus one `INSERT OR IGNORE`), which limits the effect. Dropping on a full queue favours
   liveness over completeness while the cloud is unreachable.

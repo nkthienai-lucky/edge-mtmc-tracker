@@ -36,9 +36,11 @@ with no configuration (`sqlite_path=None` uses `:memory:`).
   `threading.RLock`. When blocking offload is on (the default whenever MTMC or
   Qdrant is enabled, as in Compose), NATS-driven writes and the ROI / alert
   mutation endpoints call the store through `asyncio.to_thread`.
-- `merge_global_track()` re-points tracklets and alerts to the surviving
-  global ID and only then deletes the merged-away `global_tracks` rows, all in
-  one transaction, so no child rows are lost.
+- `merge_global_track()` runs in one transaction and re-points tracklets to
+  the surviving global ID. Only when no tracklet still references the old ID
+  (a full merge) are its alerts re-pointed and the old `global_tracks` row
+  deleted; a partial merge of selected `tracklet_uids` keeps the old row. No
+  child rows are lost either way.
 
 ## Trade-offs
 

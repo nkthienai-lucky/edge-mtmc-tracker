@@ -20,7 +20,9 @@ expired continuously. Per-keyframe association has to stay well inside the
 
 1. **FAISS:** fast, but no payload filtering or cheap delete/update; Doc 11
    keeps it for offline evaluation only.
-2. **USearch** embedded in the process.
+2. **USearch** embedded in the process. Doc 11 actually selects Qdrant *plus*
+   USearch (for an embedded sliding window); only Qdrant was implemented, and
+   why USearch was not is not recorded (*rationale reconstructed from code*).
 3. **Qdrant Cloud Free:** sleeps after one week idle and deletes the cluster
    after four (`LESSONS.md`).
 4. **Self-hosted Qdrant** (Docker, CPU) behind an abstract `VectorGallery`.
