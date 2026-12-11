@@ -36,8 +36,9 @@ Option 4.
   base64-encoded inside pydantic events (`common/schemas.py`).
 - Central: one ordered push consumer on `mtmc.>` with `DeliverPolicy.NEW`.
   Reconnects are handled by the application (`allow_reconnect=False`,
-  `connect_timeout=2.0`, retry every 2 s) after an outage left the client's
-  built-in reconnect loop in a half-recovered state (`LESSONS.md`, 2026-12-08).
+  `connect_timeout=2.0`, retry every 2 s): with the client's built-in
+  reconnect, startup hung for up to 120 s when NATS was down and the consumer
+  gave up after longer outages (`LESSONS.md`, 2026-12-08).
 - Raw pixels never go on the bus. When the centre needs an image (verifier,
   cloud evidence), it pulls a single JPEG crop from the edge over HTTP
   (`edge/crop_buffer.py`, added in M6).

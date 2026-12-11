@@ -1,6 +1,6 @@
 # NNNN: Short title of the decision
 
-- **Status:** Proposed | Accepted | Superseded by [NNNN](./NNNN-....md)
+- **Status:** Proposed | Accepted | Superseded by NNNN
 - **Date:** YYYY-MM-DD (date of the commit that introduced the decision)
 - **Introduced in:** `<commit sha>` (`<commit subject>`)
 - **Code:** paths to the modules that implement the decision
