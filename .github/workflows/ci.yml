@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly run (Monday 03:17 UTC) to catch dependency / toolchain drift.
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: "1"
+  # GitHub-hosted runners have no GPU; make this explicit for torch / onnxruntime.
+  CUDA_VISIBLE_DEVICES: ""
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  lint:
+    name: Ruff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      # Only the `dev` group (pytest + ruff), at the versions pinned in uv.lock.
+      - run: uv sync --locked --only-group dev
+      - run: uv run --no-sync ruff check --output-format=github .
+
+  python-unit:
+    name: Python unit tests (CPU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/sct-rs
+      # tests/unit/test_m7_ops_scripts.py runs ./ops/deploy_cloudflare.sh --check,
+      # which needs the Worker's node_modules.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/worker/package-lock.json
+      - name: Install CPU-only Python environment from uv.lock
+        run: ./ops/ci/sync_cpu_env.sh
+      - name: Build Rust SCT extension (edge_mtmc_sct_rs)
+        run: .venv/bin/maturin develop --release --uv -m crates/sct-rs/Cargo.toml
+        env:
+          VIRTUAL_ENV: ${{ github.workspace }}/.venv
+      - name: Install Worker dependencies
+        run: npm ci
+        working-directory: cloud/worker
+      - name: pytest tests/unit
+        run: .venv/bin/pytest tests/unit -m "not gpu" -ra -q
+
+  python-integration:
+    name: Python integration tests (NATS + Qdrant + MediaMTX)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Install ffmpeg (RTSP publisher for the walking-skeleton test)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Start NATS JetStream, Qdrant and MediaMTX
+        run: docker compose -p ci -f ops/docker-compose.yml --profile mtmc up -d --wait nats qdrant mediamtx
+      - name: Install CPU-only Python environment from uv.lock
+        run: ./ops/ci/sync_cpu_env.sh
+      # Both tests pytest.skip() when a service is unreachable, so fail loudly here
+      # instead of letting CI go green with skipped tests.
+      - name: Wait for services
+        run: |
+          for port in 4222 6333 8554; do
+            timeout 60 bash -c "until (echo > /dev/tcp/127.0.0.1/${port}) 2>/dev/null; do sleep 1; done"
+          done
+          timeout 60 bash -c 'until curl -fsS http://127.0.0.1:6333/readyz; do sleep 1; done'
+      # The M4 test needs a GPU + TensorRT engines; the M5/M6/M7 E2E tests need the
+      # Synthehicle dataset (data/ is not in git). Only the self-contained ones run here.
+      - name: pytest (self-contained integration tests)
+        run: >-
+          .venv/bin/pytest -m "not gpu" -ra -v
+          tests/integration/test_walking_skeleton.py
+          tests/integration/test_mtmc_qdrant_e2e.py
+      - name: Service logs
+        if: failure()
+        run: docker compose -p ci -f ops/docker-compose.yml --profile mtmc logs --no-color
+      - name: Stop services
+        if: always()
+        run: docker compose -p ci -f ops/docker-compose.yml --profile mtmc down -v
+
+  rust:
+    name: Rust (crates/sct-rs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/sct-rs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # pyo3's build script needs a Python interpreter.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/sct-rs
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  worker:
+    name: Cloudflare Worker (cloud/worker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloud/worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloud/worker/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
