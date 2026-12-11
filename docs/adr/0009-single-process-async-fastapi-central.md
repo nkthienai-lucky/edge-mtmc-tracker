@@ -26,9 +26,14 @@ from code.*
 
 Option 3.
 
-- `create_app(...)` is a factory: dependencies (store, gallery, database,
-  HTTP transports, clocks) are injectable, which is how the API unit tests run
-  the whole app in-process with fakes. `create_app_from_env()` builds the
+- `create_app(...)` is a factory. Dependencies with external I/O are
+  injectable: the `httpx` transports for webhooks, verifier, go2rtc, cloud
+  sync and OTLP, and the MTMC associator (and through it the gallery). Storage
+  is chosen by configuration (`sqlite_path=None` → `:memory:`,
+  `qdrant_url=None` → in-memory gallery); `TrackStore` and `WarmDatabase` are
+  always built inside the factory. This lets the API unit tests run the whole
+  app in-process without network services; tests that need a fake clock build
+  `TrackStore(clock_ms=...)` directly. `create_app_from_env()` builds the
   production instance.
 - `lifespan` starts, in order: a cleanup loop (TTL eviction, Qdrant
   reconciliation), the NATS consumer, then the webhook dispatcher, verifier,
