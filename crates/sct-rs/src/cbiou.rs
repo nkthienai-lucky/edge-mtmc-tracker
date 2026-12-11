@@ -135,8 +135,16 @@ fn pairwise_iou_extreme(boxes_a: &[[f64; 4]], boxes_b: &[[f64; 4]], beta: f64) -
             let abs_yb = b[1].abs().max(b[3].abs());
             let max_x = abs_xa.max(abs_xb);
             let max_y = abs_ya.max(abs_yb);
-            let scale_x = if max_x > LARGE_SIDE_THRESHOLD { max_x } else { 1.0 };
-            let scale_y = if max_y > LARGE_SIDE_THRESHOLD { max_y } else { 1.0 };
+            let scale_x = if max_x > LARGE_SIDE_THRESHOLD {
+                max_x
+            } else {
+                1.0
+            };
+            let scale_y = if max_y > LARGE_SIDE_THRESHOLD {
+                max_y
+            } else {
+                1.0
+            };
 
             let (ax1, ax2) = expand_scaled_axis(a[0] / scale_x, a[2] / scale_x, beta);
             let (bx1, bx2) = expand_scaled_axis(b[0] / scale_x, b[2] / scale_x, beta);
@@ -148,11 +156,7 @@ fn pairwise_iou_extreme(boxes_a: &[[f64; 4]], boxes_b: &[[f64; 4]], beta: f64) -
     out
 }
 
-pub(crate) fn compute_biou_core(
-    boxes_a: &[[f64; 4]],
-    boxes_b: &[[f64; 4]],
-    beta: f64,
-) -> Vec<f64> {
+pub(crate) fn compute_biou_core(boxes_a: &[[f64; 4]], boxes_b: &[[f64; 4]], beta: f64) -> Vec<f64> {
     let n = boxes_a.len();
     let m = boxes_b.len();
     if n == 0 || m == 0 {
@@ -292,7 +296,11 @@ pub fn linear_match(
         let b_val = biou[idx];
         let invalid = b_val <= 0.0 || b_val < min_biou_val || size_rejected[idx];
         invalid_mask[idx] = invalid;
-        cost[idx] = if invalid { DISALLOWED_COST } else { 1.0 - b_val };
+        cost[idx] = if invalid {
+            DISALLOWED_COST
+        } else {
+            1.0 - b_val
+        };
     }
 
     let pairs = lsap::solve(&cost, n, m)?;
@@ -338,10 +346,7 @@ mod tests {
 
     #[test]
     fn biou_handles_zero_area_inverted_and_extreme_coords() {
-        let degen = [
-            [10.0, 10.0, 10.0, 30.0],
-            [30.0, 30.0, 10.0, 10.0],
-        ];
+        let degen = [[10.0, 10.0, 10.0, 30.0], [30.0, 30.0, 10.0, 10.0]];
         let valid = [[0.0, 0.0, 50.0, 50.0]];
         let res = compute_biou_matrix(&degen, &valid, 0.85).unwrap();
         assert_eq!(res, vec![0.0, 0.0]);
@@ -385,9 +390,9 @@ mod tests {
             [200.0, 200.0, 220.0, 220.0],
         ];
         let b = [
-            [202.0, 200.0, 222.0, 220.0], // matches row 2
+            [202.0, 200.0, 222.0, 220.0],     // matches row 2
             [1000.0, 1000.0, 1020.0, 1020.0], // unmatched
-            [2.0, 0.0, 22.0, 20.0], // matches row 0
+            [2.0, 0.0, 22.0, 20.0],           // matches row 0
         ];
         let (matched, unm_r, unm_c) = linear_match(&a, &b, 0.0, 0.2, Some(2.5)).unwrap();
         assert_eq!(matched, vec![(0, 2), (2, 0)]);
