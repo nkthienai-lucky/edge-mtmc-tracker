@@ -7,14 +7,8 @@ use crate::kalman::{
 };
 
 pub const NUM_CANONICAL_CLASSES: usize = 6;
-pub const CANONICAL_NAMES: [&str; NUM_CANONICAL_CLASSES] = [
-    "person",
-    "bicycle",
-    "car",
-    "truck",
-    "bus",
-    "motorcycle",
-];
+pub const CANONICAL_NAMES: [&str; NUM_CANONICAL_CLASSES] =
+    ["person", "bicycle", "car", "truck", "bus", "motorcycle"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackLifecycle {
@@ -126,7 +120,11 @@ pub struct RustSCTCore {
     next_local_id: u64,
 }
 
-type StageMatchResult = (Vec<(Tracklet, FilteredDet)>, Vec<Tracklet>, Vec<FilteredDet>);
+type StageMatchResult = (
+    Vec<(Tracklet, FilteredDet)>,
+    Vec<Tracklet>,
+    Vec<FilteredDet>,
+);
 
 fn check_unit_range(val: f64, name: &str, min_inclusive: bool) -> Result<f64, String> {
     if !val.is_finite() {
@@ -173,11 +171,8 @@ fn validate_warp(warp: [[f64; 3]; 2]) -> Result<[[f64; 3]; 2], String> {
 impl RustSCTCore {
     pub fn new(cfg: TrackerConfig) -> Result<Self, String> {
         let conf_low = check_unit_range(cfg.conf_low, "conf_low", true)?;
-        let high_conf = check_unit_range(
-            cfg.high_conf_det_threshold,
-            "high_conf_det_threshold",
-            true,
-        )?;
+        let high_conf =
+            check_unit_range(cfg.high_conf_det_threshold, "high_conf_det_threshold", true)?;
         let act_thresh = check_unit_range(
             cfg.track_activation_threshold,
             "track_activation_threshold",
@@ -234,8 +229,11 @@ impl RustSCTCore {
             check_unit_range(cfg.stage2_iou_threshold, "stage2_iou_threshold", false)?;
         let stage3_iou_threshold =
             check_unit_range(cfg.stage3_iou_threshold, "stage3_iou_threshold", false)?;
-        let tentative_iou_threshold =
-            check_unit_range(cfg.tentative_iou_threshold, "tentative_iou_threshold", false)?;
+        let tentative_iou_threshold = check_unit_range(
+            cfg.tentative_iou_threshold,
+            "tentative_iou_threshold",
+            false,
+        )?;
         let occlusion_iou_threshold =
             check_unit_range(cfg.occlusion_iou_threshold, "occlusion_iou_threshold", true)?;
 
@@ -456,11 +454,15 @@ impl RustSCTCore {
         }
         for b in bboxes_xyxy {
             if !b.iter().all(|v| v.is_finite()) {
-                return Err("Detection xyxy, conf, and cls_id must contain finite values only".to_string());
+                return Err(
+                    "Detection xyxy, conf, and cls_id must contain finite values only".to_string(),
+                );
             }
         }
         if !scores.iter().all(|v| v.is_finite()) {
-            return Err("Detection xyxy, conf, and cls_id must contain finite values only".to_string());
+            return Err(
+                "Detection xyxy, conf, and cls_id must contain finite values only".to_string(),
+            );
         }
         let validated_warp = match warp_matrix {
             Some(w) => Some(validate_warp(w)?),

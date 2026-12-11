@@ -88,7 +88,9 @@ impl KalmanConfig {
 
 pub fn validate_damping(val: f64) -> Result<f64, String> {
     if !val.is_finite() {
-        return Err(format!("coasting_velocity_damping must be finite, got {val}"));
+        return Err(format!(
+            "coasting_velocity_damping must be finite, got {val}"
+        ));
     }
     if val <= 0.0 || val > 1.0 {
         return Err(format!(
@@ -357,7 +359,13 @@ impl KalmanEngine {
         Ok(Self { config })
     }
 
-    fn state_cov_diag(&self, w: f64, h: f64, pos_scale: f64, vel_scale: f64) -> Result<[[f64; 8]; 8], String> {
+    fn state_cov_diag(
+        &self,
+        w: f64,
+        h: f64,
+        pos_scale: f64,
+        vel_scale: f64,
+    ) -> Result<[[f64; 8]; 8], String> {
         let w_safe = w.max(MIN_BOX_SIZE);
         let h_safe = h.max(MIN_BOX_SIZE);
         let cfg = &self.config;
@@ -438,8 +446,7 @@ impl KalmanEngine {
         let mut fpft_plus_q = [[0.0_f64; 8]; 8];
         for i in 0..4 {
             for j in 0..4 {
-                fpft_plus_q[i][j] =
-                    cov[i][j] + cov[i + 4][j] + cov[i][j + 4] + cov[i + 4][j + 4];
+                fpft_plus_q[i][j] = cov[i][j] + cov[i + 4][j] + cov[i][j + 4] + cov[i + 4][j + 4];
                 fpft_plus_q[i][j + 4] = cov[i][j + 4] + cov[i + 4][j + 4];
                 fpft_plus_q[i + 4][j] = cov[i + 4][j] + cov[i + 4][j + 4];
                 fpft_plus_q[i + 4][j + 4] = cov[i + 4][j + 4];
@@ -512,7 +519,12 @@ impl KalmanEngine {
 
         let k_mat = solve_kalman_gain(s_mat, rhs);
 
-        let innov = [z[0] - mean[0], z[1] - mean[1], z[2] - mean[2], z[3] - mean[3]];
+        let innov = [
+            z[0] - mean[0],
+            z[1] - mean[1],
+            z[2] - mean[2],
+            z[3] - mean[3],
+        ];
         let mut x_post_raw = mean;
         for i in 0..8 {
             for j in 0..4 {
@@ -666,8 +678,12 @@ mod tests {
         assert_eq!(m1[0], 100.0);
         assert!(c1[0][0] > c0[0][0]);
 
-        let (m_high, _) = kf.update(m1, c1, [110.0, 155.0, 200.0, 100.0], 0.9).unwrap();
-        let (m_low, _) = kf.update(m1, c1, [110.0, 155.0, 200.0, 100.0], 0.2).unwrap();
+        let (m_high, _) = kf
+            .update(m1, c1, [110.0, 155.0, 200.0, 100.0], 0.9)
+            .unwrap();
+        let (m_low, _) = kf
+            .update(m1, c1, [110.0, 155.0, 200.0, 100.0], 0.2)
+            .unwrap();
         assert!((m_high[0] - 110.0).abs() < (m_low[0] - 110.0).abs());
     }
 

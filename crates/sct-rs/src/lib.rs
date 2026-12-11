@@ -37,7 +37,8 @@ fn is_bool_scalar(obj: &Bound<'_, PyAny>) -> bool {
     }
     let tp = obj.get_type();
     if let (Ok(mod_obj), Ok(name_obj)) = (tp.getattr("__module__"), tp.name()) {
-        if let (Ok(mod_str), Ok(name_str)) = (mod_obj.extract::<String>(), name_obj.extract::<String>())
+        if let (Ok(mod_str), Ok(name_str)) =
+            (mod_obj.extract::<String>(), name_obj.extract::<String>())
         {
             if mod_str == "numpy" && (name_str == "bool" || name_str == "bool_") {
                 return true;
@@ -86,7 +87,11 @@ fn has_bool_element(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     }
     // Generic non-string Sequence (e.g., range, memoryview)
     if let Ok(seq) = obj.cast::<PySequence>() {
-        let type_name = obj.get_type().name().map(|s| s.to_string()).unwrap_or_default();
+        let type_name = obj
+            .get_type()
+            .name()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         if type_name == "range" || type_name == "memoryview" {
             return Ok(false);
         }
@@ -144,9 +149,7 @@ fn extract_i64_strict(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<i64> {
             )));
         }
         if fv < (i64::MIN as f64) || fv >= I64_MAX_BOUND_F64 {
-            return Err(PyValueError::new_err(format!(
-                "{name} is out of i64 range"
-            )));
+            return Err(PyValueError::new_err(format!("{name} is out of i64 range")));
         }
         return Ok(fv as i64);
     }
@@ -228,14 +231,16 @@ fn to_f64_ndarray<'py>(
     let np = py.import("numpy")?;
     let float64_dt = np.getattr("float64")?;
     let arr_any = np.call_method1("asarray", (obj, float64_dt))?;
-    arr_any.extract::<PyReadonlyArray2<'py, f64>>().map_err(|_| {
-        let shape_str = arr_any
-            .getattr("shape")
-            .and_then(|s| s.str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        PyValueError::new_err(format!("{name} must have shape (N, 4), got {shape_str}"))
-    })
+    arr_any
+        .extract::<PyReadonlyArray2<'py, f64>>()
+        .map_err(|_| {
+            let shape_str = arr_any
+                .getattr("shape")
+                .and_then(|s| s.str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            PyValueError::new_err(format!("{name} must have shape (N, 4), got {shape_str}"))
+        })
 }
 
 fn extract_boxes_nx4(
@@ -344,14 +349,16 @@ fn extract_1d_f64(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResul
     let np = py.import("numpy")?;
     let float64_dt = np.getattr("float64")?;
     let arr_any = np.call_method1("asarray", (obj, float64_dt))?;
-    let arr = arr_any.extract::<PyReadonlyArray1<'_, f64>>().map_err(|_| {
-        let shape_str = arr_any
-            .getattr("shape")
-            .and_then(|s| s.str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|_| "unknown".to_string());
-        PyValueError::new_err(format!("{name} must be 1D, got {shape_str}"))
-    })?;
+    let arr = arr_any
+        .extract::<PyReadonlyArray1<'_, f64>>()
+        .map_err(|_| {
+            let shape_str = arr_any
+                .getattr("shape")
+                .and_then(|s| s.str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|_| "unknown".to_string());
+            PyValueError::new_err(format!("{name} must be 1D, got {shape_str}"))
+        })?;
     let mut out = Vec::with_capacity(arr.len());
     for &v in arr.as_array().iter() {
         if !v.is_finite() {
@@ -386,11 +393,7 @@ fn extract_vec8(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<
     Ok([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
 }
 
-fn extract_mat_2x3(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    name: &str,
-) -> PyResult<[[f64; 3]; 2]> {
+fn extract_mat_2x3(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<[[f64; 3]; 2]> {
     let arr = if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
         a
     } else {
@@ -402,9 +405,9 @@ fn extract_mat_2x3(
         let np = py.import("numpy")?;
         let float64_dt = np.getattr("float64")?;
         let arr_any = np.call_method1("asarray", (obj, float64_dt))?;
-        arr_any.extract::<PyReadonlyArray2<'_, f64>>().map_err(|_| {
-            PyValueError::new_err(format!("{name} must have shape (2, 3)"))
-        })?
+        arr_any
+            .extract::<PyReadonlyArray2<'_, f64>>()
+            .map_err(|_| PyValueError::new_err(format!("{name} must have shape (2, 3)")))?
     };
     if arr.shape() != [2, 3] {
         return Err(PyValueError::new_err(format!(
@@ -429,11 +432,7 @@ fn extract_mat_2x3(
     Ok(out)
 }
 
-fn extract_cov_8x8(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    name: &str,
-) -> PyResult<[[f64; 8]; 8]> {
+fn extract_cov_8x8(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<[[f64; 8]; 8]> {
     let arr = if let Ok(a) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
         a
     } else {
@@ -445,9 +444,9 @@ fn extract_cov_8x8(
         let np = py.import("numpy")?;
         let float64_dt = np.getattr("float64")?;
         let arr_any = np.call_method1("asarray", (obj, float64_dt))?;
-        arr_any.extract::<PyReadonlyArray2<'_, f64>>().map_err(|_| {
-            PyValueError::new_err(format!("{name} must have shape (8, 8)"))
-        })?
+        arr_any
+            .extract::<PyReadonlyArray2<'_, f64>>()
+            .map_err(|_| PyValueError::new_err(format!("{name} must have shape (8, 8)")))?
     };
     if arr.shape() != [8, 8] {
         return Err(PyValueError::new_err(format!(
@@ -511,9 +510,9 @@ fn extract_cls_ids(
     let np = py.import("numpy")?;
     let float64_dt = np.getattr("float64")?;
     let arr_any = np.call_method1("asarray", (obj, float64_dt))?;
-    let arr = arr_any.extract::<PyReadonlyArray1<'_, f64>>().map_err(|_| {
-        PyValueError::new_err(format!("{name} must be a 1D array"))
-    })?;
+    let arr = arr_any
+        .extract::<PyReadonlyArray1<'_, f64>>()
+        .map_err(|_| PyValueError::new_err(format!("{name} must be a 1D array")))?;
     let mut out = Vec::with_capacity(arr.len());
     for &fv in arr.as_array().iter() {
         if !fv.is_finite() {
@@ -557,8 +556,8 @@ fn compute_iou_matrix<'py>(
     let n = a.len();
     let m = b.len();
     let data = cbiou::compute_iou_matrix(&a, &b).map_err(PyValueError::new_err)?;
-    let arr = Array2::from_shape_vec((n, m), data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let arr =
+        Array2::from_shape_vec((n, m), data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
 }
 
@@ -575,8 +574,8 @@ fn compute_biou_matrix<'py>(
     let n = a.len();
     let m = b.len();
     let data = cbiou::compute_biou_matrix(&a, &b, beta.0).map_err(PyValueError::new_err)?;
-    let arr = Array2::from_shape_vec((n, m), data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let arr =
+        Array2::from_shape_vec((n, m), data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
 }
 
@@ -593,8 +592,8 @@ fn compute_size_ratio_rejection<'py>(
     let m = b.len();
     let data = cbiou::compute_size_ratio_rejection(&a, &b, size_ratio_max.0)
         .map_err(PyValueError::new_err)?;
-    let arr = Array2::from_shape_vec((n, m), data)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let arr =
+        Array2::from_shape_vec((n, m), data).map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(arr.into_pyarray(py))
 }
 
@@ -610,8 +609,7 @@ fn linear_match<'py>(
 ) -> PyResult<PyMatchOutput> {
     let a = extract_boxes_nx4(py, boxes_a, "boxes_a")?;
     let b = extract_boxes_nx4(py, boxes_b, "boxes_b")?;
-    cbiou::linear_match(&a, &b, beta.0, min_biou.0, size_ratio_max.0)
-        .map_err(PyValueError::new_err)
+    cbiou::linear_match(&a, &b, beta.0, min_biou.0, size_ratio_max.0).map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
@@ -624,8 +622,7 @@ fn warp_kalman_state<'py>(
     let m = extract_vec8(py, mean, "mean")?;
     let c = extract_cov_8x8(py, cov, "cov")?;
     let w = extract_mat_2x3(py, warp_matrix, "warp_matrix")?;
-    let (m_out, c_out) =
-        kalman::warp_kalman_state(m, c, w).map_err(PyValueError::new_err)?;
+    let (m_out, c_out) = kalman::warp_kalman_state(m, c, w).map_err(PyValueError::new_err)?;
     mean_cov_to_py(py, m_out, c_out)
 }
 

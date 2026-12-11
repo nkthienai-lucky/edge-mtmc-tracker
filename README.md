@@ -1,5 +1,7 @@
 # Edge-MTMC-Tracker
 
+[![CI](https://github.com/nkthienai-lucky/edge-mtmc-tracker/actions/workflows/ci.yml/badge.svg)](https://github.com/nkthienai-lucky/edge-mtmc-tracker/actions/workflows/ci.yml)
+
 **Edge-Cloud Multi-Camera Multi-Target Tracking (MTMC) & Smart City Video Analytics**
 
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue) ![FastAPI](https://img.shields.io/badge/FastAPI-async-009688) ![Rust PyO3](https://img.shields.io/badge/rust-PyO3-orange) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)

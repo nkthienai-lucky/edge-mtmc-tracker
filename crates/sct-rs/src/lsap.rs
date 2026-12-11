@@ -173,6 +173,7 @@ mod tests {
         assert_eq!(solve(&m2, 3, 3).unwrap(), vec![(0, 0), (1, 1), (2, 2)]);
 
         // 4x4 diagonal blocked returns [(0, 1), (1, 0), (2, 3), (3, 2)].
+        #[rustfmt::skip]
         let m4 = [
             1e6, 1.0, 1.0, 1.0,
             1.0, 1e6, 1.0, 1.0,
@@ -196,6 +197,7 @@ mod tests {
         assert_eq!(solve(&m2x3, 2, 3).unwrap(), vec![(0, 0), (1, 1)]);
 
         // 4x2 with clear optimum on rows 1 and 3
+        #[rustfmt::skip]
         let m4x2 = [
             10.0, 10.0,
             0.2, 5.0,
@@ -205,6 +207,7 @@ mod tests {
         assert_eq!(solve(&m4x2, 4, 2).unwrap(), vec![(1, 0), (3, 1)]);
 
         // 2x4 with clear optimum on cols 2 and 0
+        #[rustfmt::skip]
         let m2x4 = [
             10.0, 10.0, 0.1, 10.0,
             0.2, 10.0, 10.0, 10.0,
