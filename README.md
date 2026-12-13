@@ -14,7 +14,7 @@ Edge workers track vehicles and people in each camera on a local GPU and send on
 
 **Architecture**
 
-- **Edge worker** (`edge/`, Python + CUDA): FFmpeg NVDEC decoding → YOLO11 detector in TensorRT FP16 → single-camera tracker (Python, or the Rust/PyO3 core in `crates/sct-rs/`) → quality-gated Re-ID embeddings.
+- **Edge worker** (`edge/`, Python + CUDA): FFmpeg NVDEC decoding → YOLO11 detector in TensorRT FP16 → single-camera tracker (Python, or the Rust/PyO3 core in `cv-edge-sdk` / `cv_edge_sdk_rs`) → quality-gated Re-ID embeddings.
 - **Transport:** NATS JetStream carries JSON events; no video on the bus. The central server fetches single JPEG crops from the edge over HTTP only when it needs one.
 - **Central server** (`central/`, FastAPI, CPU Docker image): NATS consumer, cross-camera association backed by Qdrant, rule engine, SQLite store, REST + WebSocket API, Prometheus metrics and a browser map UI.
 - **Optional cloud mirror** (`cloud/worker/`, TypeScript): Cloudflare Worker with D1 and Vectorize that receives HMAC-signed events from the central server.
@@ -50,7 +50,8 @@ Tests (Python 3.12 via uv; `uv sync` downloads the CUDA builds of PyTorch and Te
 
 ```bash
 uv sync --extra rust
-.venv/bin/maturin develop --release -m crates/sct-rs/Cargo.toml
+# Optional Rust acceleration (cv_edge_sdk_rs) from cv-edge-sdk:
+# uvx --from 'maturin>=1.7,<2.0' maturin build --release -m ../cv-edge-sdk/crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/sdk_wheels && uv pip install --reinstall /tmp/sdk_wheels/*.whl
 .venv/bin/pytest tests/unit -q
 ```
 
@@ -67,9 +68,9 @@ The full GPU pipeline (TensorRT engine export, 4-camera live demo, benchmarks) i
 ## Quickstart (M1–M7)
 
 ```bash
-# 1. Cài đặt môi trường Python 3.12 qua uv, build Rust PyO3 SCT (`edge_mtmc_sct_rs`) & chạy unit tests
+# 1. Cài đặt môi trường Python 3.12 qua uv, cài `cv_edge_sdk_rs` (từ `cv-edge-sdk`) & chạy unit tests
 uv sync --extra rust
-PATH="$HOME/.cargo/bin:$PATH" .venv/bin/maturin develop --release -m crates/sct-rs/Cargo.toml
+PATH="$HOME/.cargo/bin:$PATH" uvx --from 'maturin>=1.7,<2.0' maturin build --release -m ../cv-edge-sdk/crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/sdk_wheels && uv pip install --reinstall /tmp/sdk_wheels/*.whl
 .venv/bin/pytest tests/unit -q
 
 # 2. Chạy trọn gói Live Demo 4 luồng (MediaMTX + go2rtc + NATS + Qdrant + Central + EdgeWorker Rust SCT)

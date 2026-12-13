@@ -495,7 +495,7 @@ def test_clamp_uniformity_and_validation_rejects_bool_and_bad_bounds() -> None:
             imported_roots.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imported_roots.add(node.module.split(".")[0])
-    assert imported_roots <= {"__future__", "dataclasses", "math", "numpy"}
+    assert imported_roots <= {"__future__", "cv_edge_sdk", "dataclasses", "math", "numpy"}
 
 
 def test_kalman_hardening_bool_negative_zero_damping_override_det_and_overflow(

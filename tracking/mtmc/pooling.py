@@ -1,4 +1,4 @@
-"""Tracklet embedding pooling with numerically stable quality-weighted softmax."""
+"""Tracklet embedding pooling delegating to cv_edge_sdk.reid.pooling."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ from collections.abc import Sequence
 from typing import Any, Literal
 
 import numpy as np
+from cv_edge_sdk.observability import AppError as SdkAppError
+from cv_edge_sdk.reid.pooling import WeightedQualityPooler
 
-from common.errors import AppError, ErrorCode
+from common.errors import P1_ERROR_REGISTRY, wrap_sdk_error
 
 
 def _validate_positive_int(value: Any, name: str) -> int:
@@ -50,116 +52,21 @@ class QualityWeightedPooler:
             None if max_samples is None else _validate_positive_int(max_samples, "max_samples")
         )
 
-    def _coerce_inputs(
-        self,
-        embeddings: Sequence[np.ndarray] | np.ndarray,
-        qualities: Sequence[float] | np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if isinstance(embeddings, np.ndarray):
-            if embeddings.dtype == bool or embeddings.ndim != 2:
-                raise AppError(
-                    ErrorCode.CV_MTMC_001,
-                    f"Expected 2D numeric embeddings (N, {self.expected_dim}), "
-                    f"got shape {embeddings.shape} dtype={embeddings.dtype}",
-                )
-            emb_arr = embeddings.astype(np.float64, copy=False)
-        else:
-            if len(embeddings) == 0:
-                raise AppError(
-                    ErrorCode.CV_MTMC_001,
-                    "Cannot pool an empty sequence of embeddings.",
-                )
-            rows: list[np.ndarray] = []
-            for idx, item in enumerate(embeddings):
-                arr = np.asarray(item)
-                if arr.dtype == bool or arr.ndim != 1 or arr.shape[0] != self.expected_dim:
-                    raise AppError(
-                        ErrorCode.CV_MTMC_001,
-                        f"Embedding at index {idx} has invalid shape {arr.shape} "
-                        f"(expected ({self.expected_dim},))",
-                    )
-                rows.append(arr.astype(np.float64, copy=False))
-            emb_arr = np.stack(rows, axis=0)
-
-        n_samples = emb_arr.shape[0]
-        if n_samples == 0 or emb_arr.shape[1] != self.expected_dim:
-            raise AppError(
-                ErrorCode.CV_MTMC_001,
-                f"Expected embeddings of shape (N>=1, {self.expected_dim}), got {emb_arr.shape}",
-            )
-
-        if isinstance(qualities, np.ndarray):
-            qual_raw = qualities
-        elif isinstance(qualities, Sequence) and not isinstance(qualities, (str, bytes)):
-            if any(isinstance(q, (bool, np.bool_)) for q in qualities):
-                raise AppError(ErrorCode.CV_MTMC_001, "Qualities must not contain bool values.")
-            qual_raw = np.asarray(qualities)
-        else:
-            raise AppError(
-                ErrorCode.CV_MTMC_001,
-                f"Qualities must be a sequence or ndarray, got {type(qualities).__name__}",
-            )
-        if qual_raw.dtype == bool or not np.issubdtype(qual_raw.dtype, np.number):
-            raise AppError(
-                ErrorCode.CV_MTMC_001,
-                f"Qualities must be numeric, got dtype {qual_raw.dtype}",
-            )
-        qual_arr = qual_raw.astype(np.float64, copy=False)
-        if qual_arr.ndim != 1 or qual_arr.shape[0] != n_samples:
-            raise AppError(
-                ErrorCode.CV_MTMC_001,
-                f"Expected {n_samples} scalar quality scores, got shape {qual_arr.shape}",
-            )
-
-        if not np.isfinite(emb_arr).all():
-            raise AppError(ErrorCode.CV_MTMC_001, "Embeddings contain NaN or Inf values.")
-        if not np.isfinite(qual_arr).all():
-            raise AppError(ErrorCode.CV_MTMC_001, "Quality scores contain NaN or Inf values.")
-
-        return emb_arr, qual_arr
-
     def pool(
         self,
         embeddings: Sequence[np.ndarray] | np.ndarray,
         qualities: Sequence[float] | np.ndarray,
     ) -> np.ndarray:
         """Pool ``(N, D)`` embeddings into a single L2-normalized ``float32`` vector."""
-        emb_arr, qual_arr = self._coerce_inputs(embeddings, qualities)
-
-        if self.max_samples is not None and emb_arr.shape[0] > self.max_samples:
-            if self.mode == "quality_weighted":
-                keep_idx = np.argsort(qual_arr, kind="stable")[-self.max_samples :]
-                emb_arr = emb_arr[keep_idx]
-                qual_arr = qual_arr[keep_idx]
-            else:
-                emb_arr = emb_arr[-self.max_samples :]
-                qual_arr = qual_arr[-self.max_samples :]
-
-        if self.mode == "uniform_mean":
-            pooled_raw = np.mean(emb_arr, axis=0)
-        else:
-            q_max = float(np.max(qual_arr))
-            exp_weights = np.exp(self.gamma * (qual_arr - q_max))
-            denom = float(np.sum(exp_weights))
-            if not math.isfinite(denom) or denom <= 0.0:
-                raise AppError(
-                    ErrorCode.CV_MTMC_001,
-                    f"Invalid softmax denominator {denom!r} during embedding pooling.",
-                )
-            weights = exp_weights / denom
-            pooled_raw = weights @ emb_arr
-
-        if not np.isfinite(pooled_raw).all():
-            raise AppError(ErrorCode.CV_MTMC_001, "Pooled embedding contains NaN or Inf.")
-
-        norm = float(np.linalg.norm(pooled_raw))
-        if not math.isfinite(norm) or norm < 1e-6:
-            raise AppError(
-                ErrorCode.CV_MTMC_001,
-                f"Pooled embedding norm {norm!r} is below 1e-6 (zero/canceling vectors).",
+        try:
+            return WeightedQualityPooler.pool(
+                embeddings,
+                qualities,
+                mode=self.mode,
+                gamma=self.gamma,
+                expected_dim=self.expected_dim,
+                max_samples=self.max_samples,
+                registry=P1_ERROR_REGISTRY,
             )
-
-        unit = (pooled_raw / norm).astype(np.float32)
-        if not np.isfinite(unit).all():
-            raise AppError(ErrorCode.CV_MTMC_001, "Normalized float32 embedding is non-finite.")
-        return unit
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc

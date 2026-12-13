@@ -374,4 +374,12 @@ def test_cbiou_strict_ast_import_allowlist() -> None:
             imported_roots.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imported_roots.add(node.module.split(".")[0])
-    assert imported_roots <= {"__future__", "collections", "math", "numpy", "scipy", "typing"}
+    assert imported_roots <= {
+        "__future__",
+        "collections",
+        "cv_edge_sdk",
+        "math",
+        "numpy",
+        "scipy",
+        "typing",
+    }

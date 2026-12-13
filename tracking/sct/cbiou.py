@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from cv_edge_sdk.tracking.cbiou import compute_biou_matrix as _sdk_compute_biou_matrix
 from scipy.optimize import linear_sum_assignment
 
 _DISALLOWED_COST: float = 1e6
@@ -90,18 +91,6 @@ def _extract_safe_wh(boxes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return w, h
 
 
-def _expand_boxes(boxes: np.ndarray, beta: float) -> np.ndarray:
-    """Expand boxes symmetrically around their centers without boundary clipping."""
-    if beta == 0.0:
-        return boxes
-    w, h = _extract_safe_wh(boxes)
-    xc = boxes[:, 0] + 0.5 * (boxes[:, 2] - boxes[:, 0])
-    yc = boxes[:, 1] + 0.5 * (boxes[:, 3] - boxes[:, 1])
-    half_w = 0.5 * w * (1.0 + beta)
-    half_h = 0.5 * h * (1.0 + beta)
-    return np.stack((xc - half_w, yc - half_h, xc + half_w, yc + half_h), axis=1)
-
-
 def _pairwise_iou_from_axes(
     ax1: np.ndarray,
     ay1: np.ndarray,
@@ -175,31 +164,14 @@ def _pairwise_iou_extreme(
     return _pairwise_iou_from_axes(ax1, ay1, ax2, ay2, bx1, by1, bx2, by2)
 
 
-def _pairwise_iou(boxes_a: np.ndarray, boxes_b: np.ndarray) -> np.ndarray:
-    """Compute pairwise IoU matrix of shape (N, M) safely for zero-area/extreme boxes."""
-    if (
-        float(np.max(np.abs(boxes_a))) > _LARGE_SIDE_THRESHOLD
-        or float(np.max(np.abs(boxes_b))) > _LARGE_SIDE_THRESHOLD
-    ):
-        return _pairwise_iou_extreme(boxes_a, boxes_b, beta=0.0)
-    return _pairwise_iou_from_axes(
-        boxes_a[:, None, 0],
-        boxes_a[:, None, 1],
-        boxes_a[:, None, 2],
-        boxes_a[:, None, 3],
-        boxes_b[None, :, 0],
-        boxes_b[None, :, 1],
-        boxes_b[None, :, 2],
-        boxes_b[None, :, 3],
-    )
-
-
 def _compute_biou_core(boxes_a: np.ndarray, boxes_b: np.ndarray, beta: float) -> np.ndarray:
     """Compute pairwise BIoU without coordinate or area overflow."""
     max_coord = max(float(np.max(np.abs(boxes_a))), float(np.max(np.abs(boxes_b))))
-    if max_coord > _LARGE_SIDE_THRESHOLD or (beta > 0.0 and max_coord > _LARGE_SIDE_THRESHOLD / (1.0 + beta)):
+    if max_coord > _LARGE_SIDE_THRESHOLD or (
+        beta > 0.0 and max_coord > _LARGE_SIDE_THRESHOLD / (1.0 + beta)
+    ):
         return _pairwise_iou_extreme(boxes_a, boxes_b, beta=beta)
-    return _pairwise_iou(_expand_boxes(boxes_a, beta), _expand_boxes(boxes_b, beta))
+    return _sdk_compute_biou_matrix(boxes_a, boxes_b, beta=beta, expand_mode="half")
 
 
 def _size_ratio_rejection_core(

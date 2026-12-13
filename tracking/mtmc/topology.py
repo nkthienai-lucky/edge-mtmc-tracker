@@ -10,8 +10,10 @@ from typing import Any
 
 import numpy as np
 import yaml
+from cv_edge_sdk.reid.topology import CameraCalib as SdkCameraCalib
+from cv_edge_sdk.reid.topology import CameraProjector
 
-from common.errors import AppError, ErrorCode
+from common.errors import P1_ERROR_REGISTRY, AppError, ErrorCode
 from tracking.types import CANONICAL_ID_TO_NAME
 
 _VEHICLE_COMPATIBLE_GROUP: frozenset[str] = frozenset({"car", "truck", "bus"})
@@ -194,6 +196,7 @@ class CameraTopology:
         self._edges: dict[tuple[str, str], TransitionEdge] = {
             (edge.from_cam, edge.to_cam): edge for edge in transition_edges
         }
+        self._projectors: dict[str, CameraProjector] = {}
 
     @property
     def cameras(self) -> Mapping[str, CameraCalib]:
@@ -510,36 +513,30 @@ class CameraTopology:
             return None
 
         hom = calib.homography_3x3 @ np.array([u, v, 1.0], dtype=np.float64)
-        x_hom, y_hom, w_hom = float(hom[0]), float(hom[1]), float(hom[2])
-
-        # Step 1: parallel/horizon ray check before dividing by w_hom.
+        w_hom = float(hom[2])
+        # Step 1: preserve exact P1 raw _MIN_W_HOM parallel/horizon check before CameraProjector.
         if not math.isfinite(w_hom) or abs(w_hom) < _MIN_W_HOM:
             return None
 
-        x_w = x_hom / w_hom
-        y_w = y_hom / w_hom
-        if not (math.isfinite(x_w) and math.isfinite(y_w)):
-            return None
-
-        # Step 2: behind-camera intersection guard via CARLA extrinsic matrix.
-        if calib.extrinsic_matrix is not None:
-            e_mat = calib.extrinsic_matrix
-            x_fwd = float(
-                (e_mat[0, 0] * x_w)
-                + (e_mat[0, 1] * y_w)
-                + (e_mat[0, 2] * calib.ground_z0)
-                + e_mat[0, 3]
+        projector = self._projectors.get(cam_id)
+        if projector is None:
+            sdk_calib = SdkCameraCalib(
+                camera_id=cam_id,
+                image_wh=(0, 0),
+                homography_3x3=calib.homography_3x3,
+                extrinsic_matrix=calib.extrinsic_matrix,
+                ground_z0=calib.ground_z0,
+                cam_origin_xyz=calib.cam_origin_xyz,
+                max_world_dist_m=(
+                    calib.max_world_dist_m if calib.cam_origin_xyz is not None else float("inf")
+                ),
+                max_meters_per_pixel=None,
+                distance_2d=True,
             )
-            if not math.isfinite(x_fwd) or x_fwd <= 0.0:
-                return None
+            projector = CameraProjector(sdk_calib, registry=P1_ERROR_REGISTRY)
+            self._projectors[cam_id] = projector
 
-        # Step 3: 2D world distance bound from camera origin.
-        if calib.cam_origin_xyz is not None:
-            dist = math.hypot(x_w - calib.cam_origin_xyz[0], y_w - calib.cam_origin_xyz[1])
-            if not math.isfinite(dist) or dist > calib.max_world_dist_m:
-                return None
-
-        return (x_w, y_w)
+        return projector.project_point((u, v))
 
     def allowed_next_cameras(
         self,

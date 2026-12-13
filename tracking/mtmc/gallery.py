@@ -13,11 +13,17 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from cv_edge_sdk.observability import AppError as SdkAppError
+from cv_edge_sdk.reid.gallery import (
+    VectorGallery as SdkVectorGallery,
+)
+from cv_edge_sdk.reid.gallery import (
+    validate_and_normalize_embedding as _sdk_validate_and_normalize_embedding,
+)
 
-from common.errors import AppError, ErrorCode
+from common.errors import P1_ERROR_REGISTRY, ErrorCode, wrap_sdk_error
 from common.logging import StructuredLogger
 
-_MIN_VECTOR_NORM = 1e-6
 _QDRANT_BATCH_SIZE = 64
 _MAX_RECONCILE_ATTEMPTS = 16
 _DEFAULT_PAYLOAD_INDEXES: tuple[tuple[str, str], ...] = (
@@ -54,27 +60,14 @@ def _validate_positive_float(value: Any, name: str) -> float:
 
 
 def _normalize_embedding(vec: np.ndarray, expected_dim: int) -> np.ndarray:
-    arr = np.asarray(vec)
-    if arr.dtype == bool or not np.issubdtype(arr.dtype, np.number):
-        raise AppError(ErrorCode.CV_MTMC_001, f"Embedding must be numeric, got dtype {arr.dtype}.")
-    if arr.ndim != 1 or arr.shape[0] != expected_dim:
-        raise AppError(
-            ErrorCode.CV_MTMC_001,
-            f"Expected 1D embedding of length {expected_dim}, got shape {arr.shape}.",
+    try:
+        return _sdk_validate_and_normalize_embedding(
+            vec,
+            expected_dim,
+            registry=P1_ERROR_REGISTRY,
         )
-    vec64 = arr.astype(np.float64, copy=False)
-    if not np.isfinite(vec64).all():
-        raise AppError(ErrorCode.CV_MTMC_001, "Embedding contains NaN or Inf values.")
-    norm = float(np.linalg.norm(vec64))
-    if not math.isfinite(norm) or norm < _MIN_VECTOR_NORM:
-        raise AppError(
-            ErrorCode.CV_MTMC_001,
-            f"Embedding norm {norm!r} is below {_MIN_VECTOR_NORM}.",
-        )
-    unit = (vec64 / norm).astype(np.float32)
-    if not np.isfinite(unit).all():
-        raise AppError(ErrorCode.CV_MTMC_001, "Normalized embedding is non-finite.")
-    return unit
+    except SdkAppError as exc:
+        raise wrap_sdk_error(exc) from exc
 
 
 def _normalize_cls(name: str) -> str:
@@ -194,6 +187,11 @@ class InMemoryVectorGallery(VectorGallery):
         self.embedding_dim = _validate_positive_int(embedding_dim, "embedding_dim")
         self._lock = threading.RLock()
         self._entries: dict[str, GalleryEntry] = {}
+        self._sdk = SdkVectorGallery(
+            dim=self.embedding_dim,
+            part_layout="half_split",
+            registry=P1_ERROR_REGISTRY,
+        )
 
     @property
     def is_healthy(self) -> bool:
@@ -214,6 +212,18 @@ class InMemoryVectorGallery(VectorGallery):
         """Validate, L2-normalize, and store a ``GalleryEntry`` by instance UID."""
         normalized = _normalize_gallery_entry(entry, self.embedding_dim)
         with self._lock:
+            try:
+                self._sdk.upsert(
+                    normalized.tracklet_instance_uid,
+                    normalized.global_id,
+                    normalized.cam_id,
+                    normalized.cls_name,
+                    normalized.start_ts_ms,
+                    normalized.end_ts_ms,
+                    normalized.embedding,
+                )
+            except SdkAppError as exc:
+                raise wrap_sdk_error(exc) from exc
             self._entries[normalized.tracklet_instance_uid] = normalized
 
     def search(
@@ -227,7 +237,7 @@ class InMemoryVectorGallery(VectorGallery):
         until_ms: int | None = None,
         exclude_instance_uids: Sequence[str] | AbstractSet[str] | None = None,
     ) -> list[GalleryHit]:
-        """Run exact cosine similarity search with metadata filters."""
+        """Run exact cosine similarity search with metadata filters via cv_edge_sdk."""
         q_norm = _normalize_embedding(query_vec, self.embedding_dim)
         if top_k <= 0:
             return []
@@ -236,26 +246,33 @@ class InMemoryVectorGallery(VectorGallery):
         if cam_ids is not None and len(cam_ids) == 0:
             return []
 
-        cls_filter = {_normalize_cls(c) for c in cls_names} if cls_names is not None else None
-        cam_filter = set(cam_ids) if cam_ids is not None else None
-        excl_filter = set(exclude_instance_uids) if exclude_instance_uids is not None else None
+        allowed_classes = (
+            sorted({_normalize_cls(c) for c in cls_names}) if cls_names is not None else None
+        )
+        allowed_cameras = sorted(set(cam_ids)) if cam_ids is not None else None
+        excl_uids = sorted(set(exclude_instance_uids)) if exclude_instance_uids is not None else None
 
         with self._lock:
-            snapshot = list(self._entries.values())
+            snapshot_map = dict(self._entries)
+            try:
+                sdk_hits = self._sdk.search(
+                    q_norm,
+                    top_k=int(top_k),
+                    allowed_classes=allowed_classes,
+                    allowed_camera_ids=allowed_cameras,
+                    exclude_uids=excl_uids,
+                    min_t_ms=since_ms,
+                    max_t_ms=until_ms,
+                    min_sim=-1.0,
+                )
+            except SdkAppError as exc:
+                raise wrap_sdk_error(exc) from exc
 
         hits: list[GalleryHit] = []
-        for entry in snapshot:
-            if excl_filter is not None and entry.tracklet_instance_uid in excl_filter:
+        for hit in sdk_hits:
+            entry = snapshot_map.get(hit.uid)
+            if entry is None:
                 continue
-            if cam_filter is not None and entry.cam_id not in cam_filter:
-                continue
-            if cls_filter is not None and entry.cls_name not in cls_filter:
-                continue
-            if since_ms is not None and entry.end_ts_ms < since_ms:
-                continue
-            if until_ms is not None and entry.start_ts_ms > until_ms:
-                continue
-            score = float(np.clip(np.dot(entry.embedding, q_norm), -1.0, 1.0))
             hits.append(
                 GalleryHit(
                     tracklet_instance_uid=entry.tracklet_instance_uid,
@@ -269,12 +286,10 @@ class InMemoryVectorGallery(VectorGallery):
                     received_ms=entry.received_ms,
                     best_quality=entry.best_quality,
                     is_occluded=entry.is_occluded,
-                    score=score,
+                    score=float(max(-1.0, min(1.0, hit.sim))),
                 )
             )
-
-        hits.sort(key=lambda h: (-h.score, h.tracklet_instance_uid))
-        return hits[:top_k]
+        return hits
 
     def delete_by_instance_uids(self, uids: Sequence[str]) -> None:
         """Delete any matching instance UIDs from memory."""
@@ -283,6 +298,7 @@ class InMemoryVectorGallery(VectorGallery):
         with self._lock:
             for uid in uids:
                 self._entries.pop(uid, None)
+            self._sdk.delete_by_uids(uids)
 
     def rebind_global_id(
         self,
@@ -296,12 +312,13 @@ class InMemoryVectorGallery(VectorGallery):
         uid_filter = set(point_uids) if point_uids is not None else None
         updated = 0
         with self._lock:
+            rebind_all = uid_filter is None
             for uid, entry in list(self._entries.items()):
                 if uid_filter is not None and uid not in uid_filter:
                     continue
                 if entry.global_id != source_gid:
                     continue
-                self._entries[uid] = GalleryEntry(
+                new_entry = GalleryEntry(
                     tracklet_instance_uid=entry.tracklet_instance_uid,
                     tracklet_key=entry.tracklet_key,
                     global_id=target_gid,
@@ -315,13 +332,30 @@ class InMemoryVectorGallery(VectorGallery):
                     is_occluded=entry.is_occluded,
                     embedding=entry.embedding,
                 )
+                if not rebind_all:
+                    try:
+                        self._sdk.upsert(
+                            new_entry.tracklet_instance_uid,
+                            new_entry.global_id,
+                            new_entry.cam_id,
+                            new_entry.cls_name,
+                            new_entry.start_ts_ms,
+                            new_entry.end_ts_ms,
+                            new_entry.embedding,
+                        )
+                    except SdkAppError as exc:
+                        raise wrap_sdk_error(exc) from exc
+                self._entries[uid] = new_entry
                 updated += 1
+            if rebind_all and updated > 0:
+                self._sdk.rebind_global_id(source_gid, target_gid)
         return updated
 
     def clear(self) -> None:
         """Clear all stored entries."""
         with self._lock:
             self._entries.clear()
+            self._sdk.clear()
 
 
 class QdrantVectorGallery(VectorGallery):

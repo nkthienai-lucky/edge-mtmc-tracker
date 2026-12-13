@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from common.errors import AppError, ErrorCode
+from cv_edge_sdk.observability import AppError as SdkAppError
+from cv_edge_sdk.runtime import SQLiteWalConnection
+
+from common.errors import P1_ERROR_REGISTRY, AppError, ErrorCode, wrap_sdk_error
 from common.schemas import AlertItem, AlertState, ZoneROISchema
 
 _SCHEMA_SQL = """
@@ -269,21 +271,26 @@ class WarmDatabase:
             raise ValueError(f"max_aliases must be >= 1, got {max_aliases}")
         raw_path = str(db_path)
         self.db_path = raw_path
-        is_memory = raw_path == ":memory:"
-        if not is_memory:
-            Path(raw_path).parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self._wal = SQLiteWalConnection(
+                raw_path,
+                busy_timeout_ms=5000,
+                synchronous="NORMAL",
+                foreign_keys=True,
+                row_factory=sqlite3.Row,
+                registry=P1_ERROR_REGISTRY,
+            )
+        except SdkAppError as exc:
+            raise wrap_sdk_error(exc) from exc
 
-        self._lock = threading.RLock()
+        self._lock = self._wal.lock
         self._closed = False
         self._max_aliases = int(max_aliases)
         self._rebound_aliases: OrderedDict[str, str] = OrderedDict()
-        self._conn = sqlite3.connect(raw_path, check_same_thread=False, timeout=5.0)
-        self._conn.row_factory = sqlite3.Row
+        self._conn = self._wal.connection
+        # Restore DEFERRED transactions so `with self._conn:` atomic blocks remain transactional.
+        self._conn.isolation_level = "DEFERRED"
         with self._lock:
-            self._conn.execute("PRAGMA foreign_keys=ON;")
-            if not is_memory:
-                self._conn.execute("PRAGMA journal_mode=WAL;")
-                self._conn.execute("PRAGMA synchronous=NORMAL;")
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
 
@@ -910,4 +917,4 @@ class WarmDatabase:
         with self._lock:
             if not self._closed:
                 self._closed = True
-                self._conn.close()
+                self._wal.close()
