@@ -35,6 +35,11 @@ updates:
       - dependency-name: onnxruntime-gpu
         versions: [">=1.27.0"]
 
+  - package-ecosystem: docker-compose
+    directory: /ops
+    schedule:
+      interval: weekly
+
   - package-ecosystem: npm
     directory: /cloud/worker
     schedule:

@@ -17,16 +17,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-SKIP_PACKAGES=(
-  torch torchvision triton
-  tensorrt-cu12 tensorrt-cu12-bindings tensorrt-cu12-libs
-  cuda-bindings cuda-pathfinder cuda-toolkit
-  nvidia-cublas-cu12 nvidia-cuda-cupti-cu12 nvidia-cuda-nvrtc-cu12
-  nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 nvidia-cufft-cu12
-  nvidia-cufile-cu12 nvidia-curand-cu12 nvidia-cusolver-cu12
-  nvidia-cusparse-cu12 nvidia-cusparselt-cu12 nvidia-nccl-cu12
-  nvidia-nvjitlink-cu12 nvidia-nvshmem-cu12 nvidia-nvtx-cu12
+# Derive CUDA/TensorRT/Torch exclusions dynamically from uv.lock so new nvidia-*
+# or tensorrt-* transitive deps are excluded without maintaining a hardcoded list.
+mapfile -t SKIP_PACKAGES < <(
+  uv export --locked --no-hashes --extra rust --format requirements-txt \
+    | grep -E '^(torch|torchvision|triton|tensorrt-cu12[^=]*|cuda-[^=]*|nvidia-[^=]*)==' \
+    | sed -E 's/==.*//' \
+    | sort -u
 )
+if [ "${#SKIP_PACKAGES[@]}" -eq 0 ]; then
+  echo "ERROR: failed to resolve CUDA/Torch skip list from uv.lock" >&2
+  exit 1
+fi
 
 args=()
 for pkg in "${SKIP_PACKAGES[@]}"; do
