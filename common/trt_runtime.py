@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import threading
@@ -32,33 +31,33 @@ def _import_torch() -> Any:
 
 
 def _get_trt_logger() -> Any:
-    """Return the process-lifetime singleton trt.Logger to prevent GC UAF."""
+    """Return the process-lifetime singleton trt.Logger via cv-edge-sdk to prevent GC UAF."""
     global _TRT_LOGGER
     if _TRT_LOGGER is None:
         with _TRT_LOGGER_LOCK:
             if _TRT_LOGGER is None:
                 trt = _import_tensorrt()
-                _TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
+                if getattr(trt, "__name__", None) == "tensorrt":
+                    from cv_edge_sdk.inference.trt import get_trt_logger
+
+                    _TRT_LOGGER = get_trt_logger()
+                else:
+                    _TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
     return _TRT_LOGGER
 
 
 def sha256_file(path: Path | str) -> str:
-    """Compute full SHA-256 hex digest of a file in 1 MiB streaming chunks."""
-    file_path = Path(path)
-    digest = hashlib.sha256()
-    with file_path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+    """Compute full SHA-256 hex digest of a file via cv_edge_sdk.inference.runner."""
+    from cv_edge_sdk.inference.runner import sha256_file as _sdk_sha256_file
+
+    return _sdk_sha256_file(path)
 
 
 def meta_path_for_engine(engine_path: Path | str) -> Path:
     """Return the sidecar ``<engine_path>.meta.json`` path."""
-    path = Path(engine_path)
-    return path.with_name(f"{path.name}.meta.json")
+    from cv_edge_sdk.inference.runner import sidecar_meta_path
+
+    return sidecar_meta_path(engine_path)
 
 
 def _trt_dtype_to_torch(trt_dtype: Any, torch_mod: Any, trt_mod: Any) -> Any:
@@ -91,15 +90,6 @@ def _parse_cuda_device_index(device: str) -> int:
         f"Invalid CUDA device specification for TensorRT runner: {device!r}",
         {"device": device},
     )
-
-
-def _is_cuda_oom(exc: BaseException, torch_mod: Any) -> bool:
-    """Detect CUDA out-of-memory exceptions across PyTorch/TRT layers."""
-    oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
-    if oom_cls is not None and isinstance(exc, oom_cls):
-        return True
-    msg = str(exc).lower()
-    return "out of memory" in msg or "cudaerrormemoryallocation" in msg
 
 
 def read_gpu_device_vram_mb(device_index: int = 0) -> float:
@@ -387,6 +377,8 @@ class TrtEngineRunner:
         except AppError:
             raise
         except Exception as exc:
+            from cv_edge_sdk.inference.trt import _is_cuda_oom
+
             if _is_cuda_oom(exc, torch):
                 if hasattr(torch.cuda, "empty_cache"):
                     torch.cuda.empty_cache()
@@ -484,6 +476,8 @@ class TrtEngineRunner:
         except AppError:
             raise
         except Exception as exc:
+            from cv_edge_sdk.inference.trt import _is_cuda_oom
+
             if _is_cuda_oom(exc, torch):
                 if hasattr(torch.cuda, "empty_cache"):
                     torch.cuda.empty_cache()

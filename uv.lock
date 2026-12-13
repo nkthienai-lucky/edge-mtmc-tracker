@@ -234,6 +234,20 @@ nvtx = [
 ]
 
 [[package]]
+name = "cv-edge-sdk"
+version = "0.1.0"
+source = { git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=9ce48116d0944df39d9010848c83484178b58256#9ce48116d0944df39d9010848c83484178b58256" }
+dependencies = [
+    { name = "numpy" },
+    { name = "onnx" },
+    { name = "opencv-python-headless" },
+    { name = "openvino" },
+    { name = "pydantic" },
+    { name = "pyyaml" },
+    { name = "scipy" },
+]
+
+[[package]]
 name = "cycler"
 version = "0.12.1"
 source = { registry = "https://pypi.org/simple" }
@@ -265,6 +279,7 @@ name = "edge-mtmc-tracker"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "cv-edge-sdk" },
     { name = "fastapi" },
     { name = "gdown" },
     { name = "httpx" },
@@ -305,6 +320,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cv-edge-sdk", git = "https://github.com/nkthienai-lucky/cv-edge-sdk.git?rev=9ce48116d0944df39d9010848c83484178b58256" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "gdown", specifier = ">=5.2.0" },
     { name = "httpx", specifier = ">=0.27.0" },
@@ -1003,6 +1019,30 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/7d/b0/99de1d44362c8cafb4ea383f28274fd5af2c06ca538983c912e1f9a6ec67/opentelemetry_api-1.46.1.tar.gz", hash = "sha256:070965952c8c5c5fe4784b19c1a413aaa9d4f9e0651bc3cbac4aa8a74888acd9", size = 85301, upload-time = "2026-12-04T21:26:03.53Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f1/f0/20152aa78eaed1f3546b5ab5694084370244c562f930f74c4ad8a31170dd/opentelemetry_api-1.46.1-py3-none-any.whl", hash = "sha256:d1250d198381c8e55dc42239e073a9c413cd4149281419971ab766f9e8e2e4b5", size = 65371, upload-time = "2026-12-04T21:25:41.64Z" },
+]
+
+[[package]]
+name = "openvino"
+version = "2026.5.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+    { name = "openvino-telemetry" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1d/00/1fc3ef6abe635b5527ef2167441ea65cff3620d568b4fc619c947e1df6ef/openvino-2026.5.1-23908-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:f3274e86f2c6d8ac4d8af999c466864e36e170e427c01decf88eca8bd56e7141", size = 34493493, upload-time = "2026-12-09T15:02:28.519Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/ff/3a5d14755dd0ff549544f1119981d47d4bf1f26a7dac54f79be0b1c4a283/openvino-2026.5.1-23908-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:e5861b1d6cc8ad199fe47700a5fe30b181d33363c8ad01663ee76f414b558d00", size = 60610081, upload-time = "2026-12-09T15:02:34.381Z" },
+    { url = "https://files.pythonhosted.org/packages/a0/2a/2d6ae0fd6114f8fb8905858e9ceff7c85f928251be14ec446c2ae9cbdd11/openvino-2026.5.1-23908-cp312-cp312-manylinux_2_35_aarch64.whl", hash = "sha256:1361d53a3a0c9f1f4b320c0c009cd68cca50ef78267f5577d6f86da7d396a8c3", size = 31490444, upload-time = "2026-12-09T15:02:39.656Z" },
+    { url = "https://files.pythonhosted.org/packages/ae/4f/8f8da7581d2e96dff8f372cc5fc452799a407789e7a0922abf4e702a2896/openvino-2026.5.1-23908-cp312-cp312-win_amd64.whl", hash = "sha256:4820625a8b4e1070738ada559b0007200e6942fd73694102cef897397a1aa969", size = 87603817, upload-time = "2026-12-09T15:02:49.809Z" },
+]
+
+[[package]]
+name = "openvino-telemetry"
+version = "2026.5.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/bf/76920d5b652e4a7274f4d63e1e12daf2c8265ead36bba02be81563513c0a/openvino_telemetry-2026.5.1.tar.gz", hash = "sha256:52524b9c3b483c2fa78c9d542f4a181f26edeef6a07a21d0690a91e4eb7da1aa", size = 21709, upload-time = "2026-12-02T09:43:45.085Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/1b/9d0d1df4de2a1980a79568a7f2609a75c905112b6af3bd184ae5e548696e/openvino_telemetry-2026.5.1-py3-none-any.whl", hash = "sha256:84f5bebf40a70fd442c78fdd7b2c62087cee05594610c538c85917819a6a65cf", size = 28071, upload-time = "2026-12-02T09:43:44.161Z" },
 ]
 
 [[package]]

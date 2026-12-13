@@ -45,11 +45,3 @@ updates:
         update-types: [minor, patch]
       worker-major:
         update-types: [major]
-
-  - package-ecosystem: cargo
-    directory: /crates/sct-rs
-    schedule:
-      interval: weekly
-    groups:
-      cargo:
-        patterns: ["*"]

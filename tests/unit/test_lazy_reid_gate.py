@@ -370,6 +370,7 @@ def test_lazy_gate_has_no_heavy_top_level_imports() -> None:
     assert top_level_imports <= {
         "__future__",
         "collections",
+        "cv_edge_sdk",
         "dataclasses",
         "math",
         "numpy",

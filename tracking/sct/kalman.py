@@ -6,6 +6,11 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from cv_edge_sdk.tracking.kalman_nsa import KalmanConfig as SdkKalmanConfig
+from cv_edge_sdk.tracking.kalman_nsa import KalmanState as SdkKalmanState
+from cv_edge_sdk.tracking.kalman_nsa import initiate_kalman as _sdk_initiate_kalman
+from cv_edge_sdk.tracking.kalman_nsa import predict_kalman as _sdk_predict_kalman
+from cv_edge_sdk.tracking.kalman_nsa import warp_kalman_state as _sdk_warp_kalman_state
 
 _MIN_BOX_SIZE: float = 1.0
 _MIN_NSA_CONF: float = 1e-3
@@ -155,6 +160,22 @@ class ScaleProportionalKalman:
         elif not isinstance(config, KalmanConfig):
             raise TypeError(f"config must be KalmanConfig or None, got {type(config).__name__}")
         self._config = config
+        self._sdk_config = SdkKalmanConfig(
+            sigma_p=config.sigma_p,
+            sigma_s=config.sigma_s,
+            sigma_qp=config.sigma_qp,
+            sigma_qs=config.sigma_qs,
+            sigma_qv=config.sigma_qv,
+            sigma_qvs=config.sigma_qvs,
+            use_nsa_kalman=config.use_nsa_kalman,
+            nsa_alpha_min=config.nsa_alpha_min,
+            nsa_alpha_max=config.nsa_alpha_max,
+            coasting_velocity_damping=config.coasting_velocity_damping,
+            nsa_mode="inv_conf_var",
+            damp_pos_velocity=False,
+            min_box_size=_MIN_BOX_SIZE,
+            init_pos_uses_qp=True,
+        )
 
     @property
     def config(self) -> KalmanConfig:
@@ -199,12 +220,14 @@ class ScaleProportionalKalman:
         z_arr = _validate_array(z_xc_yc_w_h, (4,), "z_xc_yc_w_h")
         w = max(float(z_arr[2]), _MIN_BOX_SIZE)
         h = max(float(z_arr[3]), _MIN_BOX_SIZE)
-        mean = np.array(
-            [float(z_arr[0]), float(z_arr[1]), w, h, 0.0, 0.0, 0.0, 0.0],
-            dtype=np.float64,
+        _ = self._state_cov_diag(w, h, pos_scale=2.0, vel_scale=10.0)
+        xc, yc = float(z_arr[0]), float(z_arr[1])
+        half_w, half_h = 0.5 * w, 0.5 * h
+        state = _sdk_initiate_kalman(
+            (xc - half_w, yc - half_h, xc + half_w, yc + half_h),
+            self._sdk_config,
         )
-        cov = self._state_cov_diag(w, h, pos_scale=2.0, vel_scale=10.0)
-        return mean, cov
+        return state.mean, state.cov
 
     def predict(
         self,
@@ -220,26 +243,24 @@ class ScaleProportionalKalman:
         lost_flag = _validate_bool(is_lost, "is_lost")
 
         if coasting_velocity_damping is None:
-            damping = self._config.coasting_velocity_damping
+            sdk_cfg = self._sdk_config
         else:
             damping = _validate_damping(coasting_velocity_damping)
+            sdk_cfg = self._sdk_config.model_copy(update={"coasting_velocity_damping": damping})
 
-        # Evaluate Q on pre-predict (w_{k-1}, h_{k-1}).
-        q_mat = self._state_cov_diag(
+        # Evaluate Q overflow check on pre-predict (w_{k-1}, h_{k-1}).
+        _ = self._state_cov_diag(
             float(mean_arr[2]),
             float(mean_arr[3]),
             pos_scale=1.0,
             vel_scale=1.0,
         )
-
-        x_in = mean_arr.astype(np.float64, copy=True)
-        if lost_flag:
-            x_in[6] *= damping
-            x_in[7] *= damping
-
-        x_pred = _clamp_state_dimensions(_F @ x_in)
-        p_pred = _symmetrize(_F @ cov_arr @ _F.T + q_mat)
-        return x_pred, p_pred
+        out = _sdk_predict_kalman(
+            SdkKalmanState(mean=mean_arr, cov=cov_arr),
+            sdk_cfg,
+            is_lost=lost_flag,
+        )
+        return out.mean, out.cov
 
     def update(
         self,
@@ -327,18 +348,4 @@ def warp_kalman_state(
     if float(np.max(np.abs(warp_arr - _IDENTITY_WARP))) < _IDENTITY_WARP_ATOL:
         return _clamp_state_dimensions(mean_arr), _symmetrize(cov_arr.astype(np.float64, copy=True))
 
-    scale = math.sqrt(det_a)
-    scale_i2 = scale * _I2
-    g_mat = np.zeros((8, 8), dtype=np.float64)
-    g_mat[0:2, 0:2] = a_mat
-    g_mat[2:4, 2:4] = scale_i2
-    g_mat[4:6, 4:6] = a_mat
-    g_mat[6:8, 6:8] = scale_i2
-
-    b_vec = np.zeros(8, dtype=np.float64)
-    b_vec[0] = warp_arr[0, 2]
-    b_vec[1] = warp_arr[1, 2]
-
-    x_warped = _clamp_state_dimensions(g_mat @ mean_arr + b_vec)
-    p_warped = _symmetrize(g_mat @ cov_arr @ g_mat.T)
-    return x_warped, p_warped
+    return _sdk_warp_kalman_state(mean_arr, cov_arr, warp_arr, min_box_size=_MIN_BOX_SIZE)

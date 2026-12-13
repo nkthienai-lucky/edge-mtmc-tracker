@@ -6,6 +6,17 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
 
+from cv_edge_sdk.observability.errors import (
+    DEFAULT_ERROR_REGISTRY,
+    ErrorRegistry,
+)
+from cv_edge_sdk.observability.errors import (
+    AppError as SdkAppError,
+)
+from cv_edge_sdk.observability.errors import (
+    ErrorMeta as SdkErrorMeta,
+)
+
 
 class ErrorCode(StrEnum):
     """Standardized CV_<SUBSYSTEM>_<NNN> error codes from docs/09."""
@@ -94,7 +105,19 @@ ERROR_META: dict[ErrorCode, ErrorMeta] = {
 }
 
 
-class AppError(Exception):
+P1_ERROR_REGISTRY: ErrorRegistry = DEFAULT_ERROR_REGISTRY.extend(
+    {
+        code.value: SdkErrorMeta(
+            severity=meta.severity,
+            retryable=meta.retryable,
+            http_status=meta.http_status,
+        )
+        for code, meta in ERROR_META.items()
+    }
+)
+
+
+class AppError(SdkAppError):
     """Domain exception carrying a canonical ErrorCode and optional details."""
 
     def __init__(
@@ -103,12 +126,25 @@ class AppError(Exception):
         message: str,
         details: dict[str, Any] | None = None,
     ) -> None:
-        self.code = code
-        self.message = message
-        self.details: dict[str, Any] = dict(details) if details is not None else {}
-        super().__init__(f"[{code.value}] {message}")
+        super().__init__(code, message, details, registry=P1_ERROR_REGISTRY)
+
+    @property
+    def code(self) -> ErrorCode:
+        """Return canonical P1 ErrorCode enum."""
+        return ErrorCode(self._code)
 
     @property
     def meta(self) -> ErrorMeta:
         """Return the ErrorMeta entry for this exception's code."""
         return ERROR_META[self.code]
+
+
+def wrap_sdk_error(exc: SdkAppError) -> AppError:
+    """Translate an SDK AppError into a P1 AppError bound to P1_ERROR_REGISTRY."""
+    if isinstance(exc, AppError):
+        return exc
+    try:
+        mapped = ErrorCode(exc.code_str)
+    except ValueError:
+        mapped = ErrorCode.CV_API_001
+    return AppError(mapped, exc.message, details=dict(exc.details))

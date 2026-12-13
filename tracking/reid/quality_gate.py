@@ -8,6 +8,15 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
+from cv_edge_sdk.reid.quality_gate import (
+    compute_crop_sharpness as _sdk_compute_crop_sharpness,
+)
+from cv_edge_sdk.reid.quality_gate import (
+    compute_pairwise_max_iou as _compute_pairwise_max_iou,
+)
+from cv_edge_sdk.reid.quality_gate import (
+    point_in_polygon as _sdk_point_in_polygon,
+)
 
 from tracking.types import ClosedTrackEvent, TrackState
 
@@ -211,88 +220,23 @@ class _TrackGateState:
     last_evaluated_is_occluded: bool = False
 
 
-def _compute_pairwise_max_iou(boxes_xywh: np.ndarray) -> np.ndarray:
-    """Compute max_{j != i} pairwise IoU for (N, 4) XYWH boxes."""
-    n = boxes_xywh.shape[0]
-    if n <= 1:
-        return np.zeros(n, dtype=np.float64)
-
-    x1 = boxes_xywh[:, 0]
-    y1 = boxes_xywh[:, 1]
-    w = np.maximum(boxes_xywh[:, 2], 0.0)
-    h = np.maximum(boxes_xywh[:, 3], 0.0)
-    x2 = x1 + w
-    y2 = y1 + h
-    areas = w * h
-
-    inter_w = np.maximum(np.minimum(x2[:, None], x2[None, :]) - np.maximum(x1[:, None], x1[None, :]), 0.0)
-    inter_h = np.maximum(np.minimum(y2[:, None], y2[None, :]) - np.maximum(y1[:, None], y1[None, :]), 0.0)
-    inter = inter_w * inter_h
-    union = areas[:, None] + areas[None, :] - inter
-    iou_mat = np.where(union > 0.0, inter / np.maximum(union, 1e-12), 0.0)
-    np.fill_diagonal(iou_mat, 0.0)
-    return iou_mat.max(axis=1)
-
-
 def _compute_crop_sharpness(
     frame_bgr: np.ndarray,
     bbox_xywh: tuple[float, float, float, float],
     sharpness_ref: float,
 ) -> float:
-    """Lazily import cv2 and score Laplacian variance sharpness normalized to [0, 1]."""
-    import cv2
-
-    if frame_bgr.ndim < 2:
-        raise ValueError(f"frame_bgr must have at least 2 dimensions, got {frame_bgr.ndim}")
-    img_h, img_w = frame_bgr.shape[:2]
+    """Delegate Laplacian variance sharpness scoring to cv_edge_sdk.reid.quality_gate."""
     x, y, w, h = bbox_xywh
-    x1 = max(0, math.floor(x))
-    y1 = max(0, math.floor(y))
-    x2 = min(img_w, math.ceil(x + w))
-    y2 = min(img_h, math.ceil(y + h))
-    if x2 - x1 < 2 or y2 - y1 < 2:
-        return 0.0
-
-    crop = frame_bgr[y1:y2, x1:x2]
-    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
-    lap = cv2.Laplacian(gray, cv2.CV_64F)
-    var = float(lap.var())
-    if not math.isfinite(var) or var <= 0.0:
-        return 0.0
-    return min(1.0, var / sharpness_ref)
-
-
-def _point_on_segment(
-    px: float,
-    py: float,
-    x1: float,
-    y1: float,
-    x2: float,
-    y2: float,
-    eps: float = 1e-9,
-) -> bool:
-    """Return True if point (px, py) lies on segment (x1, y1)-(x2, y2)."""
-    cross = (px - x1) * (y2 - y1) - (py - y1) * (x2 - x1)
-    if abs(cross) > eps * max(1.0, abs(x2 - x1) + abs(y2 - y1)):
-        return False
-    dot = (px - x1) * (px - x2) + (py - y1) * (py - y2)
-    return dot <= eps
+    return _sdk_compute_crop_sharpness(
+        frame_bgr,
+        (x, y, x + w, y + h),
+        sharpness_ref=sharpness_ref,
+    )
 
 
 def _point_in_polygon(px: float, py: float, poly: tuple[tuple[float, float], ...]) -> bool:
-    """Ray-casting point-in-polygon check inclusive of polygon boundary."""
-    n = len(poly)
-    inside = False
-    for i in range(n):
-        x1, y1 = poly[i]
-        x2, y2 = poly[(i + 1) % n]
-        if _point_on_segment(px, py, x1, y1, x2, y2):
-            return True
-        if (y1 > py) != (y2 > py):
-            x_intersect = x1 + (py - y1) * (x2 - x1) / (y2 - y1)
-            if px <= x_intersect:
-                inside = not inside
-    return inside
+    """Delegate ray-casting point-in-polygon check to cv_edge_sdk.reid.quality_gate."""
+    return _sdk_point_in_polygon((px, py), poly)
 
 
 class LazyQualityGate:
