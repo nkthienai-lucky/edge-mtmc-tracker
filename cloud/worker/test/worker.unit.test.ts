@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createHmac } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { verifyEdgeHmac, verifyOperatorBearer } from "../src/auth";
 import worker, { sanitizeLiveTunnelUrl } from "../src/index";
@@ -27,17 +27,19 @@ describe("Worker unit modules (auth, vectorize fallback, scheduled prune order)"
   let db: D1Database;
 
   beforeAll(async () => {
-    mf = new Miniflare({
-      modules: [
-        {
-          type: "ESModule",
-          path: "noop.mjs",
-          contents: "export default { fetch() { return new Response('ok'); } };",
-        },
-      ],
-      compatibilityDate: "2024-12-01",
-      d1Databases: { DB: "unit-db" },
-    });
+    mf = new Miniflare(
+      convertV4MiniflareOptions({
+        modules: [
+          {
+            type: "ESModule",
+            path: "noop.mjs",
+            contents: "export default { fetch() { return new Response('ok'); } };",
+          },
+        ],
+        compatibilityDate: "2024-12-01",
+        d1Databases: { DB: "unit-db" },
+      })
+    );
     db = (await mf.getD1Database("DB")) as unknown as D1Database;
     const stmts = MIGRATION_SQL.split(/;\s*\n/)
       .map((s) =>
