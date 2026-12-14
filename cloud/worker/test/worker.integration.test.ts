@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
-import { Miniflare } from "miniflare";
+import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -122,39 +122,43 @@ describe("Cloudflare Worker E2E (Miniflare D1 + R2)", () => {
   beforeAll(async () => {
     workerCode = await bundleWorker();
 
-    mfNoR2 = new Miniflare({
-      modules: [{ type: "ESModule", path: "index.mjs", contents: workerCode }],
-      compatibilityDate: "2024-12-01",
-      d1Databases: { DB: "edge-mtmc-db-nor2" },
-      bindings: {
-        RETENTION_DAYS: "14",
-        MAX_EVIDENCE_BLOBS: "5",
-        ENABLE_VECTORIZE: "false",
-        CLOUD_PUBLIC_READ: "false",
-        CLOUD_SYNC_SECRET: SYNC_SECRET,
-        OPERATOR_API_TOKEN: OPERATOR_TOKEN,
-        ALLOWED_ORIGINS: ALLOWED_ORIGIN,
-        LIVE_TUNNEL_URL: "https://tunnel.example.com/go2rtc",
-      },
-    });
+    mfNoR2 = new Miniflare(
+      convertV4MiniflareOptions({
+        modules: [{ type: "ESModule", path: "index.mjs", contents: workerCode }],
+        compatibilityDate: "2024-12-01",
+        d1Databases: { DB: "edge-mtmc-db-nor2" },
+        bindings: {
+          RETENTION_DAYS: "14",
+          MAX_EVIDENCE_BLOBS: "5",
+          ENABLE_VECTORIZE: "false",
+          CLOUD_PUBLIC_READ: "false",
+          CLOUD_SYNC_SECRET: SYNC_SECRET,
+          OPERATOR_API_TOKEN: OPERATOR_TOKEN,
+          ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+          LIVE_TUNNEL_URL: "https://tunnel.example.com/go2rtc",
+        },
+      })
+    );
     await applySql(mfNoR2, MIGRATION_SQL);
 
-    mfWithR2 = new Miniflare({
-      modules: [{ type: "ESModule", path: "index.mjs", contents: workerCode }],
-      compatibilityDate: "2024-12-01",
-      d1Databases: { DB: "edge-mtmc-db-r2" },
-      r2Buckets: { EVIDENCE_BUCKET: "edge-mtmc-r2" },
-      bindings: {
-        RETENTION_DAYS: "14",
-        MAX_EVIDENCE_BLOBS: "500",
-        ENABLE_VECTORIZE: "false",
-        CLOUD_PUBLIC_READ: "false",
-        CLOUD_SYNC_SECRET: SYNC_SECRET,
-        OPERATOR_API_TOKEN: OPERATOR_TOKEN,
-        ALLOWED_ORIGINS: ALLOWED_ORIGIN,
-        LIVE_TUNNEL_URL: "http://insecure.example.com/go2rtc",
-      },
-    });
+    mfWithR2 = new Miniflare(
+      convertV4MiniflareOptions({
+        modules: [{ type: "ESModule", path: "index.mjs", contents: workerCode }],
+        compatibilityDate: "2024-12-01",
+        d1Databases: { DB: "edge-mtmc-db-r2" },
+        r2Buckets: { EVIDENCE_BUCKET: "edge-mtmc-r2" },
+        bindings: {
+          RETENTION_DAYS: "14",
+          MAX_EVIDENCE_BLOBS: "500",
+          ENABLE_VECTORIZE: "false",
+          CLOUD_PUBLIC_READ: "false",
+          CLOUD_SYNC_SECRET: SYNC_SECRET,
+          OPERATOR_API_TOKEN: OPERATOR_TOKEN,
+          ALLOWED_ORIGINS: ALLOWED_ORIGIN,
+          LIVE_TUNNEL_URL: "http://insecure.example.com/go2rtc",
+        },
+      })
+    );
     await applySql(mfWithR2, MIGRATION_SQL);
   });
 
@@ -697,19 +701,21 @@ describe("Cloudflare Worker E2E (Miniflare D1 + R2)", () => {
   });
 
   it("supports CLOUD_PUBLIC_READ=true for reads while keeping PATCH fail-closed", async () => {
-    const mfPublic = new Miniflare({
-      modules: [{ type: "ESModule", path: "index.mjs", contents: workerCode }],
-      compatibilityDate: "2024-12-01",
-      d1Databases: { DB: "edge-mtmc-db-pub" },
-      bindings: {
-        RETENTION_DAYS: "14",
-        MAX_EVIDENCE_BLOBS: "500",
-        ENABLE_VECTORIZE: "false",
-        CLOUD_PUBLIC_READ: "true",
-        CLOUD_SYNC_SECRET: SYNC_SECRET,
-        OPERATOR_API_TOKEN: OPERATOR_TOKEN,
-      },
-    });
+    const mfPublic = new Miniflare(
+      convertV4MiniflareOptions({
+        modules: [{ type: "ESModule", path: "index.mjs", contents: workerCode }],
+        compatibilityDate: "2024-12-01",
+        d1Databases: { DB: "edge-mtmc-db-pub" },
+        bindings: {
+          RETENTION_DAYS: "14",
+          MAX_EVIDENCE_BLOBS: "500",
+          ENABLE_VECTORIZE: "false",
+          CLOUD_PUBLIC_READ: "true",
+          CLOUD_SYNC_SECRET: SYNC_SECRET,
+          OPERATOR_API_TOKEN: OPERATOR_TOKEN,
+        },
+      })
+    );
     try {
       await applySql(mfPublic, MIGRATION_SQL);
       const alertsRes = await mfPublic.dispatchFetch("http://localhost/api/v1/alerts");
