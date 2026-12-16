@@ -4,10 +4,35 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from eval.mtmc_metrics import MTMCBox, MTMCEvalResult, evaluate_mtmc
 from eval.trackeval_shim import import_trackeval
+
+
+def test_cross_cam_idsw_depends_on_camera_name_order_while_idf1_and_within_do_not() -> None:
+    """Pins the documented meaning of cross_cam_idsw: it follows sorted camera names."""
+    box = (10.0, 10.0, 40.0, 30.0)
+    gt_cam = [MTMCBox(f, 1, box) for f in range(1, 5)]
+    switching = [MTMCBox(f, 10 if f <= 2 else 20, box) for f in range(1, 5)]
+    steady = [MTMCBox(f, 10, box) for f in range(1, 5)]
+
+    def _eval(switching_name: str, steady_name: str) -> MTMCEvalResult:
+        return evaluate_mtmc(
+            {switching_name: gt_cam, steady_name: gt_cam},
+            {switching_name: switching, steady_name: steady},
+            {switching_name: 4, steady_name: 4},
+            run_trackeval_hota=False,
+        )
+
+    switching_first = _eval("C01", "C02")  # ... 20 | 10 ...  -> one boundary switch
+    steady_first = _eval("C02", "C01")  # ... 10 | 10 ...  -> no boundary switch
+
+    assert switching_first.within_cam_idsw == steady_first.within_cam_idsw == 1
+    assert switching_first.cross_cam_idsw == 1
+    assert steady_first.cross_cam_idsw == 0
+    assert switching_first.idf1 == pytest.approx(steady_first.idf1)
 
 
 def _run_trackeval_clear_idsw(
@@ -16,6 +41,18 @@ def _run_trackeval_clear_idsw(
     pred_per_cam: dict[str, list[MTMCBox]],
     seq_lengths: dict[str, int],
 ) -> int:
+    clear = _run_trackeval_metric("CLEAR", tmp_path, gt_per_cam, pred_per_cam, seq_lengths)
+    return int(clear["IDSW"])
+
+
+def _run_trackeval_metric(
+    metric_name: str,
+    tmp_path: Path,
+    gt_per_cam: dict[str, list[MTMCBox]],
+    pred_per_cam: dict[str, list[MTMCBox]],
+    seq_lengths: dict[str, int],
+) -> dict:
+    """Run one stock TrackEval metric on the camera-concatenated timeline."""
     te, mot_cls = import_trackeval()
     gt_dir = tmp_path / "te_gt"
     trk_dir = tmp_path / "te_trk"
@@ -67,9 +104,66 @@ def _run_trackeval_clear_idsw(
             "LOG_ON_ERROR": None,
         }
     )
-    out_res, out_msg = evaluator.evaluate([dataset], [te.metrics.CLEAR({"PRINT_CONFIG": False})])
+    metric = getattr(te.metrics, metric_name)({"PRINT_CONFIG": False})
+    out_res, out_msg = evaluator.evaluate([dataset], [metric])
     assert out_msg["MotChallenge2DBox"]["mtmc"] == "Success"
-    return int(out_res["MotChallenge2DBox"]["mtmc"]["mtmc_combined"]["pedestrian"]["CLEAR"]["IDSW"])
+    return out_res["MotChallenge2DBox"]["mtmc"]["mtmc_combined"]["pedestrian"][metric_name]
+
+
+def test_evaluate_mtmc_idf1_counts_every_overlapping_pair_like_trackeval(tmp_path: Path) -> None:
+    """A short, tighter duplicate must not steal ID credit from the long prediction.
+
+    TrackEval's Identity metric counts every GT/pred pair with IoU >= 0.5 in a frame and only
+    then solves one global ID assignment. Matching per frame first gives IDTP=6 / IDF1=0.5 here.
+    """
+    seq_lengths = {"C01": 10}
+    gt_per_cam = {
+        "C01": [MTMCBox(f, 1, (0.0, 0.0, 100.0, 100.0)) for f in range(1, 11)],
+    }
+    pred_per_cam = {
+        "C01": [MTMCBox(f, 10, (0.0, 0.0, 65.0, 100.0)) for f in range(1, 11)]  # IoU 0.65
+        + [MTMCBox(f, 20, (0.0, 0.0, 95.0, 100.0)) for f in range(1, 5)],  # IoU 0.95
+    }
+
+    res = evaluate_mtmc(gt_per_cam, pred_per_cam, seq_lengths, run_trackeval_hota=False)
+    ref = _run_trackeval_metric("Identity", tmp_path, gt_per_cam, pred_per_cam, seq_lengths)
+
+    assert (int(ref["IDTP"]), int(ref["IDFP"]), int(ref["IDFN"])) == (10, 4, 0)
+    assert (res.idtp, res.idfp, res.idfn) == (10, 4, 0)
+    assert res.idf1 == pytest.approx(float(ref["IDF1"]))
+    assert res.idf1 == pytest.approx(20.0 / 24.0)
+    assert res.idp == pytest.approx(float(ref["IDP"]))
+    assert res.idr == pytest.approx(float(ref["IDR"]))
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_evaluate_mtmc_identity_counts_match_trackeval_on_crowded_multicam_scenes(
+    tmp_path: Path, seed: int
+) -> None:
+    rng = np.random.default_rng(seed)
+    seq_lengths = {"C01": 12, "C02": 9, "C03": 7}
+    gt_per_cam: dict[str, list[MTMCBox]] = {}
+    pred_per_cam: dict[str, list[MTMCBox]] = {}
+    for cam_id, length in seq_lengths.items():
+        gt_boxes: list[MTMCBox] = []
+        pred_boxes: list[MTMCBox] = []
+        for frame_id in range(1, length + 1):
+            # Ground-truth boxes packed closely enough that one box can overlap two of them.
+            for gt_id in rng.choice(np.arange(1, 7), size=4, replace=False):
+                x = float(20 * int(gt_id) + rng.integers(0, 8))
+                gt_boxes.append(MTMCBox(frame_id, int(gt_id), (x, 10.0, 80.0, 60.0)))
+            for pred_id in rng.choice(np.arange(1, 10), size=6, replace=False):
+                x = float(rng.integers(10, 130))
+                w = float(rng.integers(60, 100))
+                pred_boxes.append(MTMCBox(frame_id, int(pred_id), (x, 10.0, w, 60.0)))
+        gt_per_cam[cam_id] = gt_boxes
+        pred_per_cam[cam_id] = pred_boxes
+
+    res = evaluate_mtmc(gt_per_cam, pred_per_cam, seq_lengths, run_trackeval_hota=False)
+    ref = _run_trackeval_metric("Identity", tmp_path, gt_per_cam, pred_per_cam, seq_lengths)
+
+    assert (res.idtp, res.idfp, res.idfn) == (int(ref["IDTP"]), int(ref["IDFP"]), int(ref["IDFN"]))
+    assert res.idf1 == pytest.approx(float(ref["IDF1"]))
 
 
 def test_evaluate_mtmc_gt_self_test_is_perfect_one(tmp_path: Path) -> None:

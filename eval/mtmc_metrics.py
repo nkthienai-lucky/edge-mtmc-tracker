@@ -68,7 +68,10 @@ class MTMCBox:
 
 @dataclass(frozen=True, slots=True)
 class MTMCEvalResult:
-    """Combined multi-camera MTMC evaluation metrics."""
+    """Combined multi-camera MTMC evaluation metrics.
+
+    See :func:`evaluate_mtmc` for the exact definitions, in particular of the IDSW fields.
+    """
 
     idf1: float
     idp: float
@@ -232,7 +235,29 @@ def evaluate_mtmc(
     run_trackeval_hota: bool = True,
     tmp_root: Path | None = None,
 ) -> MTMCEvalResult:
-    """Evaluate multi-camera tracking via camera-offset timeline, Hungarian IDF1/CLEAR, and HOTA."""
+    """Evaluate multi-camera tracking on the camera-concatenated timeline.
+
+    Definitions (track IDs are global IDs, shared by all cameras):
+
+    * ``idtp/idfp/idfn/idf1/idp/idr``: the standard Identity metric (Ristani et al.), identical
+      to TrackEval's ``Identity``. In every frame, every GT/pred pair with IoU >= 0.5 counts
+      towards that (GT ID, pred ID) pair; there is no per-frame matching. One global one-to-one
+      ID assignment then maximises IDTP. Independent of camera names.
+    * ``hota/deta/assa``: stock TrackEval HOTA on the concatenated timeline.
+    * IDSW and MOTA use a per-frame IoU Hungarian match. Unlike TrackEval's ``CLEAR``, that match
+      has no bonus for keeping the previous frame's pairing, so these are not guaranteed to equal
+      TrackEval CLEAR when several predictions overlap one GT box.
+    * ``within_cam_idsw``: the GT ID's matched pred ID differs from its previous match *in the
+      same camera*. Independent of camera names.
+    * ``cross_cam_idsw``: cameras are walked one after another in sorted-name order, with one
+      ``last_matched`` shared by all of them. A cross-camera switch is counted when the pred ID
+      at a GT ID's first match in a camera differs from the pred ID at its last match in the
+      nearest earlier camera *by name* that matched it. It is at most (cameras - 1) per GT ID,
+      it is NOT a count of temporal handoffs (cameras are time-synchronised but are not
+      interleaved by timestamp), and renaming cameras can change it.
+    * ``total_idsw`` is the sum of the two and ``mota = 1 - (FP + FN + total_idsw) / GT``, so
+      both inherit the camera-name dependence of ``cross_cam_idsw``.
+    """
     validated_lengths = {
         cam_id: _validate_int(length, f"seq_lengths[{cam_id!r}]", min_value=0)
         for cam_id, length in seq_lengths.items()
@@ -336,6 +361,12 @@ def evaluate_mtmc(
                 continue
 
             iou = _compute_iou_matrix(gt_list, pred_list)
+
+            # Identity metric: every overlapping pair counts, before any per-frame matching.
+            for r, c in zip(*np.nonzero(iou >= _IOU_MATCH_THRESHOLD), strict=True):
+                cooccur[(gt_list[r].track_id, pred_list[c].track_id)] += 1
+
+            # CLEAR metrics (TP/FP/FN, IDSW): one-to-one match within the frame.
             cost = np.where(iou >= _IOU_MATCH_THRESHOLD, 1.0 - iou, _DISALLOWED_COST)
             row_ind, col_ind = linear_sum_assignment(cost)
 
@@ -352,7 +383,6 @@ def evaluate_mtmc(
             for r, c in matched_pairs:
                 gt_tid = gt_list[r].track_id
                 pred_tid = pred_list[c].track_id
-                cooccur[(gt_tid, pred_tid)] += 1
 
                 prev = last_matched.get(gt_tid)
                 if prev is not None and prev[0] != pred_tid:
