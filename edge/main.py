@@ -315,6 +315,17 @@ class EdgeWorker:
         self._trackers: dict[str, BaseTracker] = {
             cam.cam_id: make_tracker(self._target_fps) for cam in self._cameras
         }
+        if self._tracker_backend is not None:
+            self._log.info(
+                "SCT tracker backend resolved",
+                context={
+                    "requested": self._tracker_backend,
+                    "resolved": {
+                        cam_id: getattr(trk, "backend", None)
+                        for cam_id, trk in self._trackers.items()
+                    },
+                },
+            )
         self._mod_gates: dict[str, MOG2MotionGate] | None = (
             {cam.cam_id: mod_gate_factory(cam.cam_id) for cam in self._cameras}
             if mod_gate_factory is not None
