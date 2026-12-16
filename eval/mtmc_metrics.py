@@ -257,6 +257,9 @@ def evaluate_mtmc(
       interleaved by timestamp), and renaming cameras can change it.
     * ``total_idsw`` is the sum of the two and ``mota = 1 - (FP + FN + total_idsw) / GT``, so
       both inherit the camera-name dependence of ``cross_cam_idsw``.
+
+    Empty GT with empty predictions is defined here as a perfect score (IDF1, IDP, IDR, MOTA and,
+    if requested, HOTA/DetA/AssA are 1.0). TrackEval returns 0.0 for that case.
     """
     validated_lengths = {
         cam_id: _validate_int(length, f"seq_lengths[{cam_id!r}]", min_value=0)
