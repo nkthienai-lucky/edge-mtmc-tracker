@@ -43,6 +43,21 @@ Dự án đã hoàn tất toàn bộ pha **`v1` (`M0–M5`)** và pha **`v2` (`M
 > - **Đóng góp thuần của M2 (`B0_internal → E2+CMC`):** `HOTA +1.11%` (`28.47% → 29.58%`), `AssA +2.37%` (`55.77% → 58.14%`), `IDF1 +1.29%` (`27.88% → 29.18%`), `IDSW -26.8%` (`82 → 60`, và **`-74.8%` so với `B0` `238`**). Kết luận Go/No-Go chi tiết theo 7 sequence & sensitivity sweep xem tại [`LESSONS.md`](./LESSONS.md).
 > - **Nguồn dữ liệu & Provenance:** JSON tham chiếu `B0` nằm ở repo chính (`eval/results/B0_visdrone_val_20261208T{025628Z,032947Z}.json`), `B0_internal` dùng inline control config trên cùng detection cache `063a048ee68f033f` (`B0_internal_visdrone_val_20261208T052932Z.json`), và các số đếm TrackEval (`TP`, `FP`, `IDR`, `eval dets`, `IDs`) lấy từ TrackEval output / `eval/tmp/` đi kèm các JSON đã lưu.
 
+> **Ablation association vùng confidence thấp (`2026-12-16`, `git_sha="a93060e"`, `eval/results/sct_lowconf_loso_20261216T035505Z/summary.json`, CPU từ cache `063a048ee68f033f`; lệnh: `CUDA_VISIBLE_DEVICES="" .venv/bin/python -m eval.run_sct_loso`):** nền `E2+CMC`, giữ `track_activation_threshold = 0.55`.
+>
+> | Cấu hình | HOTA | IDF1 | MOTA | IDSW |
+> |---|---|---|---|---|
+> | `E2+CMC` mặc định (`high 0.55`, LOST không vào low stage) | `29.58%` | `29.18%` | `17.74%` | `60` |
+> | (a) `stage4_low_include_lost: true` | `30.77%` | `31.05%` | `19.19%` | `114` |
+> | (b) `high_conf_det_threshold: 0.40` | `31.46%` | `32.66%` | `20.44%` | `169` |
+> | (b) `high_conf_det_threshold: 0.35` | `32.19%` | `33.83%` | `21.04%` | `157` |
+> | (a+b) `0.40` + LOST | `32.37%` | `34.18%` | `21.56%` | `239` |
+> | (a+b) `0.35` + LOST | `32.92%` | `35.26%` | `21.97%` | `228` |
+> | **Leave-one-sequence-out, chọn theo IDF1** | **`32.92%`** | **`35.26%`** | **`21.97%`** | **`228`** (vượt `190`) |
+> | **Leave-one-sequence-out, chọn theo IDF1 với ngân sách `IDSW <= 190`** | **`32.38%`** | **`34.06%`** | **`21.11%`** | **`146`** |
+>
+> Sáu dòng cấu hình là số trên đủ 7 sequence (in-sample nếu chọn dòng tốt nhất); hai dòng LOSO chọn cấu hình cho mỗi sequence chỉ từ 6 sequence còn lại. Lưới `0.35/0.40` lấy từ các probe `2026-12-08` trên chính 7 sequence này, nên LOSO không khử được phần thiên lệch khi thiết kế lưới. Mục tiêu `IDF1 >= 35.47%` **vẫn chưa đạt**. **Chưa promote; cấu hình mặc định không đổi.**
+
 ### 2. Multi-Camera MTMC Ablation (`Synthehicle` `Town01-N-day` + `Town01-O-day` — 10 cams, 18,000 frames)
 
 > Nền cố định chung: `YOLO11s` cached detections (`063a048ee68f033f`, lọc `VEHICLE_CANONICAL_CLS_IDS = {2,3,4,5}`) + `E2 ImprovedSCTTracker` (`use_cmc=false`, `frame_rate=10.0`) + `ResNet34-VeRi776` ONNX (`CUDAExecutionProvider`, `512-dim f16`, `to_rgb=false` ImageNet norm, `reid_cache_hit=True` cho `E3–E5`).
