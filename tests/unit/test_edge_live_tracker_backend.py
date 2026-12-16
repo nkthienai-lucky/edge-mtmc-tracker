@@ -18,6 +18,11 @@ from common.logging import get_logger
 from edge.detectors.base import BaseDetector, empty_detection
 from edge.main import EdgeWorker
 from tracking.sct.improved_tracker import ImprovedSCTTracker
+from tracking.sct.rust_backend import is_rust_sct_available
+
+_requires_rust_wheel = pytest.mark.skipif(
+    not is_rust_sct_available(), reason="cv_edge_sdk_rs wheel is not installed"
+)
 
 _LIVE_CONFIG = Path(__file__).resolve().parents[2] / "configs/edge/sim_4cam_trt_fp16.yaml"
 
@@ -44,6 +49,7 @@ def _build_live_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EdgeW
     )
 
 
+@_requires_rust_wheel
 def test_live_config_resolves_every_camera_to_the_rust_tracker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -107,7 +113,7 @@ def test_explicit_rust_backend_does_not_fall_back_when_the_constructor_raises(
 
 @pytest.mark.parametrize(
     ("wheel_present", "expected"),
-    [(True, "rust"), (False, "python")],
+    [pytest.param(True, "rust", marks=_requires_rust_wheel), (False, "python")],
 )
 def test_worker_logs_the_resolved_tracker_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wheel_present: bool, expected: str
