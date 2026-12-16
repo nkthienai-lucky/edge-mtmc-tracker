@@ -299,7 +299,7 @@ Append-only engineering log. Định dạng bắt buộc cho mỗi mục: ngày 
 
 ## 2026-12-16 WARNING: `d_max = 4.5 m` và sweep `tau_cluster` là tune trên tập test
 
-- **What happened:** Probe `d_max_nominal_m = 4.5 m` (mục `2026-12-08` phía trên, từng ghi là "đạt ngưỡng `+4.0%`") được chọn sau khi đo phân bố khoảng cách trên GT của `Town01-O-day`, rồi chấm trên chính `Town01-O-day` + `Town01-N-day`. Chạy lại với IDF1 chuẩn: phần cộng thêm là `+5.11` điểm so với `M-Base`, và trên `Town01-N-day` kết quả giống hệt từng chữ số với `2.5 m`, nên toàn bộ cải thiện đến từ cảnh dùng để chọn. Sweep `tau_cluster` cũng chạy trên hai cảnh được báo cáo.
+- **What happened:** Probe `d_max_nominal_m = 4.5 m` (mục `2026-12-08` phía trên, từng ghi là "đạt ngưỡng `+4.0%`") được chọn sau khi đo phân bố khoảng cách trên GT của `Town01-O-day`, rồi chấm trên chính `Town01-O-day` + `Town01-N-day`. Chạy lại với IDF1 chuẩn: probe cao hơn `M-Base` `+5.11` điểm, theo từng cảnh là `E5@4.5`: `N +8.35` / `O +0.34` và `E4@4.5`: `N +6.34` / `O +3.30`. Trên `Town01-N-day` kết quả giống hệt từng chữ số với `2.5 m`, nên riêng phần tăng thêm do đổi `d_max` (`E4 37.71% → 40.60%`, `E5 39.36% → 40.60%`) là đến từ cảnh dùng để chọn; khoảng cách so với `M-Base` thì không quy hết cho cảnh đó được. Sweep `tau_cluster` cũng chạy trên hai cảnh được báo cáo.
 - **Why:** Chỉ có hai cảnh được chuẩn bị và không tách cảnh validation trước khi bắt đầu ablation.
 - **Next time:** Chốt tham số trên cảnh validation riêng (hoặc leave-one-scene-out khi đủ cảnh) trước khi nhìn số test. Số chọn trên test luôn phải ghi là in-sample ngay tại chỗ trích dẫn.
 
