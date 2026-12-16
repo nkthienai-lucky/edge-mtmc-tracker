@@ -93,5 +93,5 @@ mtmc:
 ### Nghiệm thu M4 (`eval/results/M4_*.json`, `git_sha="aeb9382"`)
 
 - [x] **Precision Gate (`M4_precision.json`):** `TRT FP16` VisDrone `HOTA = 29.37%` (`+0.83%` vs `FP32 28.54%`); Re-ID parity `min = 0.999770, mean = 0.999926 >= 0.995`; `INT8` (`11.83%`) & `INT8-Mixed` (`15.89%`) kích hoạt `CV_MODEL_004` & fallback về `FP16`.
-- [x] **Pipeline Benchmark (`M4_pipeline.json`):** `nvdec_fallback_cams == []`; `v1_target` `B=1` đạt `88.90 FPS` (`11.19 ms`), `B=4` đạt `27.11 FPS/stream` (`108.44` total, `36.79 ms/batch`), `max_streams = 216` (`24.0 MiB/stream`) so với Baseline `67` (`78.67 MiB/stream`).
+- [x] **Pipeline Benchmark (`M4_pipeline.json`):** `nvdec_fallback_cams == []`; `v1_target` `B=1` đạt `88.90 FPS` (`11.19 ms`), `B=4` đạt `27.11 FPS/stream` (`108.44` total, `36.79 ms/batch`), VRAM-only stream ceiling `max_streams = 216` (`24.0 MiB/stream`) so với Baseline `67` (`78.67 MiB/stream`); ngoại suy từ VRAM, không phải số luồng đã chạy.
 - [x] **15-Min Live 4-Stream Soak (`M4_soak_15m.json`):** `passed = true`, `failed_gates = []` — `29.50 FPS/stream >= 25.0`, `1,481.56 MiB < 6,656.0 MiB`, `8.30 KB/s/cam <= 10.0 KB/s`, Central Keyframe `P95 = 18.00 ms <= 50.0 ms` (`delta = 13,196`), `rss_stable = true` (`150.84 -> 213.05 MiB`), `tracks_stable = true`.
