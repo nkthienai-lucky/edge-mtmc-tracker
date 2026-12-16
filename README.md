@@ -109,6 +109,8 @@ docker compose -p ops -f ops/docker-compose.yml --profile central --profile live
 
 ### Tóm tắt kết quả M4 (`aeb9382`), M5 (`fe321cf`) & M6 (`0e7a063`) (`RTX 5060 sm_120`)
 
+> **Evaluation caveat.** The Synthehicle MTMC numbers come from two scenes (`Town01-N-day`, `Town01-O-day`) and there is no held-out scene: `tau_cluster` was swept on both, and `d_max = 4.5 m` was chosen from the ground truth of `Town01-O-day` (it is also the value used by the M4 `Town01-O` runs and by `ops/docker-compose.yml`). Those values are in-sample. MTMC IDF1 and the tuning details are in [`STATUS.md`](./STATUS.md).
+
 | Hạng mục (`eval/results/M{4,5,6}_*.json` & `M5_*.rrd`) | Kết quả đo được | Ngưỡng đạt |
 |---|---|---|
 | **M4 Precision Gate (`M4_precision.json`)** | `TRT FP16` VisDrone `HOTA=29.37%` (`+0.83%` vs `FP32 28.54%`); Re-ID cosine `min=0.999770, mean=0.999926`; `INT8`/`INT8-Mixed` (`HOTA=11.83%/15.89%`) bị `CV_MODEL_004` từ chối & fallback về `FP16` | `ΔHOTA <= 1.5%`, `cos >= 0.995` |
