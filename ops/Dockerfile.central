@@ -12,7 +12,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip install --no-cache-dir \
-    "cv-edge-sdk @ git+https://github.com/nkthienai-lucky/cv-edge-sdk.git@9ce48116d0944df39d9010848c83484178b58256" \
+    "cv-edge-sdk @ git+https://github.com/nkthienai-lucky/cv-edge-sdk.git@efaccf3125a42ecddc149ddfd4ee8cc80e7f0dca" \
     "fastapi>=0.115.0" \
     "uvicorn[standard]>=0.32.0" \
     "pydantic>=2.9.0" \

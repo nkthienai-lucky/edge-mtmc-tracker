@@ -12,6 +12,10 @@ worker:
   read_timeout_ms: 5000
   metrics_port: 9101
   decoder_backend: ffmpeg_nvdec
+  # Rust SCT core (cv_edge_sdk_rs) when the wheel is installed, pure Python otherwise: uv sync does
+  # not build the wheel, so `rust` would stop a fresh clone from starting. The worker logs the
+  # resolved backend; pass `--tracker-backend rust` to fail instead of falling back.
+  tracker_backend: auto
 
 detector:
   type: trt

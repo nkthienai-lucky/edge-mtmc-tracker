@@ -218,7 +218,10 @@ def estimate_max_streams_under_budget(
     *,
     budget_mb: float = _VRAM_BUDGET_MB,
 ) -> dict[str, Any]:
-    """Estimate maximum concurrent streams N where baseline + N * delta < budget_mb."""
+    """Extrapolate a VRAM-only ceiling: the largest N where baseline + N * delta < budget_mb.
+
+    Compute, NVDEC, CPU and per-stream FPS are ignored, so this is not a measured stream capacity.
+    """
     b1 = float(vram_b1_mb)
     b4 = float(vram_b4_mb)
     budget = float(budget_mb)

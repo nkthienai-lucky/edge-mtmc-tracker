@@ -218,8 +218,10 @@ class ImprovedSCTTracker(BaseTracker):
         use_cmc: bool = False,
         cmc: SparseOpticalFlowCMC | Mapping[str, Any] | None = None,
         backend: Literal["python", "rust", "auto"] = "python",
+        stage4_low_include_lost: bool = False,
     ) -> None:
         requested_backend = _validate_backend(backend)
+        include_lost_low = _validate_bool(stage4_low_include_lost, "stage4_low_include_lost")
         self._conf_low = _validate_float(
             conf_low, "conf_low", min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=True
         )
@@ -393,6 +395,7 @@ class ImprovedSCTTracker(BaseTracker):
             tentative_iou_threshold=self._tentative_iou_threshold,
             occlusion_iou_threshold=self._occlusion_iou_threshold,
             lost_vel_damping=damp,
+            stage4_low_include_lost=include_lost_low,
             kalman=SdkKalmanConfig(
                 use_nsa_kalman=use_nsa_flag,
                 nsa_alpha_min=alpha_min,
@@ -404,17 +407,26 @@ class ImprovedSCTTracker(BaseTracker):
                 init_pos_uses_qp=True,
             ),
         )
+        self._backend_fallback_reason: str | None = None
         if requested_backend == "rust":
             from tracking.sct.rust_backend import load_rust_sct_module
 
             load_rust_sct_module()
         try:
             self._sdk = UnifiedTracker(sdk_cfg, backend=requested_backend)
-        except ImportError as exc:
-            raise RuntimeError(
-                "Rust SCT backend requested ('cv_edge_sdk_rs'), but the extension could not be "
-                "imported."
-            ) from exc
+        except Exception as exc:
+            if requested_backend == "auto":
+                # The wheel imported but cannot build a tracker (e.g. built from another SDK).
+                # This package does not log; the owner of the tracker reports the reason.
+                self._backend_fallback_reason = f"{type(exc).__name__}: {exc}"
+                self._sdk = UnifiedTracker(sdk_cfg, backend="python")
+            elif isinstance(exc, ImportError):
+                raise RuntimeError(
+                    "Rust SCT backend requested ('cv_edge_sdk_rs'), but the extension could not be "
+                    "imported."
+                ) from exc
+            else:
+                raise
         self._backend_name: Literal["python", "rust"] = (
             "rust" if self._sdk.backend_name == "rust" else "python"
         )
@@ -423,6 +435,11 @@ class ImprovedSCTTracker(BaseTracker):
     def backend(self) -> Literal["python", "rust"]:
         """Resolved execution backend ('python' or 'rust')."""
         return self._backend_name
+
+    @property
+    def backend_fallback_reason(self) -> str | None:
+        """Why ``backend='auto'`` fell back to python after a Rust init error, else None."""
+        return self._backend_fallback_reason
 
     @property
     def frame_rate(self) -> float:

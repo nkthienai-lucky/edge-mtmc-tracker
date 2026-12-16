@@ -142,7 +142,7 @@ Không nên viết ngay toàn bộ bằng Rust TensorRT ở tuần đầu vì r�
 
 > *Lưu ý: Chỉ điền số liệu thật vào [STATUS.md](../STATUS.md) sau khi chạy `eval/bench_edge.py`.*
 
-| Pipeline Variant | Decode → Preprocess | Inference + Tracking | Latency / Frame (ms) | Max Streams (`RTX 5060 < 6.5 GiB`) | Peak RAM (MB) |
+| Pipeline Variant | Decode → Preprocess | Inference + Tracking | Latency / Frame (ms) | VRAM-only stream ceiling (`RTX 5060 < 6.5 GiB`) | Peak RAM (MB) |
 |---|---|---|---|---|---|
 | Python `OpenCV CPU` + PyTorch `FP32` *(Baseline)* | CPU `Mat` + `cudaMemcpy` | PyTorch + Python SCT | *TBD* | *TBD* | *TBD* |
 | **Python `FFmpeg NVDEC` + `CV-CUDA`/`Kornia` + TRT `FP16` *(v1 Target)*** | GPU VRAM + DLPack | TRT `FP16` + Python SCT | *TBD* | *TBD* | *TBD* |

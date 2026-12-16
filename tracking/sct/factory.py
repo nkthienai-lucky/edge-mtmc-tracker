@@ -47,6 +47,7 @@ _IMPROVED_ALLOWED_KEYS: frozenset[str] = frozenset(
         "stage3_iou_threshold",
         "tentative_iou_threshold",
         "occlusion_iou_threshold",
+        "stage4_low_include_lost",
         "use_nsa_kalman",
         "nsa_alpha_min",
         "nsa_alpha_max",
