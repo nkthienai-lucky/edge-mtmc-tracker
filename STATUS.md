@@ -114,6 +114,29 @@ Dự án đã hoàn tất toàn bộ pha **`v1` (`M0–M5`)** và pha **`v2` (`M
 
 > **Nguồn dữ liệu & Provenance M4:** `eval/results/M4_precision.json` (`M4_precision_20261209T023903Z.json`), `eval/results/M4_pipeline.json` (`M4_pipeline_20261209T024244Z.json`), và `eval/results/M4_soak_15m.json` (`M4_soak_15m_20261209T030234Z.json`), tất cả chạy trên `git_sha="aeb9382"` với `TRT 10.16.1.11` (`sm_120`), `torch 2.11.0+cu128`, `ort 1.26.0`, và `models/{yolo11s_fp16_b4,yolo11s_int8_b4,yolo11s_int8_mixed_b4,resnet34_veri776_fp16}.engine`.
 
+#### Live soak A/B: tracker `python` vs `rust` (`2026-12-16`, `git_sha="aff52d5"`)
+
+> Hai lượt 15 phút chạy tuần tự trên cùng commit, cùng máy (`RTX 5060`, WSL2), 4 luồng RTSP phát ở 30 FPS, `NATS` + `Qdrant v1.20.3` mới cho từng lượt, Central native trên CPU. Chỉ khác `worker.tracker_backend` (đặt tường minh). Backend được xác nhận bằng log worker và bằng đếm mọi lần gọi `tracker.update()` (`104,944` lần `python`; `105,297` lần `rust`). Số liệu edge lấy sau 20 s warmup.
+>
+> | Chỉ số | `python` | `rust` |
+> |---|---|---|
+> | FPS/luồng, trung bình ± sd giữa các mẫu 10 s (`n=89`) | `29.70 ± 0.37` | `29.88 ± 0.33` |
+> | `tracker.update()` P50 / P95 / P99 | `1.22 / 2.06 / 2.63 ms` | `0.12 / 0.26 / 0.39 ms` |
+> | Edge batch P50 / P95 / P99 | `14.16 / 22.57 / 29.01 ms` | `10.82 / 17.19 / 22.73 ms` |
+> | Số frame / số batch | `102,949 / 53,286` | `103,265 / 63,018` |
+> | CPU của tiến trình edge (100% = 1 core, không gồm ffmpeg) | `130.4%` | `120.1%` |
+> | Peak VRAM (toàn GPU) | `1,501.6 MiB` | `1,501.6 MiB` |
+> | Central keyframe P50 / P95 / P99 (nội suy từ histogram) | `0.9 / 7.9 / 12.6 ms` | `0.9 / 7.4 / 9.9 ms` |
+>
+> **Cách đọc:**
+> - **FPS: chênh lệch nằm trong nhiễu.** Nguồn bị giới hạn ở 30 FPS và cả hai lượt đều chạm trần, nên không có cơ sở nói Rust tăng FPS end-to-end.
+> - Chi phí riêng của tracker giảm rõ (P50 `1.22 -> 0.12 ms`).
+> - Latency theo batch **không so trực tiếp 1:1**: lượt `rust` chia cùng số frame thành nhiều batch nhỏ hơn. Tổng thời gian batch chia cho số frame là `7.71 ms` (`python`) và `6.96 ms` (`rust`).
+> - CPU thấp hơn khoảng 10 điểm phần trăm, nhưng mỗi nhánh chỉ có **một lượt**, không có lượt A/A để đo nhiễu giữa các lượt.
+> - Latency Central **không dùng để kết luận**: ở cả hai lượt, request tới `Qdrant` timeout nhiều lần và Central rơi về in-memory fallback (`39` / `48` dòng log lỗi). Cũng không so với `P95 = 18.00 ms` của soak `aeb9382`.
+>
+> Artifact (thư mục `eval/results/` bị gitignore, chỉ có trên máy đo): `eval/results/phase_b_soak_ab_aff52d5/` gồm `soak_{python,rust}.json`, `soak_{python,rust}_edge_timing.json`, log edge/Central và hai script đã dùng (`run_arm.sh`, `soak_launch.py`).
+
 ### 5. Smart City Rules, Anti-False-Alarm & Dual-Rate MOD (`M5`)
 
 > Nguồn dữ liệu: `eval/results/M5_rules_eval.json` (code `git_sha="fe321cf"`, doc/artifact sync commit follows; `configs/rules/synthehicle_town01_rules.yaml`, `data/prepared/synthehicle/Town01-O-day`) & `eval/results/M5_town01_demo.rrd` (`RRF2`, `532,344` bytes, `400` frames @ `10.0 FPS`, `2` alerts emitted, `0` non-finite rows filtered out of `57,539`).
