@@ -218,8 +218,10 @@ class ImprovedSCTTracker(BaseTracker):
         use_cmc: bool = False,
         cmc: SparseOpticalFlowCMC | Mapping[str, Any] | None = None,
         backend: Literal["python", "rust", "auto"] = "python",
+        stage4_low_include_lost: bool = False,
     ) -> None:
         requested_backend = _validate_backend(backend)
+        include_lost_low = _validate_bool(stage4_low_include_lost, "stage4_low_include_lost")
         self._conf_low = _validate_float(
             conf_low, "conf_low", min_value=0.0, min_inclusive=True, max_value=1.0, max_inclusive=True
         )
@@ -393,6 +395,7 @@ class ImprovedSCTTracker(BaseTracker):
             tentative_iou_threshold=self._tentative_iou_threshold,
             occlusion_iou_threshold=self._occlusion_iou_threshold,
             lost_vel_damping=damp,
+            stage4_low_include_lost=include_lost_low,
             kalman=SdkKalmanConfig(
                 use_nsa_kalman=use_nsa_flag,
                 nsa_alpha_min=alpha_min,
