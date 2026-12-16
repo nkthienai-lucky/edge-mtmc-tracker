@@ -17,6 +17,7 @@ import edge.main as edge_main
 from common.logging import get_logger
 from edge.detectors.base import BaseDetector, empty_detection
 from edge.main import EdgeWorker
+from tracking.sct.improved_tracker import ImprovedSCTTracker
 
 _LIVE_CONFIG = Path(__file__).resolve().parents[2] / "configs/edge/sim_4cam_trt_fp16.yaml"
 
@@ -66,7 +67,48 @@ def test_live_config_still_starts_on_python_when_the_rust_wheel_is_missing(
     assert {trk.backend for trk in worker._trackers.values()} == {"python"}
 
 
-@pytest.mark.parametrize(("wheel_present", "expected"), [(True, "rust"), (False, "python")])
+class _BrokenRustTracker:
+    """A wheel that imports fine but cannot build a tracker (e.g. built from another SDK)."""
+
+    def __init__(self, _config: Any) -> None:
+        raise ValueError("unknown field `stage4_low_include_lost`")
+
+
+def test_live_config_falls_back_to_python_when_the_rust_constructor_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "cv_edge_sdk.tracking.tracker._load_rust_tracker_cls", lambda: _BrokenRustTracker
+    )
+    stream = io.StringIO()
+    monkeypatch.setattr(edge_main, "get_logger", partial(get_logger, stream=stream))
+
+    worker = _build_live_worker(tmp_path, monkeypatch)
+
+    assert {trk.backend for trk in worker._trackers.values()} == {"python"}
+    records = [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
+    failures = [r for r in records if "falling back to python" in r["msg"]]
+    assert failures
+    assert failures[0]["level"] == "WARNING"
+    assert "unknown field `stage4_low_include_lost`" in failures[0]["msg"]
+
+
+def test_explicit_rust_backend_does_not_fall_back_when_the_constructor_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "cv_edge_sdk.tracking.tracker._load_rust_tracker_cls", lambda: _BrokenRustTracker
+    )
+    monkeypatch.setattr("tracking.sct.rust_backend.load_rust_sct_module", lambda: None)
+
+    with pytest.raises(ValueError, match="unknown field"):
+        ImprovedSCTTracker(backend="rust")
+
+
+@pytest.mark.parametrize(
+    ("wheel_present", "expected"),
+    [(True, "rust"), (False, "python")],
+)
 def test_worker_logs_the_resolved_tracker_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wheel_present: bool, expected: str
 ) -> None:

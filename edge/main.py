@@ -315,6 +315,14 @@ class EdgeWorker:
         self._trackers: dict[str, BaseTracker] = {
             cam.cam_id: make_tracker(self._target_fps) for cam in self._cameras
         }
+        for cam_id, trk in self._trackers.items():
+            fallback_reason = getattr(trk, "backend_fallback_reason", None)
+            if fallback_reason is not None:
+                self._log.warning(
+                    f"Rust SCT backend failed to initialise ({fallback_reason}); "
+                    "falling back to python",
+                    cam_id=cam_id,
+                )
         if self._tracker_backend is not None:
             self._log.info(
                 "SCT tracker backend resolved",
