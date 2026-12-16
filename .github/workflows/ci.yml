@@ -50,7 +50,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: nkthienai-lucky/cv-edge-sdk
-          ref: 9ce48116d0944df39d9010848c83484178b58256
+          ref: v0.6.1
           path: .sdk-src
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
