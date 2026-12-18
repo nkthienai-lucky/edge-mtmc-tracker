@@ -29,13 +29,15 @@ dependencies = [
     "torchvision>=0.22.0",
     "trackers>=2.7.1",
     "trackeval",
-    "ultralytics>=8.3.0",
     "uvicorn[standard]>=0.32.0",
     "websockets>=13.0",
 ]
 
 [project.optional-dependencies]
 rust = ["maturin>=1.7.0"]
+# AGPL-3.0: opt-in only (`uv sync --extra yolo`). Needed by UltralyticsDetector
+# (default edge detector) and `ops/export_trt.py` weights -> ONNX export. See LESSONS.md.
+yolo = ["ultralytics>=8.3.0"]
 
 [dependency-groups]
 dev = [
