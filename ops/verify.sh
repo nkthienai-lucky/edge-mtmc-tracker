@@ -16,7 +16,7 @@ set -euo pipefail
 
 # Keep in sync with `ref:` of the cv-edge-sdk checkout in ci.yml (python-unit job).
 SDK_REPO="https://github.com/nkthienai-lucky/cv-edge-sdk.git"
-SDK_REF="v0.6.2"
+SDK_REF="v0.7.0"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 [ -d "$HOME/.cargo/bin" ] && export PATH="$HOME/.cargo/bin:$PATH"
