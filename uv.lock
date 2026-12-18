@@ -302,7 +302,6 @@ dependencies = [
     { name = "torchvision" },
     { name = "trackers" },
     { name = "trackeval" },
-    { name = "ultralytics" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "websockets" },
 ]
@@ -310,6 +309,9 @@ dependencies = [
 [package.optional-dependencies]
 rust = [
     { name = "maturin" },
+]
+yolo = [
+    { name = "ultralytics" },
 ]
 
 [package.dev-dependencies]
@@ -344,11 +346,11 @@ requires-dist = [
     { name = "torchvision", specifier = ">=0.22.0", index = "https://download.pytorch.org/whl/cu128" },
     { name = "trackers", specifier = ">=2.7.1" },
     { name = "trackeval", git = "https://github.com/JonathonLuiten/TrackEval.git" },
-    { name = "ultralytics", specifier = ">=8.3.0" },
+    { name = "ultralytics", marker = "extra == 'yolo'", specifier = ">=8.3.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
     { name = "websockets", specifier = ">=13.0" },
 ]
-provides-extras = ["rust"]
+provides-extras = ["rust", "yolo"]
 
 [package.metadata.requires-dev]
 dev = [

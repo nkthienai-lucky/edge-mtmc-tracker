@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 
+from common.optional_deps import ultralytics_missing_error
 from common.trt_runtime import (
     TrtEngineMeta,
     _get_trt_logger,
@@ -258,7 +259,10 @@ def export_yolo_onnx(
     tmp_onnx = out_path.with_name(f"{out_path.name}.{os.getpid()}.tmp")
 
     torch = _import_torch()
-    from ultralytics import YOLO
+    try:
+        from ultralytics import YOLO
+    except ImportError as exc:
+        raise ultralytics_missing_error() from exc
 
     yolo = YOLO(str(weights))
     inner_model = yolo.model

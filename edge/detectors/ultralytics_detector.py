@@ -8,13 +8,25 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import ultralytics
-from ultralytics import YOLO
 
+from common.optional_deps import ultralytics_missing_error
 from edge.detectors.base import BaseDetector, empty_detection
 from edge.detectors.cached_detector import compute_cache_key
 from eval.class_mapping import CLASS_MAP_VERSION, COCO_TARGET_CLASSES, coco_to_canonical
 from tracking.types import Detection
+
+# `ultralytics` is AGPL-3.0 and ships only in the optional `yolo` extra. The import is
+# guarded so the rest of the package (edge.main, eval.*) loads without it; the failure is
+# raised, with an actionable message, as soon as weights would be loaded.
+try:
+    import ultralytics
+    from ultralytics import YOLO
+except ImportError as _import_exc:  # exercised via a simulated missing package in tests
+    ultralytics = None
+    YOLO = None
+    _IMPORT_ERROR: ImportError | None = _import_exc
+else:
+    _IMPORT_ERROR = None
 
 
 def _to_numpy(tensor_or_array: Any, dtype: np.dtype[Any] | type[Any]) -> np.ndarray:
@@ -68,6 +80,8 @@ class UltralyticsDetector(BaseDetector):
 
     def _ensure_model(self) -> Any:
         if self._model is None:
+            if YOLO is None:
+                raise ultralytics_missing_error() from _IMPORT_ERROR
             self._model = YOLO(str(self._model_path))
         return self._model
 
@@ -76,7 +90,9 @@ class UltralyticsDetector(BaseDetector):
         return {
             "model_name": self._model_path.name,
             "weights_sha256_prefix": _sha256_prefix(self._model_path),
-            "ultralytics_version": str(ultralytics.__version__),
+            "ultralytics_version": (
+                "not-installed" if ultralytics is None else str(ultralytics.__version__)
+            ),
             "imgsz": self._imgsz,
             "conf_floor": self._conf_floor,
             "iou": self._iou,

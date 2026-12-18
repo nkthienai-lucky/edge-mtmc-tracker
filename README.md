@@ -49,11 +49,21 @@ curl http://127.0.0.1:8000/health
 Tests (Python 3.12 via uv; `uv sync` downloads the CUDA builds of PyTorch and TensorRT, several GB):
 
 ```bash
-uv sync --extra rust
+uv sync --extra rust            # default install: no AGPL code (see "Licensing" below)
+# uv sync --extra rust --extra yolo   # + ultralytics (AGPL-3.0): detector `ultralytics`, ONNX export
 # Optional Rust acceleration (cv_edge_sdk_rs) from cv-edge-sdk:
 # uvx --from 'maturin>=1.7,<2.0' maturin build --release -m ../cv-edge-sdk/crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/sdk_wheels && uv pip install --reinstall /tmp/sdk_wheels/*.whl
 .venv/bin/pytest tests/unit -q
 ```
+
+### Licensing: `ultralytics` is opt-in (AGPL-3.0)
+
+The default install (`uv sync`, the `central` Docker image) contains no `ultralytics` (AGPL-3.0) code: it is the optional extra `yolo`, and nothing else in `uv.lock` depends on it (`uv tree --invert --package ultralytics` lists only `edge-mtmc-tracker (extra: yolo)`). Opt in with `uv sync --extra rust --extra yolo` (or `pip install 'edge-mtmc-tracker[yolo]'`). It is required only by:
+
+- the `ultralytics` detector (`edge.detectors.ultralytics_detector`; the default when a config has no `detector.type`, and `configs/edge/walking_skeleton_2cam.yaml`);
+- `ops/export_trt.py` when exporting `.pt` weights to ONNX (`--weights ...`). Building an engine from an existing ONNX (`--onnx ...`) does not need it.
+
+Without the extra, `edge.main`, `eval.*` and `ops.export_trt` still import; using the detector or the `.pt` export raises an `ImportError` that names the extra. `--detector trt` (pre-exported engine) and `--detector color_box` never need it. Note that `uv sync` without `--extra yolo` removes an already installed `ultralytics`. Whoever redistributes a build that includes the extra takes on the AGPL-3.0 obligations (or needs an Ultralytics Enterprise licence).
 
 Local gate: `./ops/verify.sh` runs the CPU-only CI jobs (Ruff, `pytest tests/unit -m "not gpu"` and the Worker typecheck and tests) with the same commands as [`.github/workflows/ci.yml`](./.github/workflows/ci.yml). It builds a CPU environment in `.venv-ci` (your GPU `.venv` is untouched), clones `cv-edge-sdk` at the CI-pinned tag into `.sdk-src` and builds the Rust wheel. It needs `uv`, Node 22, `cargo` and network access. The Docker-based `python-integration` job is not included.
 
@@ -71,7 +81,8 @@ The full GPU pipeline (TensorRT engine export, 4-camera live demo, benchmarks) i
 
 ```bash
 # 1. Cài đặt môi trường Python 3.12 qua uv, cài `cv_edge_sdk_rs` (từ `cv-edge-sdk`) & chạy unit tests
-uv sync --extra rust
+#    `ultralytics` (AGPL-3.0) là extra tùy chọn `yolo`; cần cho detector `ultralytics` & export `.pt` -> ONNX ở bước 3.
+uv sync --extra rust --extra yolo
 PATH="$HOME/.cargo/bin:$PATH" uvx --from 'maturin>=1.7,<2.0' maturin build --release -m ../cv-edge-sdk/crates/cv-edge-sdk-rs/Cargo.toml --interpreter .venv/bin/python -o /tmp/sdk_wheels && uv pip install --reinstall /tmp/sdk_wheels/*.whl
 .venv/bin/pytest tests/unit -q
 

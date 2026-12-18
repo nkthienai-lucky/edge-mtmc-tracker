@@ -222,7 +222,10 @@ def test_detectors_package_lazy_loads_ultralytics_detector() -> None:
         "assert 'torch' not in sys.modules; "
         "cls = dets.UltralyticsDetector; "
         "assert cls.__name__ == 'UltralyticsDetector'; "
-        "assert 'ultralytics' in sys.modules"
+        # `ultralytics` is an optional extra: it is only imported when installed.
+        "import importlib.util; "
+        "assert ('ultralytics' in sys.modules) == "
+        "(importlib.util.find_spec('ultralytics') is not None)"
     )
     proc = subprocess.run(
         [sys.executable, "-c", code],
