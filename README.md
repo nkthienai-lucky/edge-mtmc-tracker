@@ -55,6 +55,8 @@ uv sync --extra rust
 .venv/bin/pytest tests/unit -q
 ```
 
+Local gate: `./ops/verify.sh` runs the CPU-only CI jobs (Ruff, `pytest tests/unit -m "not gpu"` and the Worker typecheck and tests) with the same commands as [`.github/workflows/ci.yml`](./.github/workflows/ci.yml). It builds a CPU environment in `.venv-ci` (your GPU `.venv` is untouched), clones `cv-edge-sdk` at the CI-pinned tag into `.sdk-src` and builds the Rust wheel. It needs `uv`, Node 22, `cargo` and network access. The Docker-based `python-integration` job is not included.
+
 The full GPU pipeline (TensorRT engine export, 4-camera live demo, benchmarks) is in the original quick start below.
 
 ## Detailed status & benchmarks

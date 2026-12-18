@@ -11,11 +11,16 @@
 # onnxruntime-gpu stays as locked: it runs with CPUExecutionProvider when no
 # CUDA runtime is present.
 #
+# The environment lives in $UV_PROJECT_ENVIRONMENT (default: .venv, as in CI).
+# ops/verify.sh points it at .venv-ci so a local GPU .venv is never rewritten.
+#
 # Afterwards, do not call `uv run` / `uv sync` without `--no-sync`: that would
 # re-install the CUDA wheels. Use `.venv/bin/<tool>` or `uv run --no-sync`.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
+
+VENV="${UV_PROJECT_ENVIRONMENT:-.venv}"
 
 # Derive CUDA/TensorRT/Torch exclusions dynamically from uv.lock so new nvidia-*
 # or tensorrt-* transitive deps are excluded without maintaining a hardcoded list.
@@ -45,6 +50,6 @@ locked_version() {
 TORCH_VERSION="$(locked_version torch)"
 TORCHVISION_VERSION="$(locked_version torchvision)"
 echo "Installing CPU torch==${TORCH_VERSION} torchvision==${TORCHVISION_VERSION}"
-uv pip install --python .venv/bin/python --no-deps \
+uv pip install --python "${VENV}/bin/python" --no-deps \
   --index-url https://download.pytorch.org/whl/cpu \
   "torch==${TORCH_VERSION}+cpu" "torchvision==${TORCHVISION_VERSION}+cpu"

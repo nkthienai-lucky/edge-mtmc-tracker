@@ -34,6 +34,15 @@ updates:
       # 1.26.x until the whole stack moves to CUDA 13 (see pyproject bound).
       - dependency-name: onnxruntime-gpu
         versions: [">=1.27.0"]
+      # pyproject.toml routes torch / torchvision to the explicit `pytorch-cu128`
+      # index, which stops at torch 2.11.0 / torchvision 0.26.0 (the versions in
+      # uv.lock; held there by onnxruntime-gpu<1.27 and tensorrt-cu12, see above).
+      # Dependabot proposes the newest PyPI release (torch 2.15.0, torchvision
+      # 0.29.2), which that index cannot serve, so the weekly uv run fails with
+      # `dependency_file_not_resolvable`. Move them by hand, together with the
+      # CUDA 13 stack migration.
+      - dependency-name: torch
+      - dependency-name: torchvision
 
   - package-ecosystem: docker-compose
     directory: /ops
