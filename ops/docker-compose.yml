@@ -24,7 +24,7 @@ services:
     logging: *default-logging
 
   qdrant:
-    image: qdrant/qdrant:v1.20.3
+    image: qdrant/qdrant:v1.21.0
     profiles: ["mtmc", "central"]
     ports:
       - "6333:6333"
